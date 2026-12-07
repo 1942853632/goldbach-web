@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import policy
+from . import ci_v4, policy
 
 DEFAULT_DESKS = (
     ("goldbach", "哥德巴赫猜想", "Goldbach Conjecture"),
@@ -164,28 +164,41 @@ CREATE INDEX IF NOT EXISTS idx_submissions_task ON submissions(task_id, state);
 CREATE INDEX IF NOT EXISTS idx_submissions_actor ON submissions(actor_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS jobs (
-    id               TEXT PRIMARY KEY,
-    kind             TEXT NOT NULL, -- verify | check_statement | assembly
-    desk             TEXT NOT NULL,
-    target_id        TEXT NOT NULL, -- submission_id | draft_id | reduction_id
-    owner_actor_id   INTEGER,
-    capability       TEXT NOT NULL DEFAULT 'standard', -- standard | grh | statement
-    payload_json     TEXT NOT NULL,
-    state            TEXT NOT NULL DEFAULT 'queued', -- queued | running | completed | failed | cancelled
-    worker_id        TEXT,
-    worker_actor_id  INTEGER,
-    lease_token      TEXT,
-    lease_expires_at INTEGER,
-    attempts         INTEGER NOT NULL DEFAULT 0,
-    max_attempts     INTEGER NOT NULL DEFAULT 3,
-    stage            TEXT NOT NULL DEFAULT 'queued',
-    result_json      TEXT,
-    created_at       INTEGER NOT NULL,
-    started_at       INTEGER,
-    finished_at      INTEGER
+    id                    TEXT PRIMARY KEY,
+    kind                  TEXT NOT NULL, -- verify | check_statement | assembly
+    desk                  TEXT NOT NULL,
+    target_id             TEXT NOT NULL, -- submission_id | draft_id | reduction_id
+    owner_actor_id        INTEGER,
+    capability            TEXT NOT NULL DEFAULT 'standard', -- standard | grh | statement
+    ci_backend            TEXT NOT NULL DEFAULT 'v3', -- v3 | v4
+    ci_v4_dispatched_at   INTEGER,
+    ci_v4_attempts        INTEGER NOT NULL DEFAULT 0,
+    ci_v4_next_retry_at   INTEGER NOT NULL DEFAULT 0,
+    ci_v4_last_error      TEXT NOT NULL DEFAULT '',
+    ci_v4_subresults_json TEXT,
+    payload_json          TEXT NOT NULL,
+    state                 TEXT NOT NULL DEFAULT 'queued', -- queued | running | completed | failed | cancelled
+    worker_id             TEXT,
+    worker_actor_id       INTEGER,
+    lease_token           TEXT,
+    lease_expires_at      INTEGER,
+    attempts              INTEGER NOT NULL DEFAULT 0,
+    max_attempts          INTEGER NOT NULL DEFAULT 3,
+    stage                 TEXT NOT NULL DEFAULT 'queued',
+    result_json           TEXT,
+    created_at            INTEGER NOT NULL,
+    started_at            INTEGER,
+    finished_at           INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(state, capability, created_at);
+
+CREATE TABLE IF NOT EXISTS ci_v4_events (
+    event_id    TEXT PRIMARY KEY,
+    job_id      TEXT NOT NULL,
+    event_type  TEXT NOT NULL,
+    received_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS pending_task_drafts (
     job_id       TEXT PRIMARY KEY REFERENCES jobs(id),
@@ -208,6 +221,7 @@ CREATE TABLE IF NOT EXISTS verified_proofs (
     files_json          TEXT NOT NULL,
     manifest_json       TEXT NOT NULL DEFAULT '{}',
     verified_at         INTEGER NOT NULL,
+    ci_backend          TEXT NOT NULL DEFAULT 'v3',
     archived_commit_sha TEXT,
     archived_pr_url     TEXT,
     archived_at         INTEGER
@@ -296,6 +310,7 @@ class PlatformStore:
             self._conn.executescript(SCHEMA_SQL)
             self._ensure_archive_columns_locked()
             self._ensure_governance_columns_locked()
+            self._ensure_ci_v4_columns_locked()
             now = int(time.time())
             with self._tx():
                 for slug, zh, en in DEFAULT_DESKS:
@@ -341,6 +356,38 @@ class PlatformStore:
         if "visibility" not in task_cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_visibility ON tasks(visibility, desk, status)")
+
+    def _ensure_ci_v4_columns_locked(self) -> None:
+        job_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        for col, ddl in (
+            ("ci_backend", "ALTER TABLE jobs ADD COLUMN ci_backend TEXT NOT NULL DEFAULT 'v3'"),
+            ("ci_v4_dispatched_at", "ALTER TABLE jobs ADD COLUMN ci_v4_dispatched_at INTEGER"),
+            ("ci_v4_attempts", "ALTER TABLE jobs ADD COLUMN ci_v4_attempts INTEGER NOT NULL DEFAULT 0"),
+            ("ci_v4_next_retry_at", "ALTER TABLE jobs ADD COLUMN ci_v4_next_retry_at INTEGER NOT NULL DEFAULT 0"),
+            ("ci_v4_last_error", "ALTER TABLE jobs ADD COLUMN ci_v4_last_error TEXT NOT NULL DEFAULT ''"),
+            ("ci_v4_subresults_json", "ALTER TABLE jobs ADD COLUMN ci_v4_subresults_json TEXT"),
+        ):
+            if col not in job_cols:
+                self._conn.execute(ddl)
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_backend ON jobs(ci_backend, state, created_at)")
+
+        vp_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(verified_proofs)").fetchall()}
+        if "ci_backend" not in vp_cols:
+            self._conn.execute("ALTER TABLE verified_proofs ADD COLUMN ci_backend TEXT NOT NULL DEFAULT 'v3'")
+
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ci_v4_events (
+                event_id    TEXT PRIMARY KEY,
+                job_id      TEXT NOT NULL,
+                event_type  TEXT NOT NULL,
+                received_at INTEGER NOT NULL
+            )
+            """
+        )
+
+    def current_dispatch_mode(self) -> str:
+        return ci_v4.effective_ci_dispatch_mode()
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
@@ -1161,6 +1208,7 @@ class PlatformStore:
 
             job_id = "job_" + secrets.token_hex(12)
             now = int(time.time())
+            ci_backend = self.current_dispatch_mode()
             payload = {
                 "desk": desk,
                 "allow_cross_desk": is_admin,
@@ -1171,12 +1219,14 @@ class PlatformStore:
             }
             self._conn.execute(
                 """
-                INSERT INTO jobs(id, kind, desk, target_id, owner_actor_id, capability, payload_json, state, stage, created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?)
+                INSERT INTO jobs(
+                    id, kind, desk, target_id, owner_actor_id, capability, ci_backend,
+                    payload_json, state, stage, created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     job_id, "check_statement", desk, job_id, actor["actor_id"],
-                    "statement", json.dumps(payload, ensure_ascii=False), "queued", "queued", now,
+                    "statement", ci_backend, json.dumps(payload, ensure_ascii=False), "queued", "queued", now,
                 ),
             )
             self._conn.execute(
@@ -1186,7 +1236,7 @@ class PlatformStore:
                 """,
                 (job_id, desk, actor["actor_id"], actor["handle"], json.dumps(prepared, ensure_ascii=False), now),
             )
-            return {"status": "checking", "job_id": job_id, "count": len(prepared)}
+            return {"status": "checking", "job_id": job_id, "count": len(prepared), "ci_backend": ci_backend}
 
     def update_task_metadata(
         self,
@@ -1539,6 +1589,13 @@ class PlatformStore:
         sub_id = "sub_" + secrets.token_hex(16)
         job_id = "job_" + secrets.token_hex(12)
         now = int(time.time())
+        ci_backend = self.current_dispatch_mode()
+        if ci_backend == "v4" and kind == "cut":
+            raise StoreError(
+                "cut_disabled",
+                "user cut submissions are disabled on CI v4; reductions are authored directly in the problem bank",
+                status=403,
+            )
         bundle_root = self.submissions_dir / sub_id
         written_files: list[Path] = []
 
@@ -1581,7 +1638,11 @@ class PlatformStore:
                 else:
                     norm_files = dict(files)
 
-                verified_mods = set(self._baseline_verified_imports.keys()) | set(self._verified_imports_map_from_db_locked().keys())
+                if ci_backend == "v4":
+                    # Main repository is the single source of truth for external dependencies on CI v4
+                    verified_mods = set(self._baseline_verified_imports.keys())
+                else:
+                    verified_mods = set(self._baseline_verified_imports.keys()) | set(self._verified_imports_map_from_db_locked().keys())
                 guard = policy.static_guard_files(
                     norm_files,
                     entry_file=entry_file,
@@ -1618,7 +1679,13 @@ class PlatformStore:
                     (actor["actor_id"], task_id, kind),
                 ).fetchall()
                 superseded_ids: list[str] = []
+                cancelled_v4_job_ids: list[str] = []
                 for old in old_queued:
+                    old_v4 = self._conn.execute(
+                        "SELECT id FROM jobs WHERE target_id=? AND state='queued' AND ci_backend='v4' AND ci_v4_dispatched_at IS NOT NULL",
+                        (old["id"],),
+                    ).fetchall()
+                    cancelled_v4_job_ids.extend(r["id"] for r in old_v4)
                     self._conn.execute(
                         "UPDATE submissions SET state='superseded', finished_at=?, diagnostic='superseded by newer submission' WHERE id=?",
                         (now, old["id"]),
@@ -1661,12 +1728,14 @@ class PlatformStore:
                 }
                 self._conn.execute(
                     """
-                    INSERT INTO jobs(id, kind, desk, target_id, owner_actor_id, capability, payload_json, state, stage, created_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?)
+                    INSERT INTO jobs(
+                        id, kind, desk, target_id, owner_actor_id, capability, ci_backend,
+                        payload_json, state, stage, created_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         job_id, "verify", desk, sub_id, actor["actor_id"],
-                        capability, json.dumps(job_payload, ensure_ascii=False), "queued", "queued", now,
+                        capability, ci_backend, json.dumps(job_payload, ensure_ascii=False), "queued", "queued", now,
                     ),
                 )
                 return {
@@ -1681,8 +1750,10 @@ class PlatformStore:
                     "total_bytes": guard["total_bytes"],
                     "bundle_sha256": bundle_sha,
                     "capability": capability,
+                    "ci_backend": ci_backend,
                     "state": "queued",
                     "superseded": superseded_ids,
+                    **({"_cancelled_v4_job_ids": cancelled_v4_job_ids} if cancelled_v4_job_ids else {}),
                 }
         except BaseException:
             # Clean up any staged files if transaction rolled back
@@ -1767,9 +1838,20 @@ class PlatformStore:
             if row["state"] != "queued":
                 raise StoreError("not_cancellable", f"cannot cancel submission in state {row['state']!r}", status=409)
             now = int(time.time())
+            v4_jobs = [
+                r["id"]
+                for r in self._conn.execute(
+                    "SELECT id FROM jobs WHERE target_id=? AND state='queued' AND ci_backend='v4' AND ci_v4_dispatched_at IS NOT NULL",
+                    (submission_id,),
+                ).fetchall()
+            ]
             self._conn.execute("UPDATE submissions SET state='cancelled', finished_at=? WHERE id=?", (now, submission_id))
             self._conn.execute("UPDATE jobs SET state='cancelled', finished_at=? WHERE target_id=? AND state='queued'", (now, submission_id))
-            return {"submission_id": submission_id, "state": "cancelled"}
+            return {
+                "submission_id": submission_id,
+                "state": "cancelled",
+                **({"_cancelled_v4_job_ids": v4_jobs} if v4_jobs else {}),
+            }
 
     def get_job(self, job_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return safe job view: NEVER exposes lease_token; restricts payload/result to owner/admin/publisher."""
@@ -1786,6 +1868,7 @@ class PlatformStore:
                 "desk": row["desk"],
                 "target_id": row["target_id"],
                 "capability": row["capability"],
+                "ci_backend": row["ci_backend"] if "ci_backend" in row.keys() else "v3",
                 "state": row["state"],
                 "stage": row["stage"],
                 "attempts": row["attempts"],
@@ -1845,7 +1928,7 @@ class PlatformStore:
 
     def _reap_expired_leases_locked(self, now: int) -> None:
         expired = self._conn.execute(
-            "SELECT id, kind, target_id, attempts, max_attempts FROM jobs WHERE state='running' AND lease_expires_at < ?",
+            "SELECT id, kind, target_id, attempts, max_attempts FROM jobs WHERE ci_backend='v3' AND state='running' AND lease_expires_at < ?",
             (now,),
         ).fetchall()
         for row in expired:
@@ -1891,7 +1974,7 @@ class PlatformStore:
             row = self._conn.execute(
                 f"""
                 SELECT * FROM jobs
-                WHERE state = 'queued' AND capability IN ({placeholders})
+                WHERE ci_backend = 'v3' AND state = 'queued' AND capability IN ({placeholders})
                 ORDER BY
                     CASE kind WHEN 'check_statement' THEN 0 WHEN 'assembly' THEN 1 ELSE 2 END,
                     created_at ASC
@@ -2004,256 +2087,274 @@ class PlatformStore:
         lease_token: str,
         body: dict[str, Any],
     ) -> dict[str, Any]:
-        verdict = str(body.get("verdict", "")).lower().strip()
-        if verdict not in ("accepted", "rejected", "error"):
-            raise StoreError("invalid_verdict", "verdict must be accepted, rejected, or error")
-        diagnostic = str(body.get("diagnostic", ""))[:16000]
-        manifest = body.get("manifest") or {}
-        elapsed_ms = int(body.get("elapsed_ms", 0))
         now = int(time.time())
-
-        # Collect filesystem proof writes to execute ONLY AFTER the SQLite transaction commits.
         post_commit_writes: list[tuple[Path, bytes]] = []
         rebuild_index = False
-
         with self._tx():
             job = self._assert_active_worker_lease_locked(job_id, actor=actor, lease_token=lease_token, now=now)
-            payload = json.loads(job["payload_json"])
-            outcome: dict[str, Any] = {"job_id": job_id, "kind": job["kind"], "verdict": verdict}
+            outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
 
-            # -------------------- 1. check_statement --------------------
-            if job["kind"] == "check_statement":
-                draft = self._conn.execute("SELECT * FROM pending_task_drafts WHERE job_id = ?", (job_id,)).fetchone()
-                final_verdict = verdict
-                final_diag = diagnostic
-                published: list[dict[str, Any]] = []
-                if draft and verdict == "accepted":
-                    raw_items = json.loads(draft["tasks_json"])
-                    # Re-validate conflicts atomically inside BEGIN IMMEDIATE before inserting any task
-                    try:
-                        revalidated = self._validate_task_batch_locked(
-                            draft["desk"],
-                            raw_items,
-                            is_admin=bool(payload.get("allow_cross_desk")),
-                        )
-                        published = self._insert_validated_tasks_locked(
-                            draft["desk"],
-                            revalidated,
-                            author_handle=draft["handle"],
-                            origin="dynamic",
-                            lean_checked_at=now,
-                        )
-                    except StoreError as exc:
-                        final_verdict = "rejected"
-                        final_diag = f"conflict at publish time ({exc.code}): {exc.message}"
-
-                final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
-                job_state = "completed" if final_verdict in ("accepted", "rejected") else "failed"
-                self._conn.execute(
-                    "UPDATE jobs SET state=?, stage=?, result_json=?, finished_at=? WHERE id=?",
-                    (job_state, final_verdict, json.dumps(final_body, ensure_ascii=False), now, job_id),
-                )
-                outcome["verdict"] = final_verdict
-                if published:
-                    outcome["published_tasks"] = published
-                if final_diag:
-                    outcome["diagnostic"] = final_diag
-
-            # -------------------- 2. verify --------------------
-            elif job["kind"] == "verify":
-                sub_id = job["target_id"]
-                sub = self._conn.execute("SELECT * FROM submissions WHERE id = ?", (sub_id,)).fetchone()
-                task = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (sub["task_id"],)).fetchone()
-                points_awarded = 0
-                final_verdict = verdict
-                final_diag = diagnostic
-                sub_state = verdict
-
-                if final_verdict == "accepted":
-                    # Enforce business rules BEFORE any proof publication
-                    status = task["status"]
-                    if status == "open" and sub["kind"] == "prove" and task["origin"] == "seed" and self.desk_task_status:
-                        # The original Desk may have solved this task since import; the hook also closes the row.
-                        status = self.desk_task_status(task)
-                    if status != "open":
-                        # Late concurrent proof: DO NOT overwrite canonical proof or verified-imports!
-                        sub_state = "superseded"
-                        final_diag = f"task already {status} before verification finished"
-                    elif sub["kind"] == "cut":
-                        children = body.get("children") or manifest.get("children") or []
-                        child_descs = body.get("child_descriptions") or manifest.get("child_descriptions") or []
-                        norm_children = [policy.normalize_statement(str(c)) for c in children if str(c).strip()]
-                        if not (policy.MIN_CUT_PREMISES <= len(norm_children) <= policy.MAX_CUT_PREMISES):
-                            final_verdict = "rejected"
-                            sub_state = "rejected"
-                            final_diag = f"cut must produce {policy.MIN_CUT_PREMISES}..{policy.MAX_CUT_PREMISES} non-empty premises"
-                        elif len(set(norm_children)) != len(norm_children):
-                            final_verdict = "rejected"
-                            sub_state = "rejected"
-                            final_diag = "cut contains duplicate premises"
-                        else:
-                            # Stage & record verified cut proof ONLY after premise checks pass
-                            entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(sub, manifest, now)
-                            created_children = self._register_cut_locked(sub, task, norm_children, child_descs, decl_name, now)
-                            post_commit_writes.extend(writes)
-                            rebuild_index = True
-                            points_awarded = 1
-                            outcome["children"] = created_children
-                            outcome["parent_id"] = task["id"]
-                    elif sub["kind"] == "prove":
-                        entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(sub, manifest, now)
-                        points_awarded = self._task_points(task, now)
-                        self._conn.execute(
-                            """
-                            UPDATE tasks
-                            SET status='proved', resolved_module=?, resolved_sha256=?,
-                                resolved_decl=?, canonical_submission_id=?, updated_at=?
-                            WHERE id=? AND status='open'
-                            """,
-                            (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
-                        )
-                        sup_cur = self._conn.execute(
-                            "UPDATE reductions SET state='superseded' WHERE parent_id=? AND state='live'",
-                            (task["id"],),
-                        )
-                        if sup_cur.rowcount > 0:
-                            outcome["affected_parents"] = [task["id"]]
-                        post_commit_writes.extend(writes)
-                        rebuild_index = True
-                        self._check_ready_assemblies_locked(task["id"], now)
-                    elif sub["kind"] == "refute":
-                        entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(sub, manifest, now)
-                        points_awarded = self._task_points(task, now)
-                        self._conn.execute(
-                            """
-                            UPDATE tasks
-                            SET status='refuted', resolved_module=?, resolved_sha256=?,
-                                resolved_decl=?, canonical_submission_id=?, updated_at=?
-                            WHERE id=? AND status='open'
-                            """,
-                            (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
-                        )
-                        affected_parents = [
-                            r["parent_id"]
-                            for r in self._conn.execute(
-                                """
-                                SELECT DISTINCT parent_id FROM reductions
-                                WHERE state='live' AND (
-                                    parent_id = ?
-                                    OR id IN (SELECT reduction_id FROM reduction_premises WHERE child_task_id = ?)
-                                )
-                                """,
-                                (task["id"], task["id"]),
-                            ).fetchall()
-                        ]
-                        self._conn.execute(
-                            """
-                            UPDATE reductions SET state='refuted'
-                            WHERE state='live' AND (
-                                parent_id = ?
-                                OR id IN (SELECT reduction_id FROM reduction_premises WHERE child_task_id = ?)
-                            )
-                            """,
-                            (task["id"], task["id"]),
-                        )
-                        if affected_parents:
-                            outcome["affected_parents"] = affected_parents
-                        post_commit_writes.extend(writes)
-                        rebuild_index = True
-
-                final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
-                job_state = "completed" if final_verdict in ("accepted", "rejected") else "failed"
-                self._conn.execute(
-                    "UPDATE jobs SET state=?, stage=?, result_json=?, finished_at=? WHERE id=?",
-                    (job_state, sub_state, json.dumps(final_body, ensure_ascii=False), now, job_id),
-                )
-                self._conn.execute(
-                    """
-                    UPDATE submissions
-                    SET state=?, manifest_json=?, diagnostic=?, points_awarded=?, elapsed_ms=?, finished_at=?
-                    WHERE id=?
-                    """,
-                    (sub_state, json.dumps(manifest, ensure_ascii=False), final_diag, points_awarded, elapsed_ms, now, sub_id),
-                )
-                outcome["verdict"] = final_verdict
-                outcome["submission_state"] = sub_state
-                outcome["submission_id"] = sub_id
-                outcome["points_awarded"] = points_awarded
-
-            # -------------------- 3. assembly --------------------
-            elif job["kind"] == "assembly":
-                red_id = job["target_id"]
-                red = self._conn.execute("SELECT * FROM reductions WHERE id = ?", (red_id,)).fetchone()
-                parent = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (red["parent_id"],)).fetchone() if red else None
-                final_verdict = verdict
-                final_diag = diagnostic
-
-                if final_verdict == "accepted" and red and parent and red["state"] == "live" and parent["status"] == "open":
-                    asm_mod = payload["module"]
-                    asm_file = payload["entry_file"]
-                    asm_src_text = (payload.get("sources") or {}).get(asm_file, "")
-                    asm_src = asm_src_text.encode("utf-8")
-                    if not asm_src:
-                        final_verdict = "error"
-                        final_diag = "missing assembly source in payload"
-                    else:
-                        asm_dest = policy.safe_join(self.proofs_dir, asm_file)
-                        sha = policy.sha256_bytes(asm_src)
-                        decl = policy.extract_theorem_name(asm_src_text, asm_mod)
-                        self._conn.execute(
-                            """
-                            INSERT INTO verified_proofs(
-                                module, desk, task_id, submission_id, entry_file, entry_sha256,
-                                decl_name, files_json, manifest_json, verified_at
-                            ) VALUES(?,?,?,?,?,?,?,?,?,?)
-                            """,
-                            (
-                                asm_mod, red["desk"], red["parent_id"], f"asm:{red_id}", asm_file, sha,
-                                decl,
-                                json.dumps([{"path": asm_file, "sha256": sha, "bytes": len(asm_src)}]),
-                                json.dumps(manifest, ensure_ascii=False), now,
-                            ),
-                        )
-                        self._conn.execute("UPDATE reductions SET state='completed', completed_at=? WHERE id=?", (now, red_id))
-                        self._conn.execute(
-                            "UPDATE reductions SET state='superseded' WHERE parent_id=? AND id!=? AND state='live'",
-                            (red["parent_id"], red_id),
-                        )
-                        self._conn.execute(
-                            """
-                            UPDATE tasks
-                            SET status='proved', resolved_module=?, resolved_sha256=?,
-                                resolved_decl=?, canonical_submission_id=?, updated_at=?
-                            WHERE id=? AND status='open'
-                            """,
-                            (asm_mod, sha, decl, f"asm:{red_id}", now, red["parent_id"]),
-                        )
-                        outcome["parent_id"] = red["parent_id"]
-                        outcome["affected_parents"] = [red["parent_id"]]
-                        post_commit_writes.append((asm_dest, asm_src))
-                        rebuild_index = True
-                        self._check_ready_assemblies_locked(red["parent_id"], now)
-
-                final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
-                job_state = "completed" if final_verdict in ("accepted", "rejected") else "failed"
-                self._conn.execute(
-                    "UPDATE jobs SET state=?, stage=?, result_json=?, finished_at=? WHERE id=?",
-                    (job_state, final_verdict, json.dumps(final_body, ensure_ascii=False), now, job_id),
-                )
-                outcome["verdict"] = final_verdict
-
-        # Execute filesystem proof promotions & index rebuild ONLY AFTER SQLite COMMIT succeeded!
         if post_commit_writes or rebuild_index:
             with self._lock:
                 for dest, data in post_commit_writes:
                     atomic_write_bytes(dest, data)
                 if rebuild_index:
                     self._rebuild_verified_index_locked()
-
         return outcome
 
+    def _complete_job_locked(
+        self,
+        job: sqlite3.Row,
+        *,
+        body: dict[str, Any],
+        now: int,
+    ) -> tuple[dict[str, Any], list[tuple[Path, bytes]], bool]:
+        verdict = str(body.get("verdict", "")).lower().strip()
+        if verdict not in ("accepted", "rejected", "error"):
+            raise StoreError("invalid_verdict", "verdict must be accepted, rejected, or error")
+        diagnostic = str(body.get("diagnostic", ""))[:16000]
+        manifest = body.get("manifest") or {}
+        elapsed_ms = int(body.get("elapsed_ms", 0))
+        job_id = str(job["id"])
+        job_ci_backend = str(job["ci_backend"] if "ci_backend" in job.keys() and job["ci_backend"] else "v3")
+
+        post_commit_writes: list[tuple[Path, bytes]] = []
+        rebuild_index = False
+
+        payload = json.loads(job["payload_json"])
+        outcome: dict[str, Any] = {"job_id": job_id, "kind": job["kind"], "verdict": verdict}
+
+        # -------------------- 1. check_statement --------------------
+        if job["kind"] == "check_statement":
+            draft = self._conn.execute("SELECT * FROM pending_task_drafts WHERE job_id = ?", (job_id,)).fetchone()
+            final_verdict = verdict
+            final_diag = diagnostic
+            published: list[dict[str, Any]] = []
+            if draft and verdict == "accepted":
+                raw_items = json.loads(draft["tasks_json"])
+                # Re-validate conflicts atomically inside BEGIN IMMEDIATE before inserting any task
+                try:
+                    revalidated = self._validate_task_batch_locked(
+                        draft["desk"],
+                        raw_items,
+                        is_admin=bool(payload.get("allow_cross_desk")),
+                    )
+                    published = self._insert_validated_tasks_locked(
+                        draft["desk"],
+                        revalidated,
+                        author_handle=draft["handle"],
+                        origin="dynamic",
+                        lean_checked_at=now,
+                    )
+                except StoreError as exc:
+                    final_verdict = "rejected"
+                    final_diag = f"conflict at publish time ({exc.code}): {exc.message}"
+
+            final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
+            job_state = "completed" if final_verdict in ("accepted", "rejected") else "failed"
+            self._conn.execute(
+                "UPDATE jobs SET state=?, stage=?, result_json=?, finished_at=? WHERE id=?",
+                (job_state, final_verdict, json.dumps(final_body, ensure_ascii=False), now, job_id),
+            )
+            outcome["verdict"] = final_verdict
+            if published:
+                outcome["published_tasks"] = published
+            if final_diag:
+                outcome["diagnostic"] = final_diag
+
+        # -------------------- 2. verify --------------------
+        elif job["kind"] == "verify":
+            sub_id = job["target_id"]
+            sub = self._conn.execute("SELECT * FROM submissions WHERE id = ?", (sub_id,)).fetchone()
+            task = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (sub["task_id"],)).fetchone()
+            points_awarded = 0
+            final_verdict = verdict
+            final_diag = diagnostic
+            sub_state = verdict
+
+            if final_verdict == "accepted":
+                # Enforce business rules BEFORE any proof publication
+                status = task["status"]
+                if status == "open" and sub["kind"] == "prove" and task["origin"] == "seed" and self.desk_task_status:
+                    # The original Desk may have solved this task since import; the hook also closes the row.
+                    status = self.desk_task_status(task)
+                if status != "open":
+                    # Late concurrent proof: DO NOT overwrite canonical proof or verified-imports!
+                    sub_state = "superseded"
+                    final_diag = f"task already {status} before verification finished"
+                elif sub["kind"] == "cut":
+                    children = body.get("children") or manifest.get("children") or []
+                    child_descs = body.get("child_descriptions") or manifest.get("child_descriptions") or []
+                    norm_children = [policy.normalize_statement(str(c)) for c in children if str(c).strip()]
+                    if not (policy.MIN_CUT_PREMISES <= len(norm_children) <= policy.MAX_CUT_PREMISES):
+                        final_verdict = "rejected"
+                        sub_state = "rejected"
+                        final_diag = f"cut must produce {policy.MIN_CUT_PREMISES}..{policy.MAX_CUT_PREMISES} non-empty premises"
+                    elif len(set(norm_children)) != len(norm_children):
+                        final_verdict = "rejected"
+                        sub_state = "rejected"
+                        final_diag = "cut contains duplicate premises"
+                    else:
+                        # Stage & record verified cut proof ONLY after premise checks pass
+                        entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
+                            sub, manifest, now, ci_backend=job_ci_backend
+                        )
+                        created_children = self._register_cut_locked(sub, task, norm_children, child_descs, decl_name, now)
+                        post_commit_writes.extend(writes)
+                        rebuild_index = True
+                        points_awarded = 1
+                        outcome["children"] = created_children
+                        outcome["parent_id"] = task["id"]
+                elif sub["kind"] == "prove":
+                    entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
+                        sub, manifest, now, ci_backend=job_ci_backend
+                    )
+                    points_awarded = self._task_points(task, now)
+                    self._conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status='proved', resolved_module=?, resolved_sha256=?,
+                            resolved_decl=?, canonical_submission_id=?, updated_at=?
+                        WHERE id=? AND status='open'
+                        """,
+                        (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
+                    )
+                    sup_cur = self._conn.execute(
+                        "UPDATE reductions SET state='superseded' WHERE parent_id=? AND state='live'",
+                        (task["id"],),
+                    )
+                    if sup_cur.rowcount > 0:
+                        outcome["affected_parents"] = [task["id"]]
+                    post_commit_writes.extend(writes)
+                    rebuild_index = True
+                    self._check_ready_assemblies_locked(task["id"], now)
+                elif sub["kind"] == "refute":
+                    entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
+                        sub, manifest, now, ci_backend=job_ci_backend
+                    )
+                    points_awarded = self._task_points(task, now)
+                    self._conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status='refuted', resolved_module=?, resolved_sha256=?,
+                            resolved_decl=?, canonical_submission_id=?, updated_at=?
+                        WHERE id=? AND status='open'
+                        """,
+                        (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
+                    )
+                    affected_parents = [
+                        r["parent_id"]
+                        for r in self._conn.execute(
+                            """
+                            SELECT DISTINCT parent_id FROM reductions
+                            WHERE state='live' AND (
+                                parent_id = ?
+                                OR id IN (SELECT reduction_id FROM reduction_premises WHERE child_task_id = ?)
+                            )
+                            """,
+                            (task["id"], task["id"]),
+                        ).fetchall()
+                    ]
+                    self._conn.execute(
+                        """
+                        UPDATE reductions SET state='refuted'
+                        WHERE state='live' AND (
+                            parent_id = ?
+                            OR id IN (SELECT reduction_id FROM reduction_premises WHERE child_task_id = ?)
+                        )
+                        """,
+                        (task["id"], task["id"]),
+                    )
+                    if affected_parents:
+                        outcome["affected_parents"] = affected_parents
+                    post_commit_writes.extend(writes)
+                    rebuild_index = True
+
+            final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
+            job_state = "completed" if final_verdict in ("accepted", "rejected") else "failed"
+            self._conn.execute(
+                "UPDATE jobs SET state=?, stage=?, result_json=?, finished_at=? WHERE id=?",
+                (job_state, sub_state, json.dumps(final_body, ensure_ascii=False), now, job_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE submissions
+                SET state=?, manifest_json=?, diagnostic=?, points_awarded=?, elapsed_ms=?, finished_at=?
+                WHERE id=?
+                """,
+                (sub_state, json.dumps(manifest, ensure_ascii=False), final_diag, points_awarded, elapsed_ms, now, sub_id),
+            )
+            outcome["verdict"] = final_verdict
+            outcome["submission_state"] = sub_state
+            outcome["submission_id"] = sub_id
+            outcome["points_awarded"] = points_awarded
+
+        # -------------------- 3. assembly --------------------
+        elif job["kind"] == "assembly":
+            red_id = job["target_id"]
+            red = self._conn.execute("SELECT * FROM reductions WHERE id = ?", (red_id,)).fetchone()
+            parent = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (red["parent_id"],)).fetchone() if red else None
+            final_verdict = verdict
+            final_diag = diagnostic
+
+            if final_verdict == "accepted" and red and parent and red["state"] == "live" and parent["status"] == "open":
+                asm_mod = payload["module"]
+                asm_file = payload["entry_file"]
+                asm_src_text = (payload.get("sources") or {}).get(asm_file, "")
+                asm_src = asm_src_text.encode("utf-8")
+                if not asm_src:
+                    final_verdict = "error"
+                    final_diag = "missing assembly source in payload"
+                else:
+                    asm_dest = policy.safe_join(self.proofs_dir, asm_file)
+                    sha = policy.sha256_bytes(asm_src)
+                    decl = policy.extract_theorem_name(asm_src_text, asm_mod)
+                    self._conn.execute(
+                        """
+                        INSERT INTO verified_proofs(
+                            module, desk, task_id, submission_id, entry_file, entry_sha256,
+                            decl_name, files_json, manifest_json, verified_at, ci_backend
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            asm_mod, red["desk"], red["parent_id"], f"asm:{red_id}", asm_file, sha,
+                            decl,
+                            json.dumps([{"path": asm_file, "sha256": sha, "bytes": len(asm_src)}]),
+                            json.dumps(manifest, ensure_ascii=False), now, job_ci_backend,
+                        ),
+                    )
+                    self._conn.execute("UPDATE reductions SET state='completed', completed_at=? WHERE id=?", (now, red_id))
+                    self._conn.execute(
+                        "UPDATE reductions SET state='superseded' WHERE parent_id=? AND id!=? AND state='live'",
+                        (red["parent_id"], red_id),
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status='proved', resolved_module=?, resolved_sha256=?,
+                            resolved_decl=?, canonical_submission_id=?, updated_at=?
+                        WHERE id=? AND status='open'
+                        """,
+                        (asm_mod, sha, decl, f"asm:{red_id}", now, red["parent_id"]),
+                    )
+                    outcome["parent_id"] = red["parent_id"]
+                    outcome["affected_parents"] = [red["parent_id"]]
+                    post_commit_writes.append((asm_dest, asm_src))
+                    rebuild_index = True
+                    self._check_ready_assemblies_locked(red["parent_id"], now)
+
+            final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
+            job_state = "completed" if final_verdict in ("accepted", "rejected") else "failed"
+            self._conn.execute(
+                "UPDATE jobs SET state=?, stage=?, result_json=?, finished_at=? WHERE id=?",
+                (job_state, final_verdict, json.dumps(final_body, ensure_ascii=False), now, job_id),
+            )
+            outcome["verdict"] = final_verdict
+
+        return outcome, post_commit_writes, rebuild_index
+
     def _prepare_and_record_proof_locked(
-        self, sub: sqlite3.Row, manifest: dict[str, Any], now: int
+        self, sub: sqlite3.Row, manifest: dict[str, Any], now: int, *, ci_backend: str = "v3"
     ) -> tuple[str, str, list[tuple[Path, bytes]]]:
         """Validate submission files, insert immutable verified_proofs rows, return deferred disk writes."""
         sub_dir = self.submissions_dir / sub["id"]
@@ -2284,14 +2385,14 @@ class PlatformStore:
                 """
                 INSERT INTO verified_proofs(
                     module, desk, task_id, submission_id, entry_file, entry_sha256,
-                    decl_name, files_json, manifest_json, verified_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    decl_name, files_json, manifest_json, verified_at, ci_backend
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     mod, sub["desk"], sub["task_id"], sub["id"], f["path"], sha,
                     decl,
                     json.dumps(files if f["path"] == sub["entry_file"] else [f]),
-                    json.dumps(manifest, ensure_ascii=False), now,
+                    json.dumps(manifest, ensure_ascii=False), now, ci_backend,
                 ),
             )
             writes.append((dest, data))
@@ -2429,12 +2530,18 @@ class PlatformStore:
                 "statement_sha256": parent["statement_sha256"],
                 "sources": {asm_file: asm_source},
             }
+            asm_backend = self.current_dispatch_mode()
             self._conn.execute(
                 """
-                INSERT INTO jobs(id, kind, desk, target_id, capability, payload_json, state, stage, created_at)
-                VALUES(?,?,?,?,?,?,?,?,?)
+                INSERT INTO jobs(
+                    id, kind, desk, target_id, capability, ci_backend,
+                    payload_json, state, stage, created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
                 """,
-                (job_id, "assembly", red["desk"], red["id"], "standard", json.dumps(payload, ensure_ascii=False), "queued", "queued", now),
+                (
+                    job_id, "assembly", red["desk"], red["id"], "standard", asm_backend,
+                    json.dumps(payload, ensure_ascii=False), "queued", "queued", now,
+                ),
             )
 
     # ------------------------------------------------------------------
@@ -2500,7 +2607,7 @@ class PlatformStore:
                 LEFT JOIN tasks t ON t.id = vp.task_id
                 LEFT JOIN submissions s ON s.id = vp.submission_id
                 LEFT JOIN actors a ON a.id = s.actor_id
-                WHERE vp.archived_commit_sha IS NULL
+                WHERE vp.archived_commit_sha IS NULL AND vp.ci_backend = 'v3'
                 ORDER BY vp.verified_at ASC, vp.module ASC
                 LIMIT ?
                 """,
@@ -2608,6 +2715,320 @@ class PlatformStore:
         return {"archived": len(updated_modules), "modules": updated_modules}
 
     # ------------------------------------------------------------------
+    # CI v4 Push Dispatch & Webhook State Machine
+    # ------------------------------------------------------------------
+
+    def read_submission_files(self, submission_id: str) -> dict[str, bytes]:
+        with self._lock:
+            row = self._conn.execute("SELECT files_json FROM submissions WHERE id = ?", (submission_id,)).fetchone()
+            if not row:
+                raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
+            file_records = json.loads(row["files_json"] or "[]")
+        sub_dir = self.submissions_dir / submission_id
+        out: dict[str, bytes] = {}
+        for rec in file_records:
+            rel = str(rec.get("path") or "").strip()
+            if not rel:
+                continue
+            p = policy.safe_join(sub_dir, rel)
+            out[rel] = p.read_bytes()
+        return out
+
+    def list_pending_ci_v4_jobs(self, *, limit: int = 16) -> list[dict[str, Any]]:
+        now = int(time.time())
+        cap = max(1, min(64, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT j.*,
+                       s.handle AS sub_handle,
+                       s.model AS sub_model,
+                       s.harness AS sub_harness,
+                       s.harness_version AS sub_harness_version,
+                       d.handle AS draft_handle,
+                       d.tasks_json AS draft_tasks_json
+                FROM jobs j
+                LEFT JOIN submissions s ON j.kind = 'verify' AND s.id = j.target_id
+                LEFT JOIN pending_task_drafts d ON j.kind = 'check_statement' AND d.job_id = j.id
+                WHERE j.ci_backend = 'v4'
+                  AND j.state = 'queued'
+                  AND j.ci_v4_dispatched_at IS NULL
+                  AND j.ci_v4_next_retry_at <= ?
+                ORDER BY
+                    CASE j.kind WHEN 'check_statement' THEN 0 WHEN 'assembly' THEN 1 ELSE 2 END,
+                    j.created_at ASC
+                LIMIT ?
+                """,
+                (now, cap),
+            ).fetchall()
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                draft_modules: dict[str, str] = {}
+                if r["draft_tasks_json"]:
+                    try:
+                        for t in json.loads(r["draft_tasks_json"]):
+                            if isinstance(t, dict) and t.get("id") and t.get("module"):
+                                draft_modules[str(t["id"])] = str(t["module"])
+                    except ValueError:
+                        pass
+                items.append({
+                    "id": r["id"],
+                    "kind": r["kind"],
+                    "desk": r["desk"],
+                    "target_id": r["target_id"],
+                    "capability": r["capability"],
+                    "created_at": int(r["created_at"]),
+                    "payload": json.loads(r["payload_json"] or "{}"),
+                    "submitter": r["sub_handle"] or r["draft_handle"] or "contributor",
+                    "model": r["sub_model"] or "",
+                    "harness": r["sub_harness"] or "",
+                    "harness_version": r["sub_harness_version"] or "",
+                    "draft_modules": draft_modules,
+                })
+            return items
+
+    def mark_ci_v4_dispatched(self, job_id: str) -> None:
+        now = int(time.time())
+        with self._tx():
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET ci_v4_dispatched_at = ?,
+                    ci_v4_attempts = ci_v4_attempts + 1,
+                    ci_v4_last_error = '',
+                    stage = CASE WHEN state = 'queued' THEN 'submitted_v4' ELSE stage END
+                WHERE id = ? AND ci_backend = 'v4'
+                """,
+                (now, job_id),
+            )
+
+    def record_ci_v4_dispatch_error(self, job_id: str, error: str) -> None:
+        now = int(time.time())
+        with self._tx():
+            row = self._conn.execute(
+                "SELECT ci_v4_attempts FROM jobs WHERE id = ? AND ci_backend = 'v4'", (job_id,)
+            ).fetchone()
+            attempts = (int(row["ci_v4_attempts"]) + 1) if row else 1
+            backoff = min(60, 5 * (2 ** min(attempts - 1, 4)))
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET ci_v4_attempts = ?, ci_v4_next_retry_at = ?, ci_v4_last_error = ?
+                WHERE id = ? AND ci_backend = 'v4' AND state = 'queued' AND ci_v4_dispatched_at IS NULL
+                """,
+                (attempts, now + backoff, str(error)[:1000], job_id),
+            )
+
+    def reject_ci_v4_dispatch(self, job_id: str, diagnostic: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        post_commit_writes: list[tuple[Path, bytes]] = []
+        rebuild_index = False
+        with self._tx():
+            job = self._conn.execute("SELECT * FROM jobs WHERE id = ? AND ci_backend = 'v4'", (job_id,)).fetchone()
+            if not job or job["state"] not in ("queued", "running"):
+                return None
+            body = {"verdict": "rejected", "diagnostic": diagnostic, "manifest": {}, "elapsed_ms": 0}
+            outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+        if post_commit_writes or rebuild_index:
+            with self._lock:
+                for dest, data in post_commit_writes:
+                    atomic_write_bytes(dest, data)
+                if rebuild_index:
+                    self._rebuild_verified_index_locked()
+        return outcome
+
+    def apply_ci_v4_event(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Idempotently ingest a CI v4 /events webhook callback."""
+        event_id = str(payload.get("event_id") or "").strip()
+        event_type = str(payload.get("event_type") or "").strip().lower()
+        raw_job_id = str(payload.get("job_id") or "").strip()
+        if not event_id or not raw_job_id or event_type not in ("running", "phase", "completed", "cancelled"):
+            raise StoreError("invalid_webhook", "missing or invalid event_id, job_id, or event_type")
+
+        sub_idx: int | None = None
+        parent_job_id = raw_job_id
+        m_sub = re.fullmatch(r"(.+)__s(\d+)", raw_job_id)
+        if m_sub:
+            parent_job_id = m_sub.group(1)
+            sub_idx = int(m_sub.group(2))
+
+        now = int(time.time())
+        post_commit_writes: list[tuple[Path, bytes]] = []
+        rebuild_index = False
+
+        with self._tx():
+            dup = self._conn.execute("SELECT 1 FROM ci_v4_events WHERE event_id = ?", (event_id,)).fetchone()
+            if dup:
+                return {"ok": True, "duplicate": True, "job_id": parent_job_id, "event_type": event_type}
+
+            job = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (parent_job_id,)).fetchone()
+            if not job:
+                return {"ok": True, "ignored": True, "reason": "unknown_job", "job_id": parent_job_id}
+
+            self._conn.execute(
+                "INSERT INTO ci_v4_events(event_id, job_id, event_type, received_at) VALUES(?,?,?,?)",
+                (event_id, raw_job_id, event_type, now),
+            )
+
+            # Terminal state monotonicity: never regress completed/failed/cancelled jobs
+            if job["state"] in ("completed", "failed", "cancelled"):
+                return {"ok": True, "ignored": True, "reason": "already_terminal", "job_id": parent_job_id}
+
+            phase = str(payload.get("phase") or event_type).strip()[:64]
+            worker_id = str(payload.get("worker_id") or "").strip() or None
+
+            if event_type in ("running", "phase"):
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET state = 'running',
+                        stage = ?,
+                        worker_id = COALESCE(?, worker_id),
+                        started_at = COALESCE(started_at, ?),
+                        ci_v4_dispatched_at = COALESCE(ci_v4_dispatched_at, ?)
+                    WHERE id = ? AND state IN ('queued', 'running')
+                    """,
+                    (phase, worker_id, now, now, parent_job_id),
+                )
+                if job["kind"] == "verify":
+                    self._conn.execute(
+                        "UPDATE submissions SET state='running', started_at=COALESCE(started_at, ?) WHERE id=? AND state='queued'",
+                        (now, job["target_id"]),
+                    )
+                return {"ok": True, "job_id": parent_job_id, "event_type": event_type, "stage": phase}
+
+            if event_type == "cancelled":
+                self._conn.execute(
+                    "UPDATE jobs SET state='cancelled', stage='cancelled', finished_at=? WHERE id=? AND state IN ('queued', 'running')",
+                    (now, parent_job_id),
+                )
+                if job["kind"] == "verify":
+                    self._conn.execute(
+                        "UPDATE submissions SET state='cancelled', finished_at=? WHERE id=? AND state IN ('queued', 'running')",
+                        (now, job["target_id"]),
+                    )
+                return {"ok": True, "job_id": parent_job_id, "event_type": "cancelled"}
+
+            # event_type == "completed"
+            verdict = str(payload.get("verdict") or "").strip().lower()
+            if verdict not in ("accepted", "rejected", "error"):
+                status_str = str(payload.get("status") or "").strip().lower()
+                verdict = status_str if status_str in ("accepted", "rejected", "error") else "error"
+            diagnostic = str(payload.get("diagnostic") or "")
+            error_code = str(payload.get("error_code") or "").strip()
+            if error_code and error_code not in diagnostic:
+                diagnostic = f"[{error_code}] {diagnostic}".strip()
+            manifest = payload.get("manifest") if isinstance(payload.get("manifest"), dict) else {}
+            metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+            elapsed_ms = int(metrics.get("total_ms") or 0)
+
+            # Multi-statement check_statement batch aggregation
+            if job["kind"] == "check_statement" and sub_idx is not None:
+                job_payload = json.loads(job["payload_json"] or "{}")
+                total_stmts = len(job_payload.get("statements") or [])
+                subresults: dict[str, Any] = json.loads(job["ci_v4_subresults_json"] or "{}")
+                subresults[str(sub_idx)] = {"verdict": verdict, "diagnostic": diagnostic, "error_code": error_code}
+                self._conn.execute(
+                    "UPDATE jobs SET ci_v4_subresults_json = ?, worker_id = COALESCE(?, worker_id) WHERE id = ?",
+                    (json.dumps(subresults, ensure_ascii=False), worker_id, parent_job_id),
+                )
+                if verdict == "accepted" and len(subresults) < total_stmts:
+                    self._conn.execute(
+                        "UPDATE jobs SET state='running', stage=? WHERE id=?",
+                        (f"checking {len(subresults)}/{total_stmts}", parent_job_id),
+                    )
+                    return {
+                        "ok": True,
+                        "job_id": parent_job_id,
+                        "event_type": "completed",
+                        "partial": True,
+                        "checked": len(subresults),
+                        "total": total_stmts,
+                    }
+                if verdict != "accepted":
+                    agg_verdict = verdict
+                    agg_diag = f"statement[{sub_idx}]: {diagnostic}".strip()
+                else:
+                    verdicts = [str(v.get("verdict") or "error") for v in subresults.values()]
+                    if all(v == "accepted" for v in verdicts):
+                        agg_verdict = "accepted"
+                        agg_diag = ""
+                    elif any(v == "rejected" for v in verdicts):
+                        agg_verdict = "rejected"
+                        agg_diag = "; ".join(
+                            f"statement[{k}]: {v.get('diagnostic', '')}"
+                            for k, v in sorted(subresults.items())
+                            if v.get("verdict") != "accepted"
+                        )
+                    else:
+                        agg_verdict = "error"
+                        agg_diag = diagnostic or "statement check error"
+                body = {
+                    "verdict": agg_verdict,
+                    "diagnostic": agg_diag,
+                    "manifest": manifest,
+                    "elapsed_ms": elapsed_ms,
+                    "ci_v4_metrics": metrics,
+                }
+            else:
+                if worker_id:
+                    self._conn.execute("UPDATE jobs SET worker_id = ? WHERE id = ?", (worker_id, parent_job_id))
+                body = {
+                    "verdict": verdict,
+                    "diagnostic": diagnostic,
+                    "manifest": manifest,
+                    "elapsed_ms": elapsed_ms,
+                    "ci_v4_metrics": metrics,
+                    "error_code": error_code or None,
+                }
+
+            outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+
+        if post_commit_writes or rebuild_index:
+            with self._lock:
+                for dest, data in post_commit_writes:
+                    atomic_write_bytes(dest, data)
+                if rebuild_index:
+                    self._rebuild_verified_index_locked()
+
+        return {"ok": True, **outcome}
+
+    def apply_ci_v4_archived(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Idempotently ingest a CI v4 /archived webhook callback."""
+        event_id = str(payload.get("event_id") or "").strip()
+        job_id = str(payload.get("job_id") or "").strip()
+        module = str(payload.get("module") or "").strip()
+        archive_status = str(payload.get("archive_status") or "").strip().lower()
+        if not event_id or not job_id or not module or archive_status not in ("archived", "conflict"):
+            raise StoreError("invalid_webhook", "missing or invalid archive webhook fields")
+
+        now = int(time.time())
+        with self._tx():
+            dup = self._conn.execute("SELECT 1 FROM ci_v4_events WHERE event_id = ?", (event_id,)).fetchone()
+            if dup:
+                return {"ok": True, "duplicate": True, "module": module, "entries": []}
+            self._conn.execute(
+                "INSERT INTO ci_v4_events(event_id, job_id, event_type, received_at) VALUES(?,?,?,?)",
+                (event_id, job_id, f"archive:{archive_status}", now),
+            )
+
+        if archive_status != "archived":
+            with self._tx():
+                self._audit_locked(
+                    "proof.archive_conflict",
+                    "ci-v4",
+                    module,
+                    {"job_id": job_id, "error": str(payload.get("error") or "")[:500]},
+                )
+            return {"ok": True, "archive_status": "conflict", "module": module, "entries": []}
+
+        commit_sha = str(payload.get("commit_sha") or "").strip().lower()
+        pr_url = str(payload.get("pr_url") or "").strip()
+        entry = {"module": module, "commit_sha": commit_sha, "pr_url": pr_url}
+        out = self.mark_proofs_archived([entry], actor_handle="ci-v4")
+        return {"ok": True, "archive_status": "archived", "module": module, "entries": [entry], **out}
+
+    # ------------------------------------------------------------------
     # Rankings, Workers & Overview
     # ------------------------------------------------------------------
 
@@ -2653,11 +3074,20 @@ class PlatformStore:
             job_counts = dict(
                 self._conn.execute("SELECT state, COUNT(*) FROM jobs GROUP BY state").fetchall()
             )
+            backend_inflight = dict(
+                self._conn.execute(
+                    "SELECT ci_backend, COUNT(*) FROM jobs WHERE state IN ('queued', 'running') GROUP BY ci_backend"
+                ).fetchall()
+            )
             verified_count = self._conn.execute("SELECT COUNT(*) FROM verified_proofs").fetchone()[0]
         workers = self.list_workers()
         return {
             "policy_version": policy.POLICY_VERSION,
             "lean_toolchain": policy.LEAN_TOOLCHAIN,
+            "ci_dispatch_mode": self.current_dispatch_mode(),
+            "ci_v4_configured": bool(ci_v4.get_ci_v4_token()),
+            "ci_v3_inflight": int(backend_inflight.get("v3", 0)),
+            "ci_v4_inflight": int(backend_inflight.get("v4", 0)),
             "verified_imports_count": verified_count,
             "verified_imports_sha256": self.verified_imports_sha256(),
             "tasks": task_counts,

@@ -66,6 +66,11 @@ services:
       # Community donation reconciliation; the values stay in the server env file, never in the repo.
       AFDIAN_USER_ID: ${AFDIAN_USER_ID:-}
       AFDIAN_TOKEN: ${AFDIAN_TOKEN:-}
+      # Dual-track CI v4 dispatch (values stay in server prod.env or /credentials/ci-v4-token)
+      GOLDBACH_CI_DISPATCH_MODE: ${GOLDBACH_CI_DISPATCH_MODE:-}
+      GOLDBACH_CI_V4_URL: ${GOLDBACH_CI_V4_URL:-}
+      GOLDBACH_CI_V4_TOKEN: ${GOLDBACH_CI_V4_TOKEN:-}
+      GOLDBACH_CI_V4_CALLBACK_URL: ${GOLDBACH_CI_V4_CALLBACK_URL:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       HTTP_PROXY: ${HTTP_PROXY:-}
       NO_PROXY: ${NO_PROXY:-}

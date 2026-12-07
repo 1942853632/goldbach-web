@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import bridge, policy
+from . import bridge, ci_v4, policy
 from .store import PlatformStore, StoreError
 
 LOG = logging.getLogger("goldbach.control_plane")
@@ -221,12 +221,55 @@ class ControlPlane:
         public_origin: str,
         cli_path: Path | None = None,
         app_view: Any = None,
+        ci_v4_client: ci_v4.CiV4Client | None = None,
+        start_ci_v4_dispatcher: bool = True,
     ):
         self.store = store
         self.public_origin = public_origin.rstrip("/")
         self.cli_path = cli_path or (Path(__file__).resolve().parents[3] / "tools" / "gb.py")
         self.app_view = app_view
         self.started_at = int(time.time())
+        self.ci_v4_dispatcher = ci_v4.CiV4Dispatcher(
+            self.store,
+            public_origin=self.public_origin,
+            client=ci_v4_client,
+            on_job_rejected=self._sync_completed_job_outcome,
+        )
+        if start_ci_v4_dispatcher:
+            self.ci_v4_dispatcher.start()
+
+    def dispatch_mode(self) -> str:
+        return self.store.current_dispatch_mode()
+
+    def ci_v4_configured(self) -> bool:
+        return bool(self.ci_v4_dispatcher.client.token)
+
+    def _sync_completed_job_outcome(self, job_id: str, res: dict[str, Any]) -> None:
+        if self.app_view is None:
+            return
+        if res.get("verdict") == "accepted":
+            if res.get("kind") == "check_statement":
+                pub_items = res.get("published_tasks") or res.get("tasks") or []
+                pub_ids = [t["id"] for t in pub_items if isinstance(t, dict) and "id" in t]
+                bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=pub_ids or None)
+            else:
+                bridge.sync_verified_to_desk(self.app_view, self.store, job_id, res)
+                sync_ids: list[str] = []
+                for c in res.get("children") or []:
+                    cid = c["id"] if isinstance(c, dict) else (str(c) if isinstance(c, str) else "")
+                    if cid:
+                        sync_ids.append(cid)
+                if isinstance(res.get("parent_id"), str) and res["parent_id"]:
+                    sync_ids.append(res["parent_id"])
+                for pid in res.get("affected_parents") or []:
+                    if isinstance(pid, str) and pid:
+                        sync_ids.append(pid)
+                if sync_ids:
+                    bridge.sync_dynamic_tasks_to_desks(
+                        self.app_view, self.store, task_ids=list(dict.fromkeys(sync_ids))
+                    )
+        elif res.get("verdict") in ("rejected", "error"):
+            bridge.sync_rejected_to_desk(self.app_view, self.store, job_id, res)
 
     def render_cli_bytes(self) -> bytes:
         text = self.cli_path.read_text(encoding="utf-8")
@@ -243,6 +286,10 @@ class ControlPlane:
         ov = self.store.overview()
         return {
             "policy_version": ov.get("policy_version"),
+            "ci_dispatch_mode": ov.get("ci_dispatch_mode", "v3"),
+            "ci_v4_configured": ov.get("ci_v4_configured", False),
+            "ci_v3_inflight": ov.get("ci_v3_inflight", 0),
+            "ci_v4_inflight": ov.get("ci_v4_inflight", 0),
             "workers_online": ov.get("workers_online", 0),
             "workers_total": ov.get("workers_total", 0),
             "verified_overlay_count": ov.get("verified_imports_count", 0),
@@ -256,6 +303,10 @@ class ControlPlane:
         return bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store)
 
     def close(self) -> None:
+        try:
+            self.ci_v4_dispatcher.stop()
+        except Exception:
+            pass
         self.store.close()
 
     @staticmethod
@@ -501,6 +552,8 @@ class ControlPlane:
                     if res.get("status") == "published" and self.app_view is not None:
                         pub_ids = [t["id"] for t in (res.get("tasks") or []) if isinstance(t, dict) and "id" in t]
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=pub_ids)
+                    elif res.get("ci_backend") == "v4":
+                        self.ci_v4_dispatcher.wake()
                     self._send_json(handler, 201 if res.get("status") == "published" else 202, res)
                     return
 
@@ -696,6 +749,10 @@ class ControlPlane:
                         harness=str(meta.get("harness", "")),
                         harness_version=str(meta.get("harness_version", "")),
                     )
+                    for old_v4_id in res.pop("_cancelled_v4_job_ids", ()):
+                        self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="superseded_by_new_submission")
+                    if res.get("ci_backend") == "v4":
+                        self.ci_v4_dispatcher.wake()
                     self._send_json(handler, 201, res)
                     return
 
@@ -703,7 +760,59 @@ class ControlPlane:
                 if m:
                     actor = require_auth("submit")
                     self._read_body(handler)
-                    self._send_json(handler, 200, self.store.cancel_submission(m.group(1), actor=actor))
+                    res = self.store.cancel_submission(m.group(1), actor=actor)
+                    for v4_id in res.pop("_cancelled_v4_job_ids", ()):
+                        self.ci_v4_dispatcher.cancel_remote_async(v4_id, reason="cancelled_by_user")
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/ci-v4/events":
+                    raw_body = self._read_body(handler)
+                    secret = self.ci_v4_dispatcher.client.token
+                    if not ci_v4.verify_ci_v4_webhook(
+                        secret,
+                        handler.headers.get("X-Goldbach-CI-Timestamp") or "",
+                        handler.headers.get("X-Goldbach-CI-Signature") or "",
+                        raw_body,
+                    ):
+                        raise StoreError("invalid_signature", "invalid CI v4 webhook signature", status=401)
+                    try:
+                        body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise StoreError("invalid_json", f"invalid JSON: {exc}")
+                    if not isinstance(body, dict):
+                        raise StoreError("invalid_json", "JSON body must be an object")
+                    res = self.store.apply_ci_v4_event(body)
+                    if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
+                        if res.get("verdict") in ("accepted", "rejected", "error"):
+                            self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)
+                        if res.get("verdict") == "accepted":
+                            # Wake dispatcher in case an accepted child proof unlocked a ready legacy assembly job
+                            self.ci_v4_dispatcher.wake()
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/ci-v4/archived":
+                    raw_body = self._read_body(handler)
+                    secret = self.ci_v4_dispatcher.client.token
+                    if not ci_v4.verify_ci_v4_webhook(
+                        secret,
+                        handler.headers.get("X-Goldbach-CI-Timestamp") or "",
+                        handler.headers.get("X-Goldbach-CI-Signature") or "",
+                        raw_body,
+                    ):
+                        raise StoreError("invalid_signature", "invalid CI v4 webhook signature", status=401)
+                    try:
+                        body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise StoreError("invalid_json", f"invalid JSON: {exc}")
+                    if not isinstance(body, dict):
+                        raise StoreError("invalid_json", "JSON body must be an object")
+                    res = self.store.apply_ci_v4_archived(body)
+                    entries = res.get("entries") or []
+                    if self.app_view is not None and entries and not res.get("duplicate"):
+                        bridge.sync_archived_to_desk(self.app_view, self.store, entries)
+                    self._send_json(handler, 200, res)
                     return
 
                 if path == "/api/v1/worker/heartbeat":
@@ -751,29 +860,7 @@ class ControlPlane:
                         lease_token=str(body.get("lease_token", "")),
                         body=body,
                     )
-                    if res.get("verdict") == "accepted" and self.app_view is not None:
-                        if res.get("kind") == "check_statement":
-                            pub_items = res.get("published_tasks") or res.get("tasks") or []
-                            pub_ids = [t["id"] for t in pub_items if isinstance(t, dict) and "id" in t]
-                            bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=pub_ids or None)
-                        else:
-                            bridge.sync_verified_to_desk(self.app_view, self.store, m.group(1), res)
-                            sync_ids: list[str] = []
-                            for c in res.get("children") or []:
-                                cid = c["id"] if isinstance(c, dict) else (str(c) if isinstance(c, str) else "")
-                                if cid:
-                                    sync_ids.append(cid)
-                            if isinstance(res.get("parent_id"), str) and res["parent_id"]:
-                                sync_ids.append(res["parent_id"])
-                            for pid in res.get("affected_parents") or []:
-                                if isinstance(pid, str) and pid:
-                                    sync_ids.append(pid)
-                            if sync_ids:
-                                bridge.sync_dynamic_tasks_to_desks(
-                                    self.app_view, self.store, task_ids=list(dict.fromkeys(sync_ids))
-                                )
-                    elif res.get("verdict") in ("rejected", "error") and self.app_view is not None:
-                        bridge.sync_rejected_to_desk(self.app_view, self.store, m.group(1), res)
+                    self._sync_completed_job_outcome(m.group(1), res)
                     self._send_json(handler, 200, res)
                     return
 
@@ -1040,6 +1127,10 @@ class ControlPlane:
             target_file=entry_file or None,
             desk_submission_id=desk_sub_id,
         )
+        for old_v4_id in sub.pop("_cancelled_v4_job_ids", ()):
+            self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="superseded_by_new_submission")
+        if sub.get("ci_backend") == "v4":
+            self.ci_v4_dispatcher.wake()
         self._send_json(
             handler,
             200,
@@ -1048,6 +1139,7 @@ class ControlPlane:
                 "submission_id": desk_sub_id or sub["submission_id"],
                 "control_plane_submission_id": sub["submission_id"],
                 "job_id": sub["job_id"],
+                "ci_backend": sub.get("ci_backend", "v3"),
                 "fast_track": False,
             },
         )

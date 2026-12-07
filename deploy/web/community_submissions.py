@@ -159,7 +159,7 @@ def workbench(db, session, lang, page):
             body.append("</section>")
     other_lang, other_label = ("zh", "中文") if en else ("en", "English")
     body.append(
-        f'<p><a href="/community/?lang={lang}">{tr("返回社区展廊", "Back to Community Showcase")}</a>'
+        f'<p><a href="/community/?lang={lang}">{tr("返回创意工坊", "Back to Creative Workshop")}</a>'
         f' · <a href="{DESK}?lang={other_lang}">{other_label}</a></p>'
     )
     return page(200, tr("社区作品工作台", "Community works desk"), "".join(body), lang)

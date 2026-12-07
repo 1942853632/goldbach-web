@@ -176,10 +176,16 @@ class PostRoutesMixin:
                 ):
                     ticket_info = verify_upload_ticket(app.SECRET, result["upload_ticket"], int(time.time()))
                     gap_id = ticket_info.get("gap") if isinstance(ticket_info, dict) else None
-                    if isinstance(gap_id, str) and (desk.gaps.get(gap_id) or {}).get("dynamic"):
+                    cp = getattr(app, "CONTROL_PLANE", None)
+                    route_to_cp = (cp is not None and cp.dispatch_mode() == "v4") or (
+                        isinstance(gap_id, str) and bool((desk.gaps.get(gap_id) or {}).get("dynamic"))
+                    )
+                    if route_to_cp:
                         parsed_up = urlsplit(str(result.get("upload_url") or ""))
                         if parsed_up.scheme and parsed_up.netloc:
                             result["upload_url"] = f"{parsed_up.scheme}://{parsed_up.netloc}/api/v1/desk-upload"
+                        elif getattr(app, "PUBLIC_ORIGIN", ""):
+                            result["upload_url"] = f"{str(app.PUBLIC_ORIGIN).rstrip('/')}/api/v1/desk-upload"
         except (ValueError, TypeError, KeyError, OSError):
             return self.reply(400, b'{"error":"invalid request body"}')
         except sqlite3.Error as error:

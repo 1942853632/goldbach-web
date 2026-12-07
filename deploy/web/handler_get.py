@@ -561,10 +561,20 @@ class GetRoutesMixin:
             return self._get_desk_task_module(desk, slug, url)
         if path == "/health":
             status, frontend = static_release.health(app.SITE_REVISION)
+            cp = getattr(app, "CONTROL_PLANE", None)
+            extra_ci = (
+                {
+                    "ci_dispatch_mode": cp.dispatch_mode(),
+                    "ci_v4_configured": cp.ci_v4_configured(),
+                }
+                if cp is not None and hasattr(cp, "dispatch_mode")
+                else {}
+            )
             return self.reply(
                 status,
                 json.dumps({
                     **frontend,
+                    **extra_ci,
                     "catalogue_revision": app.RELEASE_SHA,
                     "site_revision": app.SITE_REVISION,
                 }).encode(),
