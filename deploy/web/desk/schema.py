@@ -261,7 +261,7 @@ def init_desk_db(desk, openings):
             CREATE INDEX IF NOT EXISTS pending_pool ON reward_pools(closes_at) WHERE finalized_at IS NULL;
             CREATE INDEX IF NOT EXISTS pool_submissions ON goldbach_leases(reward_pool_id,received_at);
             CREATE UNIQUE INDEX IF NOT EXISTS shared_receipt ON goldbach_leases(receipt_id) WHERE receipt_id IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS goldbach_leases_open_gap
+            CREATE INDEX IF NOT EXISTS goldbach_leases_gap_open
                 ON goldbach_leases(gap, expires_at, submitted_at, reward_pool_id, received_at)
                 WHERE released_at IS NULL AND finished_at IS NULL;
             CREATE VIEW IF NOT EXISTS public_reward_pools AS
