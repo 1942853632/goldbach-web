@@ -173,6 +173,15 @@ def desk_claim_counts(cache, desk):
     cache.claim_counts_misses += 1
     with desk.transaction() as conn:
         counts = desk.claim_counts(conn, int(time.time()))
+    ext_pending_fn = getattr(desk, "external_pending_fn", None)
+    if ext_pending_fn is not None:
+        try:
+            for gid, extra_pending in (ext_pending_fn() or {}).items():
+                if extra_pending > 0:
+                    active, pending = counts.get(gid, (0, 0))
+                    counts[gid] = (active, pending + extra_pending)
+        except Exception:
+            pass
     cache.claim_counts[desk] = (time.monotonic() + CLAIM_COUNTS_TTL, counts)
     return counts
 

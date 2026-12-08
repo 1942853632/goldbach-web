@@ -946,6 +946,68 @@ class ConfidentialDeskAndModerationTests(unittest.TestCase):
             uids = [r[0] for r in dconn.execute("SELECT github_uid FROM task_display_leases").fetchall()]
         self.assertEqual(uids, [502])
 
+    def test_display_renew_stops_and_releases_when_gap_is_proved_or_closed(self):
+        gap_id = SAMPLE_GAPS[0]["id"]
+        other_gap = SAMPLE_GAPS[1]["id"]
+        alice = self.issue_pass("alice", 601, 5000)
+        self.desk.external_pending_fn = lambda: {gap_id: 2}
+        try:
+            with patch.object(desk_mod.time, "time", return_value=5100):
+                st, reg = self.desk.display_lease("register", {"gap": gap_id}, alice, 5100)
+                self.assertEqual(st, 200)
+                self.assertEqual(reg["gap"], gap_id)
+                self.assertFalse(reg["task_closed"])
+                self.assertEqual(reg["gap_status"], "open")
+                self.assertEqual(reg["pending_verifications"], 2)
+                self.assertEqual(reg["reported_users"], 1)
+
+            # While still open, renew succeeds and reports live pending_verifications.
+            with patch.object(desk_mod.time, "time", return_value=5160):
+                st_ok, ren = self.desk.display_lease("renew", {"lease_id": reg["lease_id"]}, alice, 5160)
+                self.assertEqual(st_ok, 200)
+                self.assertFalse(ren["task_closed"])
+                self.assertEqual(ren["pending_verifications"], 2)
+                self.assertEqual(ren["reported_users"], 1)
+
+            # Another contributor settles the gap without calling report (writing the authoritative verdict row).
+            with self.desk.transaction(write=True) as conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS verdicts (
+                        run_id INTEGER PRIMARY KEY,
+                        body BLOB NOT NULL
+                    )
+                """)
+                conn.execute(
+                    "INSERT INTO verdicts(run_id, body) VALUES (?, ?)",
+                    (999001, json.dumps({
+                        "lemma_id": gap_id,
+                        "verdict": "ACCEPTED",
+                        "kind": "prove",
+                        "handle": "rival",
+                    }).encode("utf-8")),
+                )
+
+            # Subsequent renew-report MUST fail with 409 task_closed and release the stale display lease.
+            with patch.object(desk_mod.time, "time", return_value=5200):
+                st_closed, closed_res = self.desk.display_lease("renew", {"lease_id": reg["lease_id"]}, alice, 5200)
+                self.assertEqual(st_closed, 409)
+                self.assertEqual(closed_res["error"], "task_closed")
+                self.assertTrue(closed_res["task_closed"])
+                self.assertEqual(closed_res["gap_status"], "proved")
+                self.assertTrue(closed_res["lease_released"])
+
+            with closing(sqlite3.connect(self.desk.display_db)) as dconn:
+                rows = dconn.execute("SELECT * FROM task_display_leases WHERE github_uid = 601").fetchall()
+            self.assertEqual(rows, [])
+
+            # Because the stale lease was auto-released, alice can immediately register a new gap without --replace.
+            with patch.object(desk_mod.time, "time", return_value=5210):
+                st_new, new_res = self.desk.display_lease("register", {"gap": other_gap}, alice, 5210)
+                self.assertEqual(st_new, 200)
+                self.assertEqual(new_res["gap"], other_gap)
+        finally:
+            self.desk.external_pending_fn = None
+
     def test_tamper_diagnostic_logged_and_cli_local_guard(self):
         now = 30_000
         self.issue_pass("cheater", 77777, now)

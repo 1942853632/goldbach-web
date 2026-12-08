@@ -247,9 +247,10 @@ def site_dock(lang, prefix, *, inline=False):
 
 # Encapsulated per-snapshot board cache & thin state-bound wrappers.
 BOARD_CACHE = _board.BoardCache()
-for _desk in DESKS.values():
+for _slug, _desk in DESKS.items():
     _desk.external_resolved_fn = _board.external_resolved_for(BOARD_CACHE, DESKS, _desk)
     _desk.external_refuted_fn = _board.external_refuted_for(BOARD_CACHE, DESKS, _desk)
+    _desk.external_pending_fn = (lambda s=_slug: CONTROL_PLANE.store.pending_v3_only_counts(s))
     _desk.global_graph_fn = lambda: _board.global_graph_snapshot(BOARD_CACHE, DESKS)
 DETAIL_SLOTS = BOARD_CACHE.detail_slots
 STATUS_BUILD = BOARD_CACHE.status_build

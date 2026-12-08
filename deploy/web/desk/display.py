@@ -46,6 +46,49 @@ class DisplayMixin:
                 WHERE {where} GROUP BY gap,statement_sha256
             """, params)}
 
+    def _external_pending_for(self, gap_id):
+        ext_fn = getattr(self, "external_pending_fn", None)
+        if ext_fn is None:
+            return 0
+        try:
+            return int((ext_fn() or {}).get(gap_id, 0))
+        except Exception:
+            return 0
+
+    def _display_gap_status(self, conn, gap_id, now, *, expected_sha=None):
+        gap = next(self.research_gaps(conn, gap_id), None)
+        if not gap:
+            return {"closed": True, "http_status": 404, "error": "unknown_gap", "gap_status": "removed"}
+        sha = reductions.digest(gap["statement"])
+        if expected_sha is not None and sha != expected_sha:
+            return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "statement_changed"}
+        if gap.get("claims_closed"):
+            status_name = (
+                "refuted" if gap.get("refutation")
+                else "proved" if self.gap_is_resolved(conn, gap_id)
+                else "claims_closed"
+            )
+            return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": status_name}
+        pool = self.reward_pool(conn, gap)
+        cutoff = pool["closes_at"] if pool else None
+        if cutoff is not None:
+            if now >= cutoff:
+                return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "reward_window_closed"}
+        elif gap.get("refutation"):
+            return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "refuted"}
+        elif self.gap_is_resolved(conn, gap_id):
+            return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "proved"}
+        active, pending = self.claim_counts(conn, now, gap_id).get(gap_id, (0, 0))
+        pending += self._external_pending_for(gap_id)
+        return {
+            "closed": False,
+            "sha": sha,
+            "gap_status": "reward_window_open" if cutoff is not None else "open",
+            "active_claims": active,
+            "pending_verifications": pending,
+            "reward_closes_at": cutoff,
+        }
+
     def display_lease(self, action, body, auth, now):
         identity = verify_contributor_pass(self.secret, auth, now)
         if not identity:
@@ -61,19 +104,39 @@ class DisplayMixin:
             if not isinstance(gap_id, str):
                 return error(400, "invalid_gap")
             with self.transaction() as conn:
-                gap = next(self.research_gaps(conn, gap_id), None)
-                if not gap:
-                    return error(404, "unknown_gap")
-                if gap.get("claims_closed"):
-                    return error(409, "task_closed")
-                pool = self.reward_pool(conn, gap)
-                cutoff = pool["closes_at"] if pool else None
-                if cutoff is not None:
-                    if now >= cutoff:
-                        return error(409, "task_closed")
-                elif gap.get("refutation") or self.gap_is_resolved(conn, gap_id):
-                    return error(409, "task_closed")
-                sha = reductions.digest(gap["statement"])
+                gap_info = self._display_gap_status(conn, gap_id, now)
+            if gap_info["closed"]:
+                return error(gap_info["http_status"], gap_info["error"])
+            sha = gap_info["sha"]
+        else:
+            with closing(sqlite3.connect(self.display_db, timeout=15)) as db:
+                configure_connection(db, timeout_ms=15000, write=False)
+                existing = db.execute(
+                    "SELECT gap, statement_sha256, expires_at FROM task_display_leases "
+                    "WHERE lease_id=? AND github_uid=? AND desk=?",
+                    (lease_id, uid, self.slug),
+                ).fetchone()
+            if existing is None or existing[2] <= now:
+                return error(410, "display_lease_inactive")
+            gap_id, lease_sha = existing[0], existing[1]
+            with self.transaction() as conn:
+                gap_info = self._display_gap_status(conn, gap_id, now, expected_sha=lease_sha)
+            if gap_info["closed"]:
+                with db_write_lock(self.display_db), closing(sqlite3.connect(self.display_db, timeout=30)) as db, db:
+                    configure_connection(db, timeout_ms=30000, write=True)
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute(
+                        "DELETE FROM task_display_leases WHERE lease_id=? AND github_uid=? AND desk=?",
+                        (lease_id, uid, self.slug),
+                    )
+                return gap_info["http_status"], {
+                    "error": gap_info["error"],
+                    "gap": gap_id,
+                    "task_closed": True,
+                    "gap_status": gap_info["gap_status"],
+                    "lease_released": True,
+                }
+            sha = lease_sha
         with db_write_lock(self.display_db), closing(sqlite3.connect(self.display_db, timeout=30)) as db, db:
             configure_connection(db, timeout_ms=30000, write=True)
             db.execute("BEGIN IMMEDIATE")
@@ -84,7 +147,7 @@ class DisplayMixin:
                     UPDATE task_display_leases
                     SET handle=?, renewed_at=max(renewed_at,?), expires_at=max(expires_at,?)
                     WHERE lease_id=? AND github_uid=? AND desk=? AND expires_at>?
-                    RETURNING lease_id, gap, created_at, renewed_at, expires_at, credited_hours
+                    RETURNING lease_id, gap, statement_sha256, created_at, renewed_at, expires_at, credited_hours
                 """, (handle, now, deadline, lease_id, uid, self.slug, now)).fetchone()
             else:
                 if action == "switch":
@@ -105,7 +168,7 @@ class DisplayMixin:
                         renewed_at=max(renewed_at,excluded.renewed_at),
                         expires_at=max(expires_at,excluded.expires_at)
                     WHERE desk=excluded.desk AND gap=excluded.gap AND statement_sha256=excluded.statement_sha256
-                    RETURNING lease_id, gap, created_at, renewed_at, expires_at, credited_hours
+                    RETURNING lease_id, gap, statement_sha256, created_at, renewed_at, expires_at, credited_hours
                 """, (uid, self.slug, gap_id, sha, now, now, deadline, handle)).fetchone()
             if row is None:
                 if action == "renew":
@@ -115,7 +178,7 @@ class DisplayMixin:
                     (uid,),
                 ).fetchone()
                 return 409, {"error": "already_reporting", "lease_id": active[0], "desk": active[1], "gap": active[2]}
-            row_lease_id, row_gap, created_at, renewed_at, expires_at, credited_hours = row
+            row_lease_id, row_gap, row_sha, created_at, renewed_at, expires_at, credited_hours = row
             elapsed = max(0, renewed_at - created_at)
             completed_hours = elapsed // HEARTBEAT_BONUS_SECONDS
             credited_now = 0
@@ -137,8 +200,18 @@ class DisplayMixin:
                 "SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits WHERE desk=? AND github_uid=?",
                 (self.slug, uid),
             ).fetchone()[0]
-            return 200, {
+            reported_users = db.execute(
+                "SELECT COUNT(*) FROM task_display_leases WHERE desk=? AND gap=? AND statement_sha256=? AND expires_at>?",
+                (self.slug, row_gap, row_sha, now),
+            ).fetchone()[0]
+            payload = {
                 "lease_id": row_lease_id,
+                "gap": row_gap,
+                "task_closed": False,
+                "gap_status": gap_info["gap_status"],
+                "active_claims": gap_info["active_claims"],
+                "pending_verifications": gap_info["pending_verifications"],
+                "reported_users": reported_users,
                 "expires_at": expires_at,
                 "elapsed_seconds": elapsed,
                 "credited_hours": credited_hours,
@@ -146,6 +219,9 @@ class DisplayMixin:
                 "heartbeat_bonus_points": total_bonus,
                 "next_bonus_at": created_at + (credited_hours + 1) * HEARTBEAT_BONUS_SECONDS,
             }
+            if gap_info["reward_closes_at"] is not None:
+                payload["reward_closes_at"] = gap_info["reward_closes_at"]
+            return 200, payload
 
     def heartbeat_ranking_totals(self, now):
         with closing(sqlite3.connect(self.display_db, timeout=15)) as db:
