@@ -64,6 +64,7 @@ class BoardCache:
         self.refreshing = set()
         self.refresh_lock = Lock()
         self.claim_counts = {}
+        self.claim_counts_stale = {}
         self.claim_counts_lock = Lock()
         self.verdict_gen = {}
         self.verdict_cache = {}
@@ -133,11 +134,9 @@ class BoardCache:
         self.claim_counts.pop(desk, None)
 
     def invalidate_claim_counts(self, desk):
-        entry = self.claim_counts.get(desk)
+        entry = self.claim_counts.pop(desk, None)
         if entry is not None:
-            # Mark stale rather than deleting so concurrent readers can reuse the last value
-            # while one single-flight thread refreshes (eliminates thundering-herd lock storms).
-            self.claim_counts[desk] = (0.0, entry[1])
+            self.claim_counts_stale[desk] = entry[1]
 
 
 def desk_claim_counts_refresh(cache, desk):
@@ -153,6 +152,7 @@ def desk_claim_counts_refresh(cache, desk):
         except Exception:
             pass
     cache.claim_counts[desk] = (time.monotonic() + CLAIM_COUNTS_TTL, counts)
+    cache.claim_counts_stale[desk] = counts
     return counts
 
 
@@ -191,12 +191,13 @@ def desk_claim_counts(cache, desk):
     if cached and cached[0] > now_mono:
         cache.claim_counts_hits += 1
         return cached[1]
+    stale = cached[1] if cached is not None else cache.claim_counts_stale.get(desk)
     # Single-flight refresh: if stale counts exist and another thread is already refreshing,
     # return stale immediately instead of piling threads behind SQLite/ControlPlane locks.
-    if cached is not None:
+    if stale is not None:
         if not cache.claim_counts_lock.acquire(blocking=False):
             cache.claim_counts_hits += 1
-            return cached[1]
+            return stale
         try:
             cached2 = cache.claim_counts.get(desk)
             if cached2 and cached2[0] > time.monotonic():
