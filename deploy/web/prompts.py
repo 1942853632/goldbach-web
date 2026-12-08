@@ -33,7 +33,7 @@ SOURCE_TIMEOUT_MIN = 90
 KERNEL_TIMEOUT_MIN = 90
 JOB_TIMEOUT_MIN = 270
 MEM_LIMIT_GIB = 32
-GRH_MEM_LIMIT_GIB = 48
+GRH_MEM_LIMIT_GIB = 64
 MAX_FILE_KIB = 128
 MAX_SUBDIR_DEPTH = 3
 SHARING_GRACE_MIN = 60
@@ -321,7 +321,7 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 
   {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
 
-Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：自动复用云端共享 `.olean` 依赖缓存，并按证明依赖自动调度至标准档（6C / {MEM_LIMIT_GIB} GiB）或 GRH 档（16C / {GRH_MEM_LIMIT_GIB} GiB）节点核验。
+Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：自动复用云端共享 `.olean` 依赖缓存，并按证明依赖自动调度至标准档（8C / {MEM_LIMIT_GIB} GiB）或 GRH 档（16C / {GRH_MEM_LIMIT_GIB} GiB）节点核验。
 
 2. 选题、心跳保底与计分规则
 
@@ -446,7 +446,7 @@ If local Lean or its dependency cache is unavailable, you can still write a comp
 
   {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
 
-Goldbach CI v4 verifies all submissions via pure-source compilation + independent kernel replay (`leck`), automatically reusing shared cloud `.olean` dependency caches and routing tasks to either the standard tier (6C / {MEM_LIMIT_GIB} GiB) or GRH tier (16C / {GRH_MEM_LIMIT_GIB} GiB).
+Goldbach CI v4 verifies all submissions via pure-source compilation + independent kernel replay (`leck`), automatically reusing shared cloud `.olean` dependency caches and routing tasks to either the standard tier (8C / {MEM_LIMIT_GIB} GiB) or GRH tier (16C / {GRH_MEM_LIMIT_GIB} GiB).
 
 2. Task selection, heartbeat bonus, and scoring
 

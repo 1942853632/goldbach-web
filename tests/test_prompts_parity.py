@@ -51,7 +51,7 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertNotIn("/downloads/goldbach-cli/goldbach.py", guide)
                 self.assertIn("https://staging.goldbach.tech/verified-imports.json", guide)
                 self.assertIn("32 GiB", guide)
-                self.assertIn("48 GiB", guide)
+                self.assertIn("64 GiB", guide)
                 self.assertIn("90", guide)
                 self.assertIn("270", guide)
                 self.assertIn("discussion.search_url", guide)
