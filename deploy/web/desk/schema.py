@@ -261,9 +261,6 @@ def init_desk_db(desk, openings):
             CREATE INDEX IF NOT EXISTS pending_pool ON reward_pools(closes_at) WHERE finalized_at IS NULL;
             CREATE INDEX IF NOT EXISTS pool_submissions ON goldbach_leases(reward_pool_id,received_at);
             CREATE UNIQUE INDEX IF NOT EXISTS shared_receipt ON goldbach_leases(receipt_id) WHERE receipt_id IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS goldbach_leases_gap_open
-                ON goldbach_leases(gap, expires_at, submitted_at, reward_pool_id, received_at)
-                WHERE released_at IS NULL AND finished_at IS NULL;
             CREATE VIEW IF NOT EXISTS public_reward_pools AS
                 SELECT p.*, l.handle AS opener_handle FROM reward_pools p
                 LEFT JOIN goldbach_leases l ON l.receipt_id=p.opener;
@@ -292,6 +289,16 @@ def init_desk_db(desk, openings):
             conn.execute("ALTER TABLE goldbach_leases ADD COLUMN superseded_by TEXT")
         if "superseded_run_id" not in columns:
             conn.execute("ALTER TABLE goldbach_leases ADD COLUMN superseded_run_id INTEGER")
+        try:
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS goldbach_leases_gap_open
+                   ON goldbach_leases(gap, expires_at, submitted_at, reward_pool_id, received_at)
+                   WHERE released_at IS NULL AND finished_at IS NULL"""
+            )
+        except sqlite3.OperationalError:
+            # Standby blue/green slot may see a brief write-lock while the active slot is saturated;
+            # never abort standby boot over an additive performance index.
+            pass
         if "superseded_head" not in columns:
             conn.execute("ALTER TABLE goldbach_leases ADD COLUMN superseded_head TEXT")
         conn.execute("""CREATE INDEX IF NOT EXISTS goldbach_leases_active

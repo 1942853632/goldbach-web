@@ -371,11 +371,15 @@ class PlatformStore:
         ):
             if col not in job_cols:
                 self._conn.execute(ddl)
-        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_backend ON jobs(ci_backend, state, created_at)")
-        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_target ON jobs(target_id, kind)")
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_jobs_desk_sub ON jobs(json_extract(payload_json, '$.desk_submission_id'))"
-        )
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS idx_jobs_backend ON jobs(ci_backend, state, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_target ON jobs(target_id, kind)",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_desk_sub ON jobs(json_extract(payload_json, '$.desk_submission_id'))",
+        ):
+            try:
+                self._conn.execute(idx_sql)
+            except sqlite3.OperationalError:
+                pass
 
         vp_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(verified_proofs)").fetchall()}
         if "ci_backend" not in vp_cols:
