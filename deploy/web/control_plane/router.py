@@ -272,15 +272,21 @@ class ControlPlane:
             bridge.sync_rejected_to_desk(self.app_view, self.store, job_id, res)
 
     def render_cli_bytes(self) -> bytes:
-        text = self.cli_path.read_text(encoding="utf-8")
-        patched = re.sub(
-            r'^DEFAULT_URL\s*=\s*["\'][^"\']*["\']',
-            f"DEFAULT_URL = {self.public_origin!r}",
-            text,
-            count=1,
-            flags=re.MULTILINE,
-        )
-        return patched.encode("utf-8")
+        if self.cli_path is not None and self.cli_path.is_file():
+            text = self.cli_path.read_text(encoding="utf-8")
+            patched = re.sub(
+                r'^DEFAULT_URL\s*=\s*["\'][^"\']*["\']',
+                f"DEFAULT_URL = {self.public_origin!r}",
+                text,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            return patched.encode("utf-8")
+        try:
+            from ..registry import render_cli_deprecation_shim
+        except ImportError:
+            from web.registry import render_cli_deprecation_shim  # type: ignore[no-redef]
+        return render_cli_deprecation_shim(self.public_origin, legacy_name="gb.py")
 
     def health_summary(self) -> dict[str, Any]:
         ov = self.store.overview()
@@ -364,9 +370,6 @@ class ControlPlane:
         try:
             if method in ("GET", "HEAD"):
                 if path in ("/downloads/gb.py", "/downloads/goldbach-cli/gb.py"):
-                    if not self.cli_path.is_file():
-                        self._send_json(handler, 404, {"error": "cli_not_found"})
-                        return
                     handler.reply(200, self.render_cli_bytes(), "text/plain", cache="public, max-age=60")
                     return
                 if path == "/api/v1/policy":
