@@ -17,7 +17,7 @@ except ImportError:
 import os
 from pathlib import Path
 import sqlite3
-from threading import Lock
+from threading import Lock, Timer
 import time
 
 if __package__ and __package__.startswith("deploy."):
@@ -289,16 +289,38 @@ def init_desk_db(desk, openings):
             conn.execute("ALTER TABLE goldbach_leases ADD COLUMN superseded_by TEXT")
         if "superseded_run_id" not in columns:
             conn.execute("ALTER TABLE goldbach_leases ADD COLUMN superseded_run_id INTEGER")
-        try:
-            conn.execute(
-                """CREATE INDEX IF NOT EXISTS goldbach_leases_gap_open
-                   ON goldbach_leases(gap, expires_at, submitted_at, reward_pool_id, received_at)
-                   WHERE released_at IS NULL AND finished_at IS NULL"""
-            )
-        except sqlite3.OperationalError:
-            # Standby blue/green slot may see a brief write-lock while the active slot is saturated;
-            # never abort standby boot over an additive performance index.
-            pass
+        _has_open_idx = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='goldbach_leases_gap_open'"
+        ).fetchone()
+        if not _has_open_idx:
+            conn.execute("PRAGMA busy_timeout = 1000")
+            try:
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS goldbach_leases_gap_open
+                       ON goldbach_leases(gap, expires_at, submitted_at, reward_pool_id, received_at)
+                       WHERE released_at IS NULL AND finished_at IS NULL"""
+                )
+            except sqlite3.OperationalError:
+                # Standby blue/green slot may see a write-lock while the active slot is saturated;
+                # skip during boot (preserving the 30s health gate) and retry once after cutover.
+                def _deferred_open_gap_index(db_path=desk.db_path):
+                    try:
+                        with db_write_lock(db_path), closing(sqlite3.connect(db_path, timeout=5)) as dconn:
+                            configure_connection(dconn, timeout_ms=5000, write=True)
+                            dconn.execute(
+                                """CREATE INDEX IF NOT EXISTS goldbach_leases_gap_open
+                                   ON goldbach_leases(gap, expires_at, submitted_at, reward_pool_id, received_at)
+                                   WHERE released_at IS NULL AND finished_at IS NULL"""
+                            )
+                            dconn.commit()
+                    except Exception:
+                        pass
+
+                t = Timer(15.0, _deferred_open_gap_index)
+                t.daemon = True
+                t.start()
+            finally:
+                conn.execute("PRAGMA busy_timeout = 30000")
         if "superseded_head" not in columns:
             conn.execute("ALTER TABLE goldbach_leases ADD COLUMN superseded_head TEXT")
         conn.execute("""CREATE INDEX IF NOT EXISTS goldbach_leases_active

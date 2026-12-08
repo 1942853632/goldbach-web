@@ -371,15 +371,41 @@ class PlatformStore:
         ):
             if col not in job_cols:
                 self._conn.execute(ddl)
-        for idx_sql in (
-            "CREATE INDEX IF NOT EXISTS idx_jobs_backend ON jobs(ci_backend, state, created_at)",
-            "CREATE INDEX IF NOT EXISTS idx_jobs_target ON jobs(target_id, kind)",
-            "CREATE INDEX IF NOT EXISTS idx_jobs_desk_sub ON jobs(json_extract(payload_json, '$.desk_submission_id'))",
+        skipped_idxs: list[str] = []
+        existing_idxs = {
+            str(r["name"])
+            for r in self._conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        for idx_name, idx_sql in (
+            ("idx_jobs_backend", "CREATE INDEX IF NOT EXISTS idx_jobs_backend ON jobs(ci_backend, state, created_at)"),
+            ("idx_jobs_target", "CREATE INDEX IF NOT EXISTS idx_jobs_target ON jobs(target_id, kind)"),
+            (
+                "idx_jobs_desk_sub",
+                "CREATE INDEX IF NOT EXISTS idx_jobs_desk_sub ON jobs(json_extract(payload_json, '$.desk_submission_id'))",
+            ),
         ):
+            if idx_name in existing_idxs:
+                continue
+            self._conn.execute("PRAGMA busy_timeout = 1000")
             try:
                 self._conn.execute(idx_sql)
             except sqlite3.OperationalError:
-                pass
+                skipped_idxs.append(idx_sql)
+            finally:
+                self._conn.execute("PRAGMA busy_timeout = 30000")
+        if skipped_idxs:
+            def _deferred_cp_indexes(sqls: list[str] = list(skipped_idxs)) -> None:
+                try:
+                    with self._lock:
+                        for sql in sqls:
+                            self._conn.execute(sql)
+                        self._conn.commit()
+                except Exception:
+                    pass
+
+            t = threading.Timer(15.0, _deferred_cp_indexes)
+            t.daemon = True
+            t.start()
 
         vp_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(verified_proofs)").fetchall()}
         if "ci_backend" not in vp_cols:
