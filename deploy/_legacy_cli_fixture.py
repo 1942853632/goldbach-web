@@ -1873,9 +1873,9 @@ def recover_lease(
             challenge = desk("recover-challenge", scope, problem=problem)
         except DeskRefusal as refusal:
             if refusal.reason == "multiple_unsubmitted_leases":
-                items = ", ".join(f"{item['gap']} ({item['kind']})" for item in refusal.details.get("leases", ()))
+                count = refusal.details.get("lease_count", "several")
                 raise SystemExit(
-                    f"Multiple unsubmitted leases found ({items}); pass --gap <LEMMA_ID> or --all."
+                    f"Multiple unsubmitted leases found ({count}); pass --gap <LEMMA_ID> or --all."
                 ) from None
             raise
         payload = json.dumps({

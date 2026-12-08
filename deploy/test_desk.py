@@ -603,6 +603,30 @@ class DeskTests(unittest.TestCase):
         # Alice is immediately free to claim another task without being stuck in handle_already_active.
         self.assertEqual(self.request("claim", {"handle": "alice", "gap": GAPS[1]["id"]})[0], 201)
 
+    def test_recover_challenge_withholds_lease_targets_before_ownership(self):
+        # recover-challenge answers an unauthenticated caller, so it must not name the
+        # lemma another member is holding; only how many leases exist is disclosed (#136).
+        self.claim("witness")
+        code, challenge = self.request("recover-challenge", {"handle": "witness"})
+        self.assertEqual(code, 200)
+        self.assertEqual(set(challenge),
+                         {"handle", "expires_at", "challenge", "filename", "proof_text", "lease_count"})
+        self.assertEqual(challenge["lease_count"], 1)
+
+        # A member holding several leases still disambiguates without being shown the targets.
+        fpass = fleet_pass(SECRET, "witness-fleet", START + 3600)
+        with patch("deploy.desk.time.time", return_value=START):
+            for idx in (0, 1):
+                status, _ = self.desk.dispatch(
+                    BASE + "claim", {"handle": "witness-fleet", "gap": GAPS[idx]["id"]},
+                    {"X-Goldbach-Fleet": fpass}, "198.51.100.9", b"{}",
+                )
+                self.assertEqual(status, 201)
+        status, refusal = self.request("recover-challenge", {"handle": "witness-fleet"})
+        self.assertEqual((status, refusal["error"]), (409, "multiple_unsubmitted_leases"))
+        self.assertEqual(set(refusal), {"error", "lease_count"})
+        self.assertEqual(refusal["lease_count"], 2)
+
     def test_gist_recovery_releases_only_unsubmitted_leases_and_prevents_replay(self):
         # An orphaned unsubmitted lease (lost response / wiped checkout) blocks normal claiming.
         self.claim("skayla2007")
@@ -611,7 +635,7 @@ class DeskTests(unittest.TestCase):
 
         code, challenge = self.request("recover-challenge", {"handle": "skayla2007"})
         self.assertEqual(code, 200)
-        self.assertEqual(len(challenge["leases"]), 1)
+        self.assertEqual(challenge["lease_count"], 1)
         gist_id = "f" * 32
         gist_doc = {
             "id": gist_id,
@@ -787,7 +811,7 @@ class DeskTests(unittest.TestCase):
                 },
             )
         self.assertEqual((res_code, res_body["gaps"]), (200, [GAPS[0]["id"]]))
-        self.assertEqual(len(self.request("recover-challenge", {"handle": "fleet-user"})[1]["leases"]), 1)
+        self.assertEqual(self.request("recover-challenge", {"handle": "fleet-user"})[1]["lease_count"], 1)
 
         # Valid recoveries do NOT increment failure quota, so shared university NAT users never block one another;
         # only failed Gist proofs (422) count toward RECOVER_FAILURE_IP_LIMIT, and X-Goldbach-Fleet isolates fleets behind NAT.

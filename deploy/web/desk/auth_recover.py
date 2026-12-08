@@ -107,7 +107,7 @@ class AuthRecoverMixin:
         if len(rows) > 1 and gap is None and not release_all:
             return 409, {
                 "error": "multiple_unsubmitted_leases",
-                "leases": [{"gap": r["gap"], "kind": r["kind"], "claimed_at": r["claimed_at"]} for r in rows],
+                "lease_count": len(rows),
             }
         expires = now + RECOVER_CHALLENGE_SECONDS
         challenge = self._recovery_challenge(
@@ -119,7 +119,7 @@ class AuthRecoverMixin:
             "challenge": challenge,
             "filename": github_identity.PROOF_FILENAME,
             "proof_text": github_identity.proof_text(challenge, handle, purpose="lease_recover"),
-            "leases": [{"gap": r["gap"], "kind": r["kind"], "claimed_at": r["claimed_at"]} for r in rows],
+            "lease_count": len(rows),
         }
 
     def recover(self, body, client_ip, now, fleet=None):
