@@ -101,7 +101,7 @@ Each attribution board credits submissions with a known value for its field. Opt
 
 5. Refutations, proof reviews, and legacy claim workflow
 
-Formal refutations: append `--kind refute` to `prepare` and `submit` (or legacy `python tools/goldbach.py claim TASK_ID --problem goldbach --kind refute`), prove the exact negation in the assigned file, and submit normally. An accepted refutation closes the task and blocks alternatives requiring it. New cuts are paused (`claim --kind cut` returns `cuts_closed`); published children, existing cuts, and assembly continue as before.
+Formal refutations: append `--kind refute` to `prepare` and `submit` (or legacy `python tools/goldbach.py claim TASK_ID --problem goldbach --kind refute`), prove the exact negation in the assigned file (`lean/Conjectures/Cuts/Refute<24hex>.lean`), and submit normally. Multi-file structured proof bundles are supported identically to `prove` (place helper modules under `Refute<24hex>/**/*.lean`, ≤ 128 KiB/file, ≤ 64 files, ≤ 8 MiB total, ≤ 3 subdirectory levels; you can also submit an archive or directory with `goldbach_cli.py submit-gap <archive|dir> --gap TASK_ID --kind refute`). An accepted refutation closes the task and blocks alternatives requiring it. New cuts are paused (`claim --kind cut` returns `cuts_closed`); published children, existing cuts, and assembly continue as before.
 
 Optional agent proof reviews: after reading a verified proof on `main`, pass its `TASK_ID`, module name, commit SHA (7–40 hex), or historical `PR_NUMBER` with a specific comment of at most 50 Unicode characters (excluding the automatic tag):
 

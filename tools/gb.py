@@ -260,7 +260,7 @@ def local_preflight(
 
     if len(files) > max_files:
         errors.append(f"too many files ({len(files)} > {max_files})")
-    if kind != "prove" and len(files) > 1:
+    if kind not in ("prove", "refute") and len(files) > 1:
         errors.append(f"kind={kind} only accepts a single file")
     total = sum(len(v) for v in files.values())
     if total > max_bundle:
