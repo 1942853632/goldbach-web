@@ -192,6 +192,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(state, capability, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_target ON jobs(target_id, kind);
+CREATE INDEX IF NOT EXISTS idx_jobs_desk_sub ON jobs(json_extract(payload_json, '$.desk_submission_id'));
 
 CREATE TABLE IF NOT EXISTS ci_v4_events (
     event_id    TEXT PRIMARY KEY,
@@ -370,6 +372,10 @@ class PlatformStore:
             if col not in job_cols:
                 self._conn.execute(ddl)
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_backend ON jobs(ci_backend, state, created_at)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_target ON jobs(target_id, kind)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_desk_sub ON jobs(json_extract(payload_json, '$.desk_submission_id'))"
+        )
 
         vp_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(verified_proofs)").fetchall()}
         if "ci_backend" not in vp_cols:
@@ -1816,18 +1822,38 @@ class PlatformStore:
     def pending_v3_only_counts(self, desk: str) -> dict[str, int]:
         """Count queued/running direct v3 submissions not already tracked in goldbach_leases."""
         with self._lock:
-            rows = self._conn.execute(
+            active_subs = self._conn.execute(
                 """
-                SELECT s.task_id, COUNT(*) AS cnt
-                FROM submissions s
-                LEFT JOIN jobs j ON j.target_id = s.id AND j.kind = 'verify'
-                WHERE s.desk = ? AND s.state IN ('queued', 'running')
-                  AND COALESCE(json_extract(j.payload_json, '$.desk_submission_id'), '') = ''
-                GROUP BY s.task_id
+                SELECT id, task_id
+                FROM submissions
+                WHERE desk = ? AND state IN ('queued', 'running')
                 """,
                 (desk,),
             ).fetchall()
-        return {str(r["task_id"]): int(r["cnt"]) for r in rows}
+            if not active_subs:
+                return {}
+            sub_ids = [str(r["id"]) for r in active_subs]
+            placeholders = ",".join("?" for _ in sub_ids)
+            desk_linked = {
+                str(r["target_id"])
+                for r in self._conn.execute(
+                    f"""
+                    SELECT target_id
+                    FROM jobs
+                    WHERE target_id IN ({placeholders})
+                      AND kind = 'verify'
+                      AND COALESCE(json_extract(payload_json, '$.desk_submission_id'), '') != ''
+                    """,
+                    sub_ids,
+                ).fetchall()
+            }
+        counts: dict[str, int] = {}
+        for r in active_subs:
+            if str(r["id"]) in desk_linked:
+                continue
+            tid = str(r["task_id"])
+            counts[tid] = counts.get(tid, 0) + 1
+        return counts
 
     def get_submission(self, submission_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:

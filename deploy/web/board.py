@@ -27,7 +27,7 @@ ENDPOINT = "L-goldbach-binary-pointwise-positivity"
 
 SNAPSHOT_TTL = 10
 SNAPSHOT_STALE_MAX = 60
-CLAIM_COUNTS_TTL = 2
+CLAIM_COUNTS_TTL = 5
 RESOLVED_CACHE_TTL = 5.0
 GLOBAL_GRAPH_TTL = 5.0
 
@@ -64,6 +64,8 @@ class BoardCache:
         self.refreshing = set()
         self.refresh_lock = Lock()
         self.claim_counts = {}
+        self.claim_counts_stale = {}
+        self.claim_counts_lock = Lock()
         self.verdict_gen = {}
         self.verdict_cache = {}
         self.verdict_lock = Lock()
@@ -132,7 +134,26 @@ class BoardCache:
         self.claim_counts.pop(desk, None)
 
     def invalidate_claim_counts(self, desk):
-        self.claim_counts.pop(desk, None)
+        entry = self.claim_counts.pop(desk, None)
+        if entry is not None:
+            self.claim_counts_stale[desk] = entry[1]
+
+
+def desk_claim_counts_refresh(cache, desk):
+    with desk.transaction() as conn:
+        counts = desk.claim_counts(conn, int(time.time()))
+    ext_pending_fn = getattr(desk, "external_pending_fn", None)
+    if ext_pending_fn is not None:
+        try:
+            for gid, extra_pending in (ext_pending_fn() or {}).items():
+                if extra_pending > 0:
+                    active, pending = counts.get(gid, (0, 0))
+                    counts[gid] = (active, pending + extra_pending)
+        except Exception:
+            pass
+    cache.claim_counts[desk] = (time.monotonic() + CLAIM_COUNTS_TTL, counts)
+    cache.claim_counts_stale[desk] = counts
+    return counts
 
 
 def verdict_summary(prefix="", *, manifest=False):
@@ -170,20 +191,29 @@ def desk_claim_counts(cache, desk):
     if cached and cached[0] > now_mono:
         cache.claim_counts_hits += 1
         return cached[1]
-    cache.claim_counts_misses += 1
-    with desk.transaction() as conn:
-        counts = desk.claim_counts(conn, int(time.time()))
-    ext_pending_fn = getattr(desk, "external_pending_fn", None)
-    if ext_pending_fn is not None:
+    stale = cached[1] if cached is not None else cache.claim_counts_stale.get(desk)
+    # Single-flight refresh: if stale counts exist and another thread is already refreshing,
+    # return stale immediately instead of piling threads behind SQLite/ControlPlane locks.
+    if stale is not None:
+        if not cache.claim_counts_lock.acquire(blocking=False):
+            cache.claim_counts_hits += 1
+            return stale
         try:
-            for gid, extra_pending in (ext_pending_fn() or {}).items():
-                if extra_pending > 0:
-                    active, pending = counts.get(gid, (0, 0))
-                    counts[gid] = (active, pending + extra_pending)
-        except Exception:
-            pass
-    cache.claim_counts[desk] = (time.monotonic() + CLAIM_COUNTS_TTL, counts)
-    return counts
+            cached2 = cache.claim_counts.get(desk)
+            if cached2 and cached2[0] > time.monotonic():
+                cache.claim_counts_hits += 1
+                return cached2[1]
+            cache.claim_counts_misses += 1
+            return desk_claim_counts_refresh(cache, desk)
+        finally:
+            cache.claim_counts_lock.release()
+    with cache.claim_counts_lock:
+        cached2 = cache.claim_counts.get(desk)
+        if cached2 and cached2[0] > time.monotonic():
+            cache.claim_counts_hits += 1
+            return cached2[1]
+        cache.claim_counts_misses += 1
+        return desk_claim_counts_refresh(cache, desk)
 
 
 def desk_resolved_fast(cache, target_desk):
