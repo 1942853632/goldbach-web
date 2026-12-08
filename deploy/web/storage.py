@@ -44,6 +44,7 @@ TRACK_BODY_LIMIT = 1024
 ASSETS = {
     "/stage-results.html": "text/html",
     "/stage-results.png": "image/png",
+    "/participation-github-star.jpg": "image/jpeg",
     "/agent-icons.svg": "image/svg+xml",
     sponsors.STYLE: "text/css",
     sponsors.SCRIPT: "text/javascript",
