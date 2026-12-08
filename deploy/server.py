@@ -17,6 +17,16 @@ from threading import BoundedSemaphore, Event, Thread
 import time
 from urllib.parse import parse_qs
 
+try:
+    import resource as _resource
+
+    _soft_nofile, _hard_nofile = _resource.getrlimit(_resource.RLIMIT_NOFILE)
+    _target_nofile = 16384 if _hard_nofile == _resource.RLIM_INFINITY else min(16384, _hard_nofile)
+    if _soft_nofile < _target_nofile:
+        _resource.setrlimit(_resource.RLIMIT_NOFILE, (_target_nofile, _hard_nofile))
+except Exception:
+    pass
+
 from desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_catalog_payload
 import donations
 from github_identity import GithubDeviceAuth, GithubProofError
