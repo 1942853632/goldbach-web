@@ -424,6 +424,7 @@ class VerdictsMixin:
                 "WHERE json_extract(descriptor, '$.cut_origin.run') = ?",
                 (commit_sha, run_id),
             )
+            reductions.invalidate_catalogue_cache()
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdicts'").fetchone():
                 if check_id is not None:
                     conn.execute(

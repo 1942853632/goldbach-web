@@ -56,25 +56,44 @@ class DisplayMixin:
             return 0
 
     def _display_gap_status(self, conn, gap_id, now, *, expected_sha=None):
-        gap = next(self.research_gaps(conn, gap_id), None)
-        if not gap:
-            return {"closed": True, "http_status": 404, "error": "unknown_gap", "gap_status": "removed"}
+        gap = self.gaps.get(gap_id)
+        is_cut_task = False
+        if gap is None:
+            row = conn.execute("SELECT descriptor FROM cut_tasks WHERE id=?", (gap_id,)).fetchone()
+            if row is None:
+                return {"closed": True, "http_status": 404, "error": "unknown_gap", "gap_status": "removed"}
+            gap = reductions.cut_descriptor(row[0])
+            is_cut_task = True
         sha = reductions.digest(gap["statement"])
         if expected_sha is not None and sha != expected_sha:
             return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "statement_changed"}
+        is_refuted = bool(gap.get("refutation")) or (
+            conn.execute(
+                "SELECT 1 FROM goldbach_leases WHERE kind='refute' AND verdict='ACCEPTED' AND gap=? LIMIT 1",
+                (gap_id,),
+            ).fetchone()
+            is not None
+        )
         if gap.get("claims_closed"):
             status_name = (
-                "refuted" if gap.get("refutation")
+                "refuted" if is_refuted
                 else "proved" if self.gap_is_resolved(conn, gap_id)
                 else "claims_closed"
             )
             return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": status_name}
+        if is_cut_task:
+            live_parent = conn.execute(
+                "SELECT 1 FROM cut_premises p JOIN reductions r ON r.run = p.run WHERE p.child = ? AND r.state = 'live' LIMIT 1",
+                (gap_id,),
+            ).fetchone()
+            if live_parent is None:
+                return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "cut_inactive"}
         pool = self.reward_pool(conn, gap)
         cutoff = pool["closes_at"] if pool else None
         if cutoff is not None:
             if now >= cutoff:
                 return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "reward_window_closed"}
-        elif gap.get("refutation"):
+        elif is_refuted:
             return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "refuted"}
         elif self.gap_is_resolved(conn, gap_id):
             return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "proved"}

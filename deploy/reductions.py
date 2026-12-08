@@ -1570,9 +1570,49 @@ def cut_descriptor(data):
     return gap
 
 
+_CATALOGUE_CACHE_LOCK = __import__("threading").Lock()
+_CATALOGUE_CACHE: dict[str, tuple[float, int, int, tuple[int, ...], dict]] = {}
+_CATALOGUE_CACHE_TTL = 10.0
+
+
+def invalidate_catalogue_cache(db_file: str | None = None):
+    with _CATALOGUE_CACHE_LOCK:
+        if db_file is None:
+            _CATALOGUE_CACHE.clear()
+        else:
+            _CATALOGUE_CACHE.pop(db_file, None)
+
+
+def _cached_cut_tasks(conn):
+    try:
+        db_row = conn.execute("PRAGMA database_list").fetchone()
+        db_file = str(db_row[2] or "") if db_row else ""
+    except Exception:
+        db_file = ""
+    if not db_file:
+        return {key: cut_descriptor(data) for key, data in conn.execute("SELECT id,descriptor FROM cut_tasks")}
+    count, max_rowid = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM cut_tasks").fetchone()
+    flags_sig = (
+        id(CUT_CLAIMS_CLOSED),
+        id(TWIN_PRIME_CUT_CLAIMS_CLOSED),
+        id(FAILING_CUT_CLAIMS_CLOSED),
+        id(STALLED_CUT_CLAIMS_CLOSED),
+        id(CUT_CLAIMS_EXPLICIT),
+        id(TWIN_PRIME_CUT_CLAIMS_EXPLICIT),
+    )
+    now_mono = __import__("time").monotonic()
+    with _CATALOGUE_CACHE_LOCK:
+        cached = _CATALOGUE_CACHE.get(db_file)
+        if cached and cached[0] > now_mono and cached[1] == count and cached[2] == max_rowid and cached[3] == flags_sig:
+            return cached[4]
+    parsed = {key: cut_descriptor(data) for key, data in conn.execute("SELECT id,descriptor FROM cut_tasks")}
+    with _CATALOGUE_CACHE_LOCK:
+        _CATALOGUE_CACHE[db_file] = (now_mono + _CATALOGUE_CACHE_TTL, count, max_rowid, flags_sig, parsed)
+    return parsed
+
+
 def catalogue(conn, static):
-    return {**static, **{key: cut_descriptor(data) for key, data in conn.execute(
-        "SELECT id,descriptor FROM cut_tasks")}}
+    return {**static, **_cached_cut_tasks(conn)}
 
 
 def validate_children(children):
