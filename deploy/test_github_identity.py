@@ -7,7 +7,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from deploy import github_identity as identity
-from tools import goldbach as cli
+from deploy import _legacy_cli_fixture as cli
 
 
 class GithubOwnershipTests(unittest.TestCase):

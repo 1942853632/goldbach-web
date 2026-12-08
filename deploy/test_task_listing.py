@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tools import goldbach
+from deploy import _legacy_cli_fixture as goldbach
 
 
 class TaskListingTests(unittest.TestCase):

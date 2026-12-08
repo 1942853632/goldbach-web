@@ -23,7 +23,7 @@ if str(ROOT / "deploy") not in sys.path:
 
 from deploy import ban_actor, desk as desk_mod, github_identity
 from deploy.web.handler_post import PostRoutesMixin
-from tools import goldbach as cli
+from deploy import _legacy_cli_fixture as cli
 
 
 SECRET = b"test-secret-32-bytes-minimum-key!!"

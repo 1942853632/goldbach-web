@@ -18,7 +18,8 @@ from deploy.desk import (
 )
 from deploy import test_desk as desk_tests
 from deploy.test_desk import GAPS, START
-from tools import build_icons, goldbach, sync_models
+from deploy import _legacy_cli_fixture as goldbach
+from tools import build_icons, sync_models
 
 
 class AttributionTests(unittest.TestCase):

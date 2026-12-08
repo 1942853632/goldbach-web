@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from tools import goldbach
+from deploy import _legacy_cli_fixture as goldbach
 
 
 def pull_request(head="a" * 40, author="Alice", state="open", merged_at=None):

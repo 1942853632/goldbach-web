@@ -691,7 +691,7 @@ class DeskScaleTest(DeskServerTestCase):
 
 class RetiredStatusTest(DeskServerTestCase):
     def test_catalogue_manifest_round_trip(self):
-        from tools import goldbach
+        from deploy import _legacy_cli_fixture as goldbach
         from unittest.mock import patch
 
         def load(opener, url):
