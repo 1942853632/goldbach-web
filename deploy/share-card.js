@@ -68,10 +68,10 @@
   /* A stat value such as "第 123 名": the number keeps the large serif size and the words around it
      are set smaller, then everything shrinks until it fits the cell. */
   function stat(ctx, value, x, top, max, color) {
-    const parts = String(value).match(/^(\D*?)\s*([+#]?[\d,.]+)\s*(\D*)$/);
+    const parts = String(value).match(/^(\D*?)\s*([+\-#]?\d[\d,.]*)\s*(\D*)$/);
     const pre = parts ? parts[1] : '', num = parts ? parts[2] : String(value), post = parts ? parts[3] : '';
     let size = 34, small = 0, gap = 0, total = 0;
-    for (size of [34, 31, 28, 25, 22]) {
+    for (size of [34, 31, 28, 25, 22, 19, 17]) {
       small = parts ? Math.round(size * 0.6) : size;
       gap = Math.round(size * 0.12);
       total = width(ctx, num, font(size, SERIF, 700))
