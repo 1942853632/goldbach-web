@@ -54,6 +54,8 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn("270", guide)
                 self.assertIn("discussion.search_url", guide)
                 self.assertIn("goldbach-grh-circle-toolkit", guide)
+                self.assertIn("Lib.Speed", guide)
+                self.assertIn("-DautoImplicit=false -DrelaxedAutoImplicit=false", guide)
                 if meta:
                     self.assertIn("https://example.org/paper", guide)
                 for forbidden in (
