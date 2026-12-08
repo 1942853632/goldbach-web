@@ -244,6 +244,32 @@ class ControlPlane:
     def ci_v4_configured(self) -> bool:
         return bool(self.ci_v4_dispatcher.client.token)
 
+    def fetch_ci_v4_log_fields(
+        self,
+        *,
+        submission_id: str = "",
+        desk_submission_id: str = "",
+        include_stage: bool = False,
+        max_bytes: int = ci_v4.DEFAULT_LOG_TAIL_BYTES,
+    ) -> dict[str, Any]:
+        """Best-effort fetch of live/final CI v4 log tail for an authenticated submission owner."""
+        job_info = (
+            self.store.get_ci_v4_job_for_submission(submission_id)
+            if submission_id
+            else self.store.get_ci_v4_job_for_desk_submission(desk_submission_id)
+        )
+        if not job_info:
+            return {}
+        out: dict[str, Any] = {}
+        if include_stage and job_info.get("stage"):
+            out["ci_stage"] = str(job_info["stage"])
+        if job_info.get("ci_v4_dispatched_at") is None:
+            return out
+        log_data = self.ci_v4_dispatcher.client.fetch_job_log_tail(str(job_info["id"]), max_bytes=max_bytes)
+        if log_data:
+            out.update(log_data)
+        return out
+
     def _sync_completed_job_outcome(self, job_id: str, res: dict[str, Any]) -> None:
         if self.app_view is None:
             return
@@ -454,7 +480,10 @@ class ControlPlane:
                     return
                 m = re.fullmatch(r"/api/v1/submissions/([^/]+)", path)
                 if m:
-                    self._send_json(handler, 200, self.store.get_submission(m.group(1), viewer=optional_auth()))
+                    sub = self.store.get_submission(m.group(1), viewer=optional_auth())
+                    if "files" in sub:
+                        sub.update(self.fetch_ci_v4_log_fields(submission_id=m.group(1), include_stage=False))
+                    self._send_json(handler, 200, sub)
                     return
                 m = re.fullmatch(r"/api/v1/jobs/([^/]+)", path)
                 if m:

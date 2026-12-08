@@ -28,6 +28,8 @@ class _FakeCiV4Client(ci_v4.CiV4Client):
         super().__init__(base_url="http://127.0.0.1:8780", token=token)
         self.submitted: list[tuple[dict, bytes | None]] = []
         self.cancelled: list[tuple[str, str]] = []
+        self.job_logs: dict[str, bytes] = {}
+        self.log_error: Exception | None = None
         self.next_error: Exception | None = None
 
     def submit_job(self, meta: dict, bundle_tar_gz: bytes | None = None):
@@ -41,6 +43,31 @@ class _FakeCiV4Client(ci_v4.CiV4Client):
     def cancel_job(self, job_id: str, reason: str = "cancelled"):
         self.cancelled.append((job_id, reason))
         return 200, {"job_id": job_id, "cancelled": True}
+
+    def get_job_log(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        limit: int = ci_v4.DEFAULT_LOG_TAIL_BYTES,
+        timeout_s: float = 2.5,
+    ):
+        if self.log_error is not None:
+            raise self.log_error
+        raw = self.job_logs.get(job_id)
+        if raw is None:
+            raise ci_v4.CiV4HttpError(404, {"code": "job_not_found"})
+        total = len(raw)
+        start = min(max(0, offset), total)
+        chunk = raw[start : start + limit]
+        return 200, {
+            "job_id": job_id,
+            "offset": start,
+            "next_offset": start + len(chunk),
+            "total_bytes": total,
+            "finished": False,
+            "content": chunk.decode("utf-8", errors="replace"),
+        }
 
 
 class _FakeHandler:
@@ -762,6 +789,78 @@ class TestCiV4DualDispatch(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(rrow["verdict"], "REJECTED")
             self.assertIn("Stack overflow detected", rrow["private_diagnostic"])
+
+    def test_status_ci_v4_log_passthrough_privacy_tail_and_resilience(self) -> None:
+        desk_head = "d" * 40
+        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            sub = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
+                actor=self.alice,
+                desk_submission_id=desk_head,
+            )
+            self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+            job_id = sub["job_id"]
+            sub_id = sub["submission_id"]
+
+            # Simulate running stage webhook so ci_stage is populated
+            self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-log-run", "event_type": "running", "job_id": job_id, "phase": "compiling", "worker_id": "grh-1"},
+            )
+
+            sample_log = (
+                "[1/2] OK   Conjectures.Goldbach.DualA  (4j/4t)  wall=12.34s  peak=3.21GiB  olean=1.20MiB\n"
+                "[OOM-BACKOFF] Conjectures.Goldbach.DualA hit OOM at 4j 4t (peak=16.00GiB); resuming with 2j 4t\n"
+                "[FATAL] fetch https://oss.example.com/bundle.tar.gz?OSSAccessKeyId=AKIA&Signature=SECRET failed\n"
+            )
+            self.fake_client.job_logs[job_id] = sample_log.encode("utf-8")
+
+            # 1. Owner GET /api/v1/submissions/{id} receives sanitized ci_log
+            h_owner = _FakeHandler(
+                "GET",
+                f"/api/v1/submissions/{sub_id}",
+                headers={"Authorization": f"Bearer {self.submitter_tok['token']}"},
+            )
+            self.cp.handle_request(h_owner, "GET")
+            self.assertEqual(h_owner.status, 200)
+            body_owner = h_owner.json()
+            self.assertIn("[OOM-BACKOFF]", body_owner.get("ci_log", ""))
+            self.assertIn("https://oss.example.com/bundle.tar.gz?<redacted>", body_owner.get("ci_log", ""))
+            self.assertNotIn("Signature=SECRET", body_owner.get("ci_log", ""))
+            self.assertFalse(body_owner.get("ci_log_truncated"))
+            self.assertEqual(body_owner.get("ci_log_bytes"), len(sample_log.encode("utf-8")))
+
+            # 2. Unauthenticated / non-owner viewer NEVER sees ci_log
+            h_anon = _FakeHandler("GET", f"/api/v1/submissions/{sub_id}")
+            self.cp.handle_request(h_anon, "GET")
+            self.assertEqual(h_anon.status, 200)
+            self.assertNotIn("ci_log", h_anon.json())
+
+            # 3. Desk status helper resolves desk_submission_id and includes ci_stage + ci_log
+            desk_extra = self.cp.fetch_ci_v4_log_fields(desk_submission_id=desk_head, include_stage=True)
+            self.assertEqual(desk_extra.get("ci_stage"), "compiling")
+            self.assertIn("[OOM-BACKOFF]", desk_extra.get("ci_log", ""))
+
+            # 4. Oversized log truncates cleanly to tail line boundary
+            big_lines = [f"[{i:04d}/2000] OK Mod{i:04d} (2j/4t) wall=1.00s peak=2.00GiB\n" for i in range(1, 1500)]
+            self.fake_client.job_logs[job_id] = "".join(big_lines).encode("utf-8")
+            tail_extra = self.cp.fetch_ci_v4_log_fields(submission_id=sub_id, max_bytes=2048)
+            self.assertTrue(tail_extra.get("ci_log_truncated"))
+            self.assertIn("[1499/2000]", tail_extra.get("ci_log", ""))
+            self.assertTrue(tail_extra["ci_log"].startswith("["))
+
+            # 5. Best-effort resilience: CI v4 log failure never breaks status endpoint
+            self.fake_client.log_error = TimeoutError("tunnel timeout")
+            h_resilient = _FakeHandler(
+                "GET",
+                f"/api/v1/submissions/{sub_id}",
+                headers={"Authorization": f"Bearer {self.submitter_tok['token']}"},
+            )
+            self.cp.handle_request(h_resilient, "GET")
+            self.assertEqual(h_resilient.status, 200)
+            self.assertNotIn("ci_log", h_resilient.json())
 
 
 if __name__ == "__main__":
