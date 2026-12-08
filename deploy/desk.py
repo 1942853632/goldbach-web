@@ -168,6 +168,7 @@ class Desk(
         self.secret = secret
         self.external_resolved_fn = None
         self.external_refuted_fn = None
+        self.external_pending_fn = None
         self.global_graph_fn = None
         self.display_db = Path(db_path).with_name("task-display.sqlite3")
         _schema.init_display_db(self.display_db)

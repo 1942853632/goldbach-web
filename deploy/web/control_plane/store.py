@@ -1781,6 +1781,22 @@ class PlatformStore:
             ).fetchone()
             return row is not None
 
+    def pending_v3_only_counts(self, desk: str) -> dict[str, int]:
+        """Count queued/running direct v3 submissions not already tracked in goldbach_leases."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT s.task_id, COUNT(*) AS cnt
+                FROM submissions s
+                LEFT JOIN jobs j ON j.target_id = s.id AND j.kind = 'verify'
+                WHERE s.desk = ? AND s.state IN ('queued', 'running')
+                  AND COALESCE(json_extract(j.payload_json, '$.desk_submission_id'), '') = ''
+                GROUP BY s.task_id
+                """,
+                (desk,),
+            ).fetchall()
+        return {str(r["task_id"]): int(r["cnt"]) for r in rows}
+
     def get_submission(self, submission_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
