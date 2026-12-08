@@ -156,7 +156,7 @@ def read_submission_sources(repo_root, base, head, gap, kind):
         source = (repo_root / entry).read_bytes()
         local_check_proof(source, gap, repo_root)
         return {entry: source}
-    if kind != "prove" or entry not in changes or not 2 <= len(changes) <= 64:
+    if kind not in ("prove", "refute") or entry not in changes or not 2 <= len(changes) <= 64:
         raise SystemExit("The task branch must add the assigned Lean file and up to 63 helper files.")
     prefix = entry.removesuffix(".lean") + "/"
     for path, (_, mode, _, _, status) in changes.items():

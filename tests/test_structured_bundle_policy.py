@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -13,6 +15,8 @@ if str(ROOT) not in sys.path:
 
 from deploy.web.control_plane import policy  # noqa: E402
 from deploy.web.desk.protocol import MAX_PROOF_FILE_BYTES, submission_files_digest, valid_folder_submission  # noqa: E402
+from tools import gb  # noqa: E402
+from tools.cli import lean_guard  # noqa: E402
 
 
 class TestStructuredBundlePolicy(unittest.TestCase):
@@ -155,6 +159,114 @@ class TestStructuredBundlePolicy(unittest.TestCase):
                 entry,
             )
         )
+
+    def test_accepts_structured_multi_file_refute_bundle_across_server_and_cli(self) -> None:
+        entry = "lean/Conjectures/Cuts/Refute0123456789abcdef01234567.lean"
+        helper1 = "lean/Conjectures/Cuts/Refute0123456789abcdef01234567/Witness.lean"
+        helper2 = "lean/Conjectures/Cuts/Refute0123456789abcdef01234567/Check/Verify.lean"
+        pad = ("-- " + "r" * 76 + "\n") * 1000  # ~80 KiB per file
+        files = {
+            helper1: (
+                "import Mathlib\n" + pad + "def witness : Nat := 0\n"
+            ).encode("utf-8"),
+            helper2: (
+                "import Mathlib\nimport Conjectures.Cuts.Refute0123456789abcdef01234567.Witness\n"
+                + pad
+                + "lemma verify_witness : Not False := fun h => h\n"
+            ).encode("utf-8"),
+            entry: (
+                "import Mathlib\nimport Conjectures.Cuts.Refute0123456789abcdef01234567.Check.Verify\n"
+                "theorem Conjectures.Cuts.Refute0123456789abcdef01234567 : Not False := verify_witness\n"
+            ).encode("utf-8"),
+        }
+        self.assertGreater(sum(len(v) for v in files.values()), 128 * 1024)
+
+        # 1. Control-plane static guard accepts multi-file refute, still rejects multi-file cut.
+        res = policy.static_guard_files(
+            files,
+            entry_file=entry,
+            kind="refute",
+            task_imports=[],
+            verified_modules=set(),
+        )
+        self.assertTrue(res["ok"], res["errors"])
+
+        res_cut = policy.static_guard_files(
+            files,
+            entry_file=entry,
+            kind="cut",
+            task_imports=[],
+            verified_modules=set(),
+        )
+        self.assertFalse(res_cut["ok"])
+        self.assertTrue(any("single Lean file" in e for e in res_cut["errors"]), res_cut["errors"])
+
+        # 2. Desk folder submission protocol accepts multi-file refute, rejects mismatched kind or cut.
+        manifest = [
+            {"bytes": len(data), "path": path, "sha256": hashlib.sha256(data).hexdigest()}
+            for path, data in sorted(files.items())
+        ]
+        body = {
+            "kind": "refute",
+            "files": manifest,
+            "kproof_sha256": None,
+            "source_sha256": submission_files_digest(manifest),
+        }
+        self.assertTrue(valid_folder_submission(body, "refute", entry))
+        self.assertFalse(valid_folder_submission({**body, "kind": "prove"}, "refute", entry))
+        self.assertFalse(valid_folder_submission({**body, "kind": "cut"}, "cut", entry))
+
+        # 3. gb.py local_preflight accepts multi-file refute and rejects multi-file cut.
+        pol_doc = policy.export_policy_document("0" * 64)
+        self.assertEqual(
+            gb.local_preflight(
+                files,
+                entry_file=entry,
+                kind="refute",
+                task_imports=[],
+                policy_doc=pol_doc,
+                verified_modules=set(),
+            ),
+            [],
+        )
+        cut_errs = gb.local_preflight(
+            files,
+            entry_file=entry,
+            kind="cut",
+            task_imports=[],
+            policy_doc=pol_doc,
+            verified_modules=set(),
+        )
+        self.assertTrue(any("single file" in e for e in cut_errs), cut_errs)
+
+        # 4. goldbach.py read_submission_sources accepts multi-file refute git diff and rejects cut.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            for rel, data in files.items():
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "refute bundle"], cwd=repo, check=True)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            gap = {
+                "file": entry,
+                "module": "Conjectures.Cuts.Refute0123456789abcdef01234567",
+                "imports": [],
+            }
+            sources = lean_guard.read_submission_sources(repo, base, head, gap, "refute")
+            self.assertEqual(set(sources.keys()), set(files.keys()))
+            with self.assertRaises(SystemExit):
+                lean_guard.read_submission_sources(repo, base, head, gap, "cut")
 
 
 if __name__ == "__main__":

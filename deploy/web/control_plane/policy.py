@@ -277,7 +277,7 @@ def static_guard_files(
         return {"ok": False, "errors": ["submission contains no files"], "imports": [], "uses_grh": False, "total_bytes": 0}
     if len(files) > MAX_BUNDLE_FILES:
         errors.append(f"too many files ({len(files)} > {MAX_BUNDLE_FILES})")
-    if kind != "prove" and len(files) > 1:
+    if kind not in ("prove", "refute") and len(files) > 1:
         errors.append(f"kind={kind!r} supports only a single Lean file")
     if entry_file not in files:
         errors.append(f"missing entry file {entry_file!r}")
