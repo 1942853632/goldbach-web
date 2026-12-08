@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import os
+import re
 import tarfile
 import threading
 import time
@@ -43,6 +44,15 @@ DEFAULT_CI_DISPATCH_MODE: Literal["v3", "v4"] = "v4"
 
 DEFAULT_CI_V4_URL = "http://127.0.0.1:8780"
 WEBHOOK_MAX_SKEW_S = 300
+DEFAULT_LOG_TAIL_BYTES = 32768
+_URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>]+")
+
+
+def sanitize_ci_log(text: str) -> str:
+    """Redact URL query strings (e.g., presigned OSS tokens in unexpected fatal errors)."""
+    if not text:
+        return ""
+    return _URL_QUERY_RE.sub(r"\1?<redacted>", text)
 
 
 def get_ci_v4_url() -> str:
@@ -197,14 +207,15 @@ class CiV4Client:
     def token(self) -> str:
         return self._token_override if self._token_override is not None else get_ci_v4_token()
 
-    def _open(self, req: urllib.request.Request) -> tuple[int, dict[str, Any]]:
+    def _open(self, req: urllib.request.Request, *, timeout_s: float | None = None) -> tuple[int, dict[str, Any]]:
         opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
             if _is_loopback_url(req.full_url)
             else urllib.request.build_opener()
         )
+        eff_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
         try:
-            with opener.open(req, timeout=self.timeout_s) as resp:
+            with opener.open(req, timeout=eff_timeout) as resp:
                 raw = resp.read()
                 data = json.loads(raw.decode("utf-8")) if raw else {}
                 return int(resp.status), data if isinstance(data, dict) else {"raw": data}
@@ -262,6 +273,71 @@ class CiV4Client:
             },
         )
         return self._open(req)
+
+    def get_job_log(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        limit: int = DEFAULT_LOG_TAIL_BYTES,
+        timeout_s: float = 2.5,
+    ) -> tuple[int, dict[str, Any]]:
+        tok = self.token
+        if not tok:
+            raise RuntimeError("GOLDBACH_CI_V4_TOKEN is not configured")
+        qs = urllib.parse.urlencode({"offset": max(0, int(offset)), "limit": max(1, min(524_288, int(limit)))})
+        req = urllib.request.Request(
+            f"{self.base_url}/ci/v4/jobs/{urllib.parse.quote(job_id, safe='')}/log?{qs}",
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/json",
+                "User-Agent": "goldbach-web-ci-v4-bridge/1.0",
+            },
+        )
+        return self._open(req, timeout_s=timeout_s)
+
+    def fetch_job_log_tail(
+        self,
+        job_id: str,
+        *,
+        max_bytes: int = DEFAULT_LOG_TAIL_BYTES,
+        timeout_s: float = 2.5,
+    ) -> dict[str, Any] | None:
+        """Best-effort fetch of the last `max_bytes` of a CI v4 job log for status responses."""
+        if not job_id or not self.token:
+            return None
+        cap = max(1024, min(131_072, int(max_bytes)))
+        try:
+            _, first = self.get_job_log(job_id, offset=0, limit=cap, timeout_s=timeout_s)
+        except Exception as exc:
+            LOG.debug("CI v4 log fetch skipped for %s: %s", job_id, exc)
+            return None
+        total_bytes = int(first.get("total_bytes") or 0)
+        content = str(first.get("content") or "")
+        if total_bytes <= 0 and not content:
+            return None
+        truncated = False
+        if total_bytes > cap:
+            tail_offset = max(0, total_bytes - cap)
+            try:
+                _, tail = self.get_job_log(job_id, offset=tail_offset, limit=cap, timeout_s=timeout_s)
+                content = str(tail.get("content") or content)
+                total_bytes = max(total_bytes, int(tail.get("total_bytes") or total_bytes))
+                if tail_offset > 0 and "\n" in content:
+                    content = content.split("\n", 1)[1]
+                truncated = True
+            except Exception as exc:
+                LOG.debug("CI v4 tail log fetch fell back to head for %s: %s", job_id, exc)
+                truncated = True
+        cleaned = sanitize_ci_log(content)
+        if not cleaned and total_bytes <= 0:
+            return None
+        return {
+            "ci_log": cleaned,
+            "ci_log_bytes": total_bytes or len(cleaned.encode("utf-8")),
+            "ci_log_truncated": truncated,
+        }
 
 
 def _format_ci_v4_rejection(err_body: dict[str, Any] | str) -> str:

@@ -169,6 +169,23 @@ class PostRoutesMixin:
                     task = result["gap"]
                     result["route_id"] = app.TASK_ROUTE.get(task.get("route_parent", task["id"]), "unclassified")
                 if (
+                    path == "/api/desk/status"
+                    and status == 200
+                    and isinstance(result, dict)
+                    and result.get("submission_id")
+                ):
+                    cp = getattr(app, "CONTROL_PLANE", None)
+                    if cp is not None:
+                        try:
+                            result.update(
+                                cp.fetch_ci_v4_log_fields(
+                                    desk_submission_id=str(result["submission_id"]),
+                                    include_stage=True,
+                                )
+                            )
+                        except Exception:
+                            pass
+                if (
                     status == 200
                     and path in {"/api/desk/submit", "/api/desk/submit-direct"}
                     and isinstance(result, dict)

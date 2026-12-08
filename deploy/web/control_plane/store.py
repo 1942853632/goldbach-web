@@ -1781,6 +1781,38 @@ class PlatformStore:
             ).fetchone()
             return row is not None
 
+    def get_ci_v4_job_for_submission(self, submission_id: str) -> dict[str, Any] | None:
+        """Return the latest CI v4 job metadata for a control-plane submission, or None."""
+        if not submission_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, state, stage, worker_id, ci_backend, ci_v4_dispatched_at
+                FROM jobs
+                WHERE target_id = ? AND ci_backend = 'v4'
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (submission_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_ci_v4_job_for_desk_submission(self, desk_submission_id: str) -> dict[str, Any] | None:
+        """Return the latest CI v4 job metadata for a Desk receipt/submission id, or None."""
+        if not desk_submission_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, state, stage, worker_id, ci_backend, ci_v4_dispatched_at
+                FROM jobs
+                WHERE json_extract(payload_json, '$.desk_submission_id') = ? AND ci_backend = 'v4'
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (desk_submission_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
     def pending_v3_only_counts(self, desk: str) -> dict[str, int]:
         """Count queued/running direct v3 submissions not already tracked in goldbach_leases."""
         with self._lock:
