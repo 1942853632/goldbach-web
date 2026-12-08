@@ -69,6 +69,7 @@ COMMUNITY_TEMPLATES = {"zh": "community-zh.html", "en": "community-en.html"}
 VERSIONED_ASSETS = (
     "site.css", "site.js", "theme.js", "agent-icons.svg", "presence.js",
     "discussion.js", "goldbach-icon.svg", "wechat.svg", "stage-results.png", "share-card.css", "share-card.js",
+    "participation-github-star.jpg",
 )
 
 
