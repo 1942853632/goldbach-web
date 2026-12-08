@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from deploy import github_identity, reductions
 from deploy.desk import CHECK_SECONDS, Desk, NO_RESEARCH_DEADLINE, RECOVER_FAILURE_IP_LIMIT, _RECOVER_FAILURES, fleet_pass
-from tools import goldbach as cli
+from deploy import _legacy_cli_fixture as cli
 
 GAPS = [
     {"id": f"L-goldbach-{i:03}", "statement": f"True {-i}"}

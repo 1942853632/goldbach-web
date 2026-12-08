@@ -4,8 +4,20 @@ import hashlib
 import json
 from pathlib import Path
 
+CLI_REPO_URL = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
+CLI_RELEASES_URL = f"{CLI_REPO_URL}/releases/latest"
+
 
 DEFAULT_SKILLS = (
+    {
+        "id": "goldbach-cli",
+        "name": "Goldbach Official CLI",
+        "category": "cli",
+        "summary_zh": "官方零依赖 CLI：Desk 攻关全流程、submit-gap 多文件压缩包直传（含 refute）与 v3 控制面发题/管理",
+        "summary_en": "Official zero-dependency CLI: Desk workflow, submit-gap multi-file archive uploads (prove & refute), and v3 control-plane task/route publishing",
+        "repo": "Goldbach-Proofs/goldbach-proofs-cli",
+        "path": ".agents/skills/goldbach-cli",
+    },
     {
         "id": "goldbach-research-tasks",
         "name": "Research Task Publisher",
@@ -62,19 +74,41 @@ def summarize_lean_toolkits(verified_imports):
     }
 
 
-def render_cli_bytes(cli_path: Path, origin: str) -> bytes | None:
-    """Return the standalone CLI bytes bound to ``origin`` so download & registry checksums always match."""
-    if not cli_path.is_file():
-        return None
+def render_cli_deprecation_shim(origin: str, *, legacy_name: str = "goldbach.py") -> bytes:
+    """Return a valid Python deprecation shim directing legacy downloaders to goldbach-proofs-cli."""
     origin = origin.rstrip("/")
-    return cli_path.read_bytes().replace(
-        b'SITE = os.environ.get("GOLDBACH_SITE", "https://www.movan.tech/goldbach")',
-        f'SITE = os.environ.get("GOLDBACH_SITE", {origin!r})'.encode("utf-8"),
-        1,
+    script = (
+        "#!/usr/bin/env python3\n"
+        f'"""Deprecated single-file {legacy_name} shim — redirects users & agents to Goldbach-Proofs/goldbach-proofs-cli."""\n'
+        "import sys\n\n"
+        f"CLI_REPO = {CLI_REPO_URL!r}\n"
+        f"CLI_RELEASES = {CLI_RELEASES_URL!r}\n"
+        f"SITE = {origin!r}\n\n"
+        "sys.exit(\n"
+        f'    "[DEPRECATED] Single-file {legacy_name} hosted on " + SITE + " has been retired.\\n"\n'
+        '    "Clone or download the unified official CLI instead (Desk, submit-gap, and v3 control-plane commands):\\n"\n'
+        '    "  git clone " + CLI_REPO + ".git\\n"\n'
+        '    "  python goldbach-proofs-cli/goldbach_cli.py --help\\n"\n'
+        '    "  python goldbach-proofs-cli/goldbach_cli.py v3 --help\\n"\n'
+        '    "Releases: " + CLI_RELEASES + "\\n"\n'
+        ")\n"
     )
+    return script.encode("utf-8")
 
 
-def build_registry_payload(*, origin: str, cli_path: Path, snapshot_dir: Path | None = None, verified_imports=None):
+def render_cli_bytes(cli_path: Path | None, origin: str, *, legacy_name: str = "goldbach.py") -> bytes:
+    """Return custom CLI bytes when cli_path exists, otherwise the official deprecation shim."""
+    origin = origin.rstrip("/")
+    if cli_path is not None and cli_path.is_file():
+        return cli_path.read_bytes().replace(
+            b'SITE = os.environ.get("GOLDBACH_SITE", "https://www.movan.tech/goldbach")',
+            f'SITE = os.environ.get("GOLDBACH_SITE", {origin!r})'.encode("utf-8"),
+            1,
+        )
+    return render_cli_deprecation_shim(origin, legacy_name=legacy_name)
+
+
+def build_registry_payload(*, origin: str, cli_path: Path | None = None, snapshot_dir: Path | None = None, verified_imports=None):
     origin = origin.rstrip("/")
     cli_content = render_cli_bytes(cli_path, origin)
     cli_sha = hashlib.sha256(cli_content).hexdigest() if cli_content is not None else None
@@ -98,8 +132,10 @@ def build_registry_payload(*, origin: str, cli_path: Path, snapshot_dir: Path | 
     return {
         "schema": "goldbach-tools-registry/v1",
         "cli": {
-            "name": "goldbach.py",
-            "download_url": f"{origin}/downloads/goldbach-cli/goldbach.py",
+            "name": "goldbach-proofs-cli",
+            "repo_url": CLI_REPO_URL,
+            "download_url": CLI_RELEASES_URL,
+            "legacy_shim_url": f"{origin}/downloads/goldbach-cli/goldbach.py",
             "sha256": cli_sha,
             "bytes": cli_bytes,
             "join_prompts": {

@@ -519,12 +519,12 @@ class DeskScaleTest(DeskServerTestCase):
             self.assertNotIn('data-roadmap-task=', page)
             self.assertTrue(self.request(f"{path}/api/task-page?limit=48")["gaps"])
             guide = self.request(f"{path}/join{suffix}.txt", text=True)
-            self.assertIn(f"python tools/goldbach.py claim --problem {slug}\n", guide)
-            self.assertNotIn("python tools/goldbach.py claim\n", guide)
+            self.assertIn(f"python goldbach-proofs-cli/goldbach_cli.py claim --problem {slug}\n", guide)
+            self.assertNotIn("python goldbach-proofs-cli/goldbach_cli.py claim\n", guide)
             self.assertIn(f"{path}/?lang={lang}#records", guide)
             self.assertIn("discussion.search_url", guide)
             goldbach_guide = self.request(f"/join{suffix}.txt", text=True)
-            self.assertIn("python tools/goldbach.py claim", goldbach_guide)
+            self.assertIn("python goldbach-proofs-cli/goldbach_cli.py claim", goldbach_guide)
             self.assertNotIn(f"--problem {slug}", goldbach_guide)
             self.assertIn("discussion.search_url", goldbach_guide)
 
@@ -691,7 +691,7 @@ class DeskScaleTest(DeskServerTestCase):
 
 class RetiredStatusTest(DeskServerTestCase):
     def test_catalogue_manifest_round_trip(self):
-        from tools import goldbach
+        from deploy import _legacy_cli_fixture as goldbach
         from unittest.mock import patch
 
         def load(opener, url):

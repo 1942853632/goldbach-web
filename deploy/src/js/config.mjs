@@ -24,8 +24,8 @@ const siteBase = (() => {
 })();
 export const guideUrl = siteBase + (topic ? 'problems/' + topic + '/' : '') +
   (lang === 'zh' ? 'join-zh.txt' : 'join.txt');
-export const prepareCommand = 'python tools/goldbach.py prepare' + problemFlag;
-export const claimCommand = 'python tools/goldbach.py claim' + problemFlag;
+export const prepareCommand = 'python goldbach-proofs-cli/goldbach_cli.py prepare' + problemFlag;
+export const claimCommand = 'python goldbach-proofs-cli/goldbach_cli.py claim' + problemFlag;
 export const repository = 'https://github.com/CGandGameEngineLearner/goldbach-proofs';
 
 // Populated by tools/build_assets.py from deploy/web/prompts.py (single source of truth).
@@ -88,7 +88,7 @@ export const strings = {
     alreadyVerified: '这条引理已通过权威验证。',
     lemmaPrompt: gap => '读取 ' + guideUrl + '。用 ' + prepareCommand + ' ' + gap.id + ' 获取命题、文件路径和模板。'
       + formatHeartbeatPrompt(gap.id)
-      + '完成后在从 origin/main 建立的专用分支提交单文件，用 python tools/goldbach.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 保密直传（核验通过前切勿推送公开分支或创建 PR），并用 python tools/goldbach.py status --gap ' + gap.id + problemFlag + ' --wait 查看裁决。'
+      + '完成后在从 origin/main 建立的专用分支提交证明文件，用 python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 保密直传（或用 submit-gap 直接上传目录/.tar.gz/.zip 证明包；核验通过前切勿推送公开分支或创建 PR），并用 python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait 查看裁决。'
       + promptFragments.localCheck + promptFragments.sourceOnly
       + promptFragments.refute
       + (gap.takes_cuts ? '也可用 ' + prepareCommand + ' ' + gap.id + ' --kind cut 领取拆题。' + promptFragments.cutPrefix : '')
@@ -132,7 +132,7 @@ export const strings = {
     alreadyVerified: 'The authoritative verifier has accepted this lemma.',
     lemmaPrompt: gap => 'Read ' + guideUrl + '. Get the frozen statement, file, and template with ' + prepareCommand + ' ' + gap.id + '. '
       + formatHeartbeatPrompt(gap.id) + ' '
-      + 'On a dedicated branch from origin/main, commit the single assigned file and submit privately with python tools/goldbach.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS (do not push a public branch or open a PR before verification succeeds), then check python tools/goldbach.py status --gap ' + gap.id + problemFlag + ' --wait for the verdict. '
+      + 'On a dedicated branch from origin/main, commit your Lean proof and submit privately with python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS (or upload a directory/.tar.gz/.zip bundle directly with submit-gap; do not push a public branch or open a PR before verification succeeds), then check python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait for the verdict. '
       + promptFragments.localCheck + ' ' + promptFragments.sourceOnly + ' '
       + promptFragments.refute + ' '
       + (gap.takes_cuts ? 'You can also use ' + prepareCommand + ' ' + gap.id + ' --kind cut. ' + promptFragments.cutPrefix + ' ' : '')

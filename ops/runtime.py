@@ -176,7 +176,7 @@ def request_handler():
                     pass
             registry_bytes=json.dumps(build_registry_payload(
                 origin=os.environ["PUBLIC_ORIGIN"],
-                cli_path=WEB.parent/"tools/goldbach.py",
+                cli_path=None,
                 snapshot_dir=snapshot,
                 verified_imports=verified_imports_map,
             )).encode("utf-8")
@@ -370,9 +370,7 @@ def request_handler():
                         return self.reply(404,b'{"error":"task_not_found"}')
                     return self.reply(200,json.dumps(payload).encode())
                 if url.path=="/downloads/goldbach-cli/goldbach.py":
-                    cli_bytes = render_cli_bytes(WEB.parent/"tools/goldbach.py", os.environ["PUBLIC_ORIGIN"])
-                    if cli_bytes is None:
-                        return self.reply(404, b'{"error":"cli_not_found"}')
+                    cli_bytes = render_cli_bytes(None, os.environ["PUBLIC_ORIGIN"])
                     return self.reply(200, cli_bytes, "text/plain")
                 if url.path=="/versions": return self.reply(200,(WEB/"versions.html").read_bytes(),"text/html")
                 if url.path=="/verified-imports.json":

@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""Deterministic zero-dependency bundler & drift checker for modular JS, CSS, and standalone CLI sources.
+"""Deterministic zero-dependency bundler & drift checker for modular JS, CSS, and prompt artifacts.
 
 Why bundle into single files instead of runtime multi-file loading?
 - deploy/site.js & deploy/site.css stay single gzip-cached HTTP requests with zero extra roundtrips.
-- tools/goldbach.py stays a single self-contained downloadable script (/downloads/goldbach-cli/goldbach.py).
 - Maintainers and AI agents work in genuinely modular, independently testable sources:
-  - tools/cli/    : true importable Python package bundled via AST into tools/goldbach.py
   - deploy/src/js/: genuine ES Modules (.mjs) bundled into deploy/site.js
   - deploy/src/css/: architectural CSS layers with consolidated :root tokens bundled into deploy/site.css
 - `ops/check.sh` runs `python3 tools/build_assets.py --check` to guarantee outputs never drift.
+- The official CLI now lives in its own repository: https://github.com/Goldbach-Proofs/goldbach-proofs-cli
 """
 
 import argparse
-import ast
 from html import escape as html_escape
 import importlib.util
 import json
@@ -57,22 +55,9 @@ CSS_MODULES = (
     "12-dark-theme.css",
 )
 
-CLI_MODULES = (
-    "config.py",
-    "http_auth.py",
-    "models.py",
-    "lean_guard.py",
-    "catalogue.py",
-    "review.py",
-    "submissions.py",
-    "recovery.py",
-    "entrypoint.py",
-)
-
 BUNDLES = (
     ("deploy/src/js", JS_MODULES, "deploy/site.js", "js-esm"),
     ("deploy/src/css", CSS_MODULES, "deploy/site.css", "css-layers"),
-    ("tools/cli", CLI_MODULES, "tools/goldbach.py", "python-ast"),
 )
 
 _ESM_IMPORT_RE = re.compile(
@@ -188,96 +173,12 @@ def bundle_css_layers(src_dir: Path, layer_names: tuple[str, ...]) -> bytes:
     return assembled.encode("utf-8")
 
 
-def _build_embedded_model_catalog() -> str:
-    """Build a deterministic JSON snapshot of the full canonical model catalog for standalone CLI offline use."""
-    models_path = ROOT / "deploy/web/desk/models.py"
-    spec = importlib.util.spec_from_file_location("_goldbach_models_snapshot", models_path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    first = mod.model_catalog_payload((), offset=0, limit=100)
-    all_models = list(first["models"])
-    offset = len(all_models)
-    while offset < first["models_total"]:
-        page = mod.model_catalog_payload((), offset=offset, limit=100)
-        if not page["models"]:
-            break
-        all_models.extend(page["models"])
-        offset += len(page["models"])
-    payload = {**first, "models": all_models, "models_total": len(all_models), "has_more": False}
-    compact = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return f"_EMBEDDED_MODEL_CATALOG = json.loads({compact!r})"
-
-
-def bundle_python_package(src_dir: Path, module_names: tuple[str, ...]) -> bytes:
-    """Bundle an importable Python package in topological order into one standalone script."""
-    plain_imports: set[str] = set()
-    from_imports: dict[str, set[tuple[str, str | None]]] = {}
-    sections: list[str] = []
-
-    for mod_name in module_names:
-        path = src_dir / mod_name
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing CLI module: {path}")
-        source = path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(path))
-        lines = source.splitlines()
-        drop_lines: set[int] = set()
-
-        for idx, node in enumerate(tree.body):
-            if (
-                idx == 0
-                and isinstance(node, ast.Expr)
-                and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str)
-            ):
-                drop_lines.update(range(node.lineno, node.end_lineno + 1))
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    entry = f"{alias.name} as {alias.asname}" if alias.asname else alias.name
-                    plain_imports.add(entry)
-                drop_lines.update(range(node.lineno, node.end_lineno + 1))
-            elif isinstance(node, ast.ImportFrom):
-                if node.level == 0 and node.module:
-                    bucket = from_imports.setdefault(node.module, set())
-                    for alias in node.names:
-                        bucket.add((alias.name, alias.asname))
-                drop_lines.update(range(node.lineno, node.end_lineno + 1))
-
-        kept = [line for lineno, line in enumerate(lines, start=1) if lineno not in drop_lines]
-        body = "\n".join(kept).strip()
-        if body:
-            sections.append(f"# --- tools/cli/{mod_name} ---\n\n{body}")
-
-    import_lines = [f"import {name}" for name in sorted(plain_imports)]
-    for module in sorted(from_imports):
-        names = ", ".join(
-            f"{name} as {asname}" if asname else name
-            for name, asname in sorted(from_imports[module])
-        )
-        import_lines.append(f"from {module} import {names}")
-
-    header = (
-        "#!/usr/bin/env python3\n"
-        '"""Claim, submit, and release Goldbach research desk tasks."""\n'
-        "# Generated from modular sources in tools/cli/ by tools/build_assets.py — do not edit directly.\n\n"
-        + "\n".join(import_lines)
-        + "\n\n\n"
-        + _build_embedded_model_catalog()
-        + "\n\n\n"
-    )
-    assembled = header + "\n\n\n".join(sections) + "\n"
-    ast.parse(assembled, filename="tools/goldbach.py")
-    return assembled.encode("utf-8")
-
-
 def build_bundle(rel_src: str, spec: tuple[str, ...], mode: str) -> tuple[bytes, int]:
     src_dir = ROOT / rel_src
     if mode == "js-esm":
         return bundle_esm_js(src_dir, spec), len(spec)
     if mode == "css-layers":
         return bundle_css_layers(src_dir, spec), len(spec)
-    if mode == "python-ast":
-        return bundle_python_package(src_dir, spec), len(spec)
     raise ValueError(f"Unknown bundle mode: {mode}")
 
 

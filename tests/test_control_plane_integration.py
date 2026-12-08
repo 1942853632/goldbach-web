@@ -590,7 +590,6 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
     def test_07_legacy_goldbach_cli_submits_dynamic_task_via_desk_upload(self) -> None:
         import struct
         import time
-        from tools.cli.catalogue import matching_task
         from web.desk.protocol import contributor_pass
 
         cp = self.rt.current_app.CONTROL_PLANE
@@ -629,7 +628,8 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         prep = json.loads(raw)
         gap = prep["gap"]
         self.assertTrue(gap.get("dynamic"))
-        self.assertTrue(matching_task(gap, None, "prove", "goldbach"))
+        self.assertEqual(gap["id"], tid)
+        self.assertEqual(gap["statement"], stmt)
 
         # 3) Legacy CLI submit-direct routes upload_url to /api/v1/desk-upload!
         proof_src = f"theorem {gap['module']} : ({stmt}) := fun _ => rfl\n"

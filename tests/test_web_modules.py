@@ -139,13 +139,16 @@ class WebModulesTests(unittest.TestCase):
             snap = Path(folder)
             payload = build_registry_payload(
                 origin="https://staging.goldbach.tech/",
-                cli_path=ROOT / "tools/goldbach.py",
+                cli_path=None,
                 snapshot_dir=snap,
                 verified_imports=verified,
             )
             self.assertEqual(payload["schema"], "goldbach-tools-registry/v1")
             self.assertTrue(payload["cli"]["sha256"])
-            self.assertEqual(payload["cli"]["download_url"], "https://staging.goldbach.tech/downloads/goldbach-cli/goldbach.py")
+            self.assertEqual(payload["cli"]["name"], "goldbach-proofs-cli")
+            self.assertEqual(payload["cli"]["repo_url"], "https://github.com/Goldbach-Proofs/goldbach-proofs-cli")
+            self.assertEqual(payload["cli"]["download_url"], "https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest")
+            self.assertEqual(payload["cli"]["legacy_shim_url"], "https://staging.goldbach.tech/downloads/goldbach-cli/goldbach.py")
             self.assertGreaterEqual(len(payload["skills"]), 4)
             self.assertEqual(payload["lean_toolkits"]["total_modules"], 4)
 
@@ -155,7 +158,7 @@ class WebModulesTests(unittest.TestCase):
             }), encoding="utf-8")
             overridden = build_registry_payload(
                 origin="https://staging.goldbach.tech",
-                cli_path=ROOT / "tools/goldbach.py",
+                cli_path=None,
                 snapshot_dir=snap,
                 verified_imports=verified,
             )
@@ -635,86 +638,30 @@ class WebModulesTests(unittest.TestCase):
                 nlines = len(part.read_text(encoding="utf-8").splitlines())
                 self.assertLessEqual(nlines, 1200, f"Modular source {part.name} grew to {nlines} lines")
 
-    def test_cli_package_direct_imports_and_unit_behavior(self):
-        import sys as _sys
-        if str(ROOT) not in _sys.path:
-            _sys.path.insert(0, str(ROOT))
-        from tools.cli import (
-            catalogue,
-            config,
-            entrypoint,
-            http_auth,
-            lean_guard,
-            models,
-            recovery,
-            review,
-            submissions,
-        )
-
-        for mod in (config, http_auth, models, lean_guard, catalogue, review, submissions, recovery, entrypoint):
-            self.assertIsNotNone(mod)
-
-        errors, warnings, suggestion = models.lint_model_id("claude-opus-4-6")
-        self.assertEqual(errors, [])
-        self.assertEqual(warnings, [])
-        self.assertEqual(suggestion, "claude-opus-4-6")
-
-        bad_errors, _, _ = models.lint_model_id("openrouter/anthropic/claude-opus-4-6")
-        self.assertTrue(bad_errors)
-
-        catalog = models.local_model_catalog(limit=5)
-        self.assertGreaterEqual(len(catalog.get("providers", [])), 1)
-
-        self.assertEqual(review.parse_review_target("L-goldbach-1"), ("gap", "L-goldbach-1"))
-        self.assertEqual(review.parse_review_target("#42"), ("pr", 42))
-        self.assertEqual(review.normalize_review_body("  clean   proof  "), "clean proof")
-        with self.assertRaises(ValueError):
-            review.normalize_review_body("bad\r\nline")
-
-        digest = http_auth.manifest_digest([{"id": "L-goldbach-1", "statement": "True"}])
-        self.assertEqual(len(digest), 64)
-
-        with tempfile.TemporaryDirectory() as folder:
-            gap = {"statement": "True", "theorem": "foo", "module": "Conjectures.Goldbach.Foo"}
-            with self.assertRaises(SystemExit):
-                lean_guard.local_check_proof(b"theorem foo : True := by sorry\n", gap, Path(folder))
-
-        # Verify standalone bundled tools/goldbach.py works offline in an empty directory under python -I.
-        import shutil
+    def test_cli_deprecation_shim_is_valid_python_and_points_to_official_repo(self):
+        import ast
         import subprocess
+        import sys as _sys
+        from web.registry import render_cli_bytes
+
+        shim_bytes = render_cli_bytes(None, "https://www.goldbach.tech/")
+        shim_text = shim_bytes.decode("utf-8")
+        ast.parse(shim_text, filename="goldbach.py")
+        self.assertIn("https://github.com/Goldbach-Proofs/goldbach-proofs-cli", shim_text)
+        self.assertIn("goldbach_cli.py", shim_text)
+
         with tempfile.TemporaryDirectory() as folder:
-            standalone = Path(folder) / "goldbach.py"
-            shutil.copy2(ROOT / "tools/goldbach.py", standalone)
+            shim_file = Path(folder) / "goldbach.py"
+            shim_file.write_bytes(shim_bytes)
             res = subprocess.run(
-                [_sys.executable, "-I", str(standalone), "models", "--offline", "--json", "--provider", "MiniMax"],
+                [_sys.executable, "-I", str(shim_file), "--help"],
                 cwd=folder,
                 capture_output=True,
                 text=True,
-                check=True,
+                check=False,
             )
-            offline_payload = json.loads(res.stdout)
-            self.assertIn("minimax-m4", {m["id"] for m in offline_payload["models"]})
-            self.assertEqual([p["name"] for p in offline_payload["providers"]], ["MiniMax"])
-            # Verify tail page (>100 models) and org alias lookup (--provider zai) match repo catalog.
-            tail_res = subprocess.run(
-                [_sys.executable, "-I", str(standalone), "models", "--offline", "--offset", "100", "--json"],
-                cwd=folder,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            tail_payload = json.loads(tail_res.stdout)
-            self.assertGreater(tail_payload["models_total"], 100)
-            self.assertGreater(len(tail_payload["models"]), 0)
-            alias_res = subprocess.run(
-                [_sys.executable, "-I", str(standalone), "models", "--offline", "--provider", "zai", "--json"],
-                cwd=folder,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            alias_payload = json.loads(alias_res.stdout)
-            self.assertGreater(len(alias_payload["models"]), 0)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("https://github.com/Goldbach-Proofs/goldbach-proofs-cli", res.stderr)
 
     def test_css_layers_single_light_root_and_tokens(self):
         import re

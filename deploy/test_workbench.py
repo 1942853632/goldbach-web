@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from deploy.test_desk_scale import DeskServerTestCase
 from deploy.desk import contributor_pass
-from tools import goldbach as cli
+from deploy import _legacy_cli_fixture as cli
 
 
 class WorkbenchTests(DeskServerTestCase):

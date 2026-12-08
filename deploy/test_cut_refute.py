@@ -20,7 +20,7 @@ if "GOLDBACH_TEST_CI_TREE" not in os.environ:
     raise SkipTest("Set GOLDBACH_TEST_CI_TREE for cross-repository CI integration tests")
 CI_TREE = Path(os.environ["GOLDBACH_TEST_CI_TREE"])
 sys.path.insert(0, str(CI_TREE / "deploy/jenkins"))
-from tools import goldbach as cli
+from deploy import _legacy_cli_fixture as cli
 from assemble import prepare_assembly
 from github_revision import REPO
 from prepare_proof import prepare
