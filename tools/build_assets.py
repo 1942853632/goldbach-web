@@ -11,6 +11,7 @@ Why bundle into single files instead of runtime multi-file loading?
 """
 
 import argparse
+import hashlib
 from html import escape as html_escape
 import importlib.util
 import json
@@ -28,6 +29,7 @@ JS_MODULES = (
     "state.mjs",
     "motion.mjs",
     "dom.mjs",
+    "latex.mjs",
     "api.mjs",
     "evidence.mjs",
     "tasks.mjs",
@@ -38,6 +40,11 @@ JS_MODULES = (
     "chrome.mjs",
     "donations.mjs",
     "main.mjs",
+)
+
+LATEX_BOOT_MODULES = (
+    "latex.mjs",
+    "latex-boot.mjs",
 )
 
 CSS_MODULES = (
@@ -57,6 +64,7 @@ CSS_MODULES = (
 
 BUNDLES = (
     ("deploy/src/js", JS_MODULES, "deploy/site.js", "js-esm"),
+    ("deploy/src/js", LATEX_BOOT_MODULES, "deploy/latex-boot.js", "js-esm-lite"),
     ("deploy/src/css", CSS_MODULES, "deploy/site.css", "css-layers"),
 )
 
@@ -127,7 +135,17 @@ def _build_embedded_prompt_fragments() -> str:
     return f"const _EMBEDDED_PROMPT_FRAGMENTS = {compact};"
 
 
-def bundle_esm_js(src_dir: Path, module_names: tuple[str, ...]) -> bytes:
+def _build_embedded_latex_versions() -> str:
+    versions: dict[str, str] = {}
+    for key, rel in (("js", "deploy/katex.js"), ("css", "deploy/katex.css")):
+        path = ROOT / rel
+        if path.is_file():
+            versions[key] = hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+    compact = json.dumps(versions, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return f"const _EMBEDDED_LATEX_VERSIONS = {compact};"
+
+
+def bundle_esm_js(src_dir: Path, module_names: tuple[str, ...], *, embed_prompts: bool = True) -> bytes:
     """Bundle local ES Modules (.mjs) in topological order into a single strict browser IIFE."""
     sections: list[str] = []
     for mod_name in module_names:
@@ -140,11 +158,14 @@ def bundle_esm_js(src_dir: Path, module_names: tuple[str, ...]) -> bytes:
         body = text.strip()
         if body:
             sections.append(f"// --- deploy/src/js/{mod_name} ---\n{body}")
+    embedded = [_build_embedded_latex_versions()]
+    if embed_prompts:
+        embedded.insert(0, _build_embedded_prompt_fragments())
     assembled = (
         "'use strict';\n"
         "// Generated from ES Modules in deploy/src/js/ by tools/build_assets.py — do not edit directly.\n"
         "(() => {\n\n"
-        + _build_embedded_prompt_fragments()
+        + "\n".join(embedded)
         + "\n\n"
         + "\n\n".join(sections)
         + "\n\n})();\n"
@@ -176,7 +197,9 @@ def bundle_css_layers(src_dir: Path, layer_names: tuple[str, ...]) -> bytes:
 def build_bundle(rel_src: str, spec: tuple[str, ...], mode: str) -> tuple[bytes, int]:
     src_dir = ROOT / rel_src
     if mode == "js-esm":
-        return bundle_esm_js(src_dir, spec), len(spec)
+        return bundle_esm_js(src_dir, spec, embed_prompts=True), len(spec)
+    if mode == "js-esm-lite":
+        return bundle_esm_js(src_dir, spec, embed_prompts=False), len(spec)
     if mode == "css-layers":
         return bundle_css_layers(src_dir, spec), len(spec)
     raise ValueError(f"Unknown bundle mode: {mode}")

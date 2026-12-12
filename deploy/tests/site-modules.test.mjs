@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { webcrypto } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import { lang, strings } from '../src/js/config.mjs';
 import { initClickTracker } from '../src/js/chrome.mjs';
 import { agentName, bindPromptCopy, closedClaimLabel, rankingTimeText, reportLabel, taskHref, zhihuUrl } from '../src/js/dom.mjs';
 import { initDonations } from '../src/js/donations.mjs';
+import { hasLatex, plainTextOf, renderMathIn, resolveLatexAssetUrls, tokenizeLatex } from '../src/js/latex.mjs';
 import { ensureBrandSprite, isProofMeshContributor, seedRankingFeeds } from '../src/js/rankings.mjs';
 import { activityTotalPages } from '../src/js/records.mjs';
 import { createResearchMap } from '../src/js/research-map.mjs';
@@ -401,4 +405,212 @@ test('click tracker counts every Zhihu destination', t => {
     {key: 'zhihu-outbound', target: 'auth/zhihu'},
     {key: 'github-outbound'},
   ]);
+});
+
+test('tokenizeLatex parses all standard delimiters and guards currency and escapes', () => {
+  assert.equal(hasLatex('plain text'), false);
+  assert.equal(hasLatex('p + q = 2n'), false);
+  assert.equal(hasLatex('$x$'), true);
+  assert.equal(hasLatex('\\(x\\)'), true);
+  assert.equal(hasLatex('\\[x\\]'), true);
+
+  assert.deepEqual(tokenizeLatex('Let $k \\ge 2$ and $$\\sum_{n=1}^\\infty \\frac{1}{n^2}$$.'), [
+    { type: 'text', value: 'Let ' },
+    { type: 'math', value: 'k \\ge 2', display: false, raw: '$k \\ge 2$' },
+    { type: 'text', value: ' and ' },
+    { type: 'math', value: '\\sum_{n=1}^\\infty \\frac{1}{n^2}', display: true, raw: '$$\\sum_{n=1}^\\infty \\frac{1}{n^2}$$' },
+    { type: 'text', value: '.' },
+  ]);
+
+  assert.deepEqual(tokenizeLatex('Inline \\(a+b\\) and display \\[c+d\\]'), [
+    { type: 'text', value: 'Inline ' },
+    { type: 'math', value: 'a+b', display: false, raw: '\\(a+b\\)' },
+    { type: 'text', value: ' and display ' },
+    { type: 'math', value: 'c+d', display: true, raw: '\\[c+d\\]' },
+  ]);
+
+  // Escaped currency \$5000 becomes literal $5000 alongside math (L-erdos-p142 / p552).
+  assert.deepEqual(tokenizeLatex('Offered \\$5000 for $r_k(N)=o(N)$.'), [
+    { type: 'text', value: 'Offered $5000 for ' },
+    { type: 'math', value: 'r_k(N)=o(N)', display: false, raw: '$r_k(N)=o(N)$' },
+    { type: 'text', value: '.' },
+  ]);
+
+  // Unescaped lone currency $100 and currency-to-currency spans stay plain text (L-erdos-p159).
+  assert.deepEqual(tokenizeLatex('Constant $c>0$ with $$R(C_4,K_n) \\ll n^{2-c}.$$ Prize of $100 offered.'), [
+    { type: 'text', value: 'Constant ' },
+    { type: 'math', value: 'c>0', display: false, raw: '$c>0$' },
+    { type: 'text', value: ' with ' },
+    { type: 'math', value: 'R(C_4,K_n) \\ll n^{2-c}.', display: true, raw: '$$R(C_4,K_n) \\ll n^{2-c}.$$' },
+    { type: 'text', value: ' Prize of $100 offered.' },
+  ]);
+  assert.deepEqual(tokenizeLatex('Between $100 and $200 today.'), [
+    { type: 'text', value: 'Between $100 and $200 today.' },
+  ]);
+  assert.deepEqual(tokenizeLatex('Prize of $100 is offered if $c>0$.'), [
+    { type: 'text', value: 'Prize of $100 is offered if ' },
+    { type: 'math', value: 'c>0', display: false, raw: '$c>0$' },
+    { type: 'text', value: '.' },
+  ]);
+
+  // Trailing whitespace inside single-$ is accepted (L-erdos-p65), while leading whitespace is rejected.
+  assert.deepEqual(tokenizeLatex('Cycles $a_1<a_2<\\cdots $ exist.'), [
+    { type: 'text', value: 'Cycles ' },
+    { type: 'math', value: 'a_1<a_2<\\cdots ', display: false, raw: '$a_1<a_2<\\cdots $' },
+    { type: 'text', value: ' exist.' },
+  ]);
+  assert.deepEqual(tokenizeLatex('Price is $ 5 and $ 6.'), [
+    { type: 'text', value: 'Price is $ 5 and $ 6.' },
+  ]);
+
+  // Escaped backslash before closing $ closes math; escaped \$ inside math stays inside.
+  assert.deepEqual(tokenizeLatex('Row $a \\\\$ and $x \\$ y$ done.'), [
+    { type: 'text', value: 'Row ' },
+    { type: 'math', value: 'a \\\\', display: false, raw: '$a \\\\$' },
+    { type: 'text', value: ' and ' },
+    { type: 'math', value: 'x \\$ y', display: false, raw: '$x \\$ y$' },
+    { type: 'text', value: ' done.' },
+  ]);
+});
+
+test('resolveLatexAssetUrls handles immutable CDN bundles and versioned origin fallbacks', () => {
+  const hash = 'a'.repeat(64);
+  const cdn = resolveLatexAssetUrls(
+    `https://static.goldbach.tech/assets/site/${hash}/site.js`,
+    '../../site.js',
+    { js: '11112222', css: '33334444' },
+    'https://www.movan.tech/problems/erdos/'
+  );
+  assert.equal(cdn.js, `https://static.goldbach.tech/assets/site/${hash}/katex.js`);
+  assert.equal(cdn.css, `https://static.goldbach.tech/assets/site/${hash}/katex.css`);
+  assert.equal(cdn.fallbackJs, 'https://www.movan.tech/katex.js?v=11112222');
+  assert.equal(cdn.fallbackCss, 'https://www.movan.tech/katex.css?v=33334444');
+
+  const origin = resolveLatexAssetUrls(
+    'https://staging.goldbach.tech/latex-boot.js?v=deadbeef',
+    '',
+    { js: '11112222', css: '33334444' },
+    'https://staging.goldbach.tech/problems/'
+  );
+  assert.equal(origin.js, 'https://staging.goldbach.tech/katex.js?v=11112222');
+  assert.equal(origin.css, 'https://staging.goldbach.tech/katex.css?v=33334444');
+  assert.equal(origin.fallbackJs, null);
+  assert.equal(origin.fallbackCss, null);
+});
+
+test('renderMathIn renders with KaTeX, respects exclusions, preserves mathSource, and falls back on parse error', t => {
+  const katexSrc = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '../katex.js'), 'utf8');
+  const katexSandbox = {
+    console, Math, RegExp, Object, Array, String, Number, Boolean, Error, TypeError, RangeError,
+    Map, Set, Symbol, Promise, JSON, parseInt, parseFloat, isNaN, isFinite,
+  };
+  katexSandbox.window = katexSandbox;
+  katexSandbox.self = katexSandbox;
+  katexSandbox.globalThis = katexSandbox;
+  vm.runInNewContext(katexSrc, katexSandbox);
+  assert.ok(katexSandbox.katex?.renderToString, 'vendored deploy/katex.js should export katex');
+
+  const renderedCalls = [];
+  const makeText = (value) => ({ nodeType: 3, nodeValue: value, parentNode: null, parentElement: null });
+  const makeEl = (tag, classes = [], attrs = {}) => {
+    const classSet = new Set(classes);
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      dataset: {},
+      childNodes: [],
+      parentNode: null,
+      parentElement: null,
+      isConnected: true,
+      classList: { contains: c => classSet.has(c), add: c => classSet.add(c) },
+      hasAttribute: name => Object.hasOwn(attrs, name),
+      closest: () => null,
+      append(...nodes) {
+        for (const n of nodes) {
+          n.parentNode = el;
+          n.parentElement = el.nodeType === 1 ? el : el.parentElement;
+          el.childNodes.push(n);
+        }
+      },
+      replaceChild(frag, target) {
+        const idx = el.childNodes.indexOf(target);
+        assert.notEqual(idx, -1);
+        const inserted = frag.childNodes || [frag];
+        for (const n of inserted) {
+          n.parentNode = el;
+          n.parentElement = el;
+        }
+        el.childNodes.splice(idx, 1, ...inserted);
+      },
+      get textContent() {
+        return el.childNodes.map(c => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+      },
+    };
+    return el;
+  };
+
+  const savedDoc = globalThis.document;
+  const savedKatex = globalThis.katex;
+  globalThis.document = {
+    createTextNode: makeText,
+    createElement: tag => makeEl(tag),
+    createDocumentFragment: () => makeEl('#fragment'),
+    createTreeWalker: (root) => {
+      const list = [];
+      const walk = (node) => {
+        for (const child of node.childNodes || []) {
+          if (child.nodeType === 3) list.push(child);
+          else walk(child);
+        }
+      };
+      walk(root);
+      let idx = 0;
+      return { nextNode: () => (idx < list.length ? list[idx++] : null) };
+    },
+  };
+  globalThis.katex = {
+    render(expr, host, opts) {
+      renderedCalls.push({ expr, displayMode: opts.displayMode, trust: opts.trust });
+      const html = katexSandbox.katex.renderToString(expr, opts);
+      assert.match(html, /class="katex/);
+      const out = makeEl('span', opts.displayMode ? ['katex-display', 'katex'] : ['katex']);
+      out.append(makeText(`[rendered:${expr}]`));
+      host.append(out);
+    },
+  };
+  t.after(() => {
+    if (savedDoc === undefined) delete globalThis.document; else globalThis.document = savedDoc;
+    if (savedKatex === undefined) delete globalThis.katex; else globalThis.katex = savedKatex;
+  });
+
+  const root = makeEl('div');
+  const title = makeEl('h3');
+  title.append(makeText('黎曼 $\\zeta(s)$ 与 $$\\sum_{n=1}^\\infty \\frac{1}{n^s}$$'));
+  const pre = makeEl('pre');
+  pre.append(makeText('theorem lean_code : f $ x = 0 := by rfl'));
+  const prompt = makeEl('p', ['join-prompt']);
+  prompt.append(makeText('export GAP=$ID && echo $GAP'));
+  const broken = makeEl('p');
+  broken.append(makeText('Bad math $\\notacommand{$ stays raw.'));
+  root.append(title, pre, prompt, broken);
+
+  assert.equal(renderMathIn(root), true);
+  assert.equal(renderedCalls.length, 3);
+  assert.equal(renderedCalls[0].displayMode, false);
+  assert.equal(renderedCalls[0].trust, false);
+  assert.equal(renderedCalls[1].displayMode, true);
+  assert.equal(plainTextOf(title), '黎曼 $\\zeta(s)$ 与 $$\\sum_{n=1}^\\infty \\frac{1}{n^s}$$');
+  assert.equal(pre.textContent, 'theorem lean_code : f $ x = 0 := by rfl');
+  assert.equal(prompt.textContent, 'export GAP=$ID && echo $GAP');
+  assert.equal(broken.textContent, 'Bad math $\\notacommand{$ stays raw.');
+
+  // Idempotency: re-running renderMathIn does not re-render already-rendered .katex subtrees.
+  renderedCalls.length = 0;
+  const inlineBox = makeEl('button');
+  inlineBox.append(makeText('Inline $$a^2 + b^2$$'));
+  assert.equal(renderMathIn(inlineBox, { inlineOnly: true }), true);
+  assert.equal(renderedCalls.length, 1);
+  assert.equal(renderedCalls[0].displayMode, false);
+  assert.equal(renderMathIn(inlineBox, { inlineOnly: true }), false);
+  assert.equal(renderedCalls.length, 1);
 });

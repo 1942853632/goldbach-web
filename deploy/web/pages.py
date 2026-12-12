@@ -293,7 +293,7 @@ def twin_primes_page(app, lang):
 <html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f6f4ef"><script src="../../theme.js"></script>
 <title>{title}</title><link rel="icon" type="image/svg+xml" sizes="any" href="../../goldbach-icon.svg">
-<link rel="stylesheet" href="../../site.css"></head>
+<link rel="stylesheet" href="../../site.css"><script src="../../latex-boot.js" defer></script></head>
 <body><header class="masthead"><div class="shell masthead-inner"><a class="brand" href="../?lang={lang}">{back}</a>
 <div class="masthead-actions"><a class="locale util-ghost" href="?lang={other_lang}">{other_label}</a>{theme_toggle_button(lang)}</div></div></header>
 <main class="shell problem-directory">
@@ -345,7 +345,7 @@ def directory_page(app, lang):
     return f"""<!doctype html>
 <html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f6f4ef"><script src="../theme.js"></script>
-<title>{heading} · {platform}</title><link rel="icon" type="image/svg+xml" sizes="any" href="../goldbach-icon.svg"><link rel="stylesheet" href="../site.css"></head>
+<title>{heading} · {platform}</title><link rel="icon" type="image/svg+xml" sizes="any" href="../goldbach-icon.svg"><link rel="stylesheet" href="../site.css"><script src="../latex-boot.js" defer></script></head>
 <body><header class="masthead"><div class="shell masthead-inner"><a class="brand" href="../?lang={lang}">{back}</a>
 <div class="masthead-actions"><a class="locale util-ghost" href="?lang={'en' if zh else 'zh'}">{'English' if zh else '简体中文'}</a>{theme_toggle_button(lang)}<!-- account --></div></div></header>
 <main class="shell problem-directory"><div class="platform-credit"><img src="../goldbach-icon.svg" width="38" height="38" alt=""><strong>{platform}</strong></div><h1>{heading}</h1><p>{intro}</p><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs">GitHub ↗</a><div class="problem-list">{cards}</div></main>{app.site_dock(lang, "../")}</body></html>"""

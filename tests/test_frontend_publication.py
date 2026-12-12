@@ -46,6 +46,11 @@ class FrontendPublicationTests(unittest.TestCase):
         self.assertEqual(html, (output / f"index-{release}.html").read_text())
         self.assertIn(f'{image_cdn.ORIGIN}/assets/site/{release}/site.js" data-site-script="http://', html)
         self.assertIn(f'{release}/share-card.css', html)
+        self.assertIn("katex.js", files)
+        self.assertIn("katex.css", files)
+        self.assertIn("latex-boot.js", files)
+        self.assertNotIn(b"fonts/KaTeX_", files["katex.css"][1])
+        self.assertIn(b"data:font/woff2;base64,", files["katex.css"][1])
         self.assertIn('id="agent-brand-sprite"', html)
         self.assertNotIn("<!-- sponsor wall -->", html)
         static_release.publish()
@@ -119,9 +124,9 @@ class FrontendPublicationTests(unittest.TestCase):
     def test_nested_scripts_keep_site_origin_and_mirror_sprite(self):
         static_release.publish()
         versions = storage.build_asset_versions(image_cdn.ROOT)
-        page = '<script src="../../site.js"></script><script src="../../share-card.js"></script><i data-brand-sprite="../../agent-icons.svg"></i>'
+        page = '<script src="../../site.js"></script><script src="../../share-card.js"></script><script src="../../latex-boot.js"></script><i data-brand-sprite="../../agent-icons.svg"></i>'
         html = storage.version_assets(versions, page, "../../", "www.movan.tech")
-        for name in ("site.js", "share-card.js"):
+        for name in ("site.js", "share-card.js", "latex-boot.js"):
             self.assertIn(f'src="{static_release.url(name)}" data-site-script="../../{name}"', html)
         self.assertIn('data-brand-sprite="../../agent-icons.svg?v=', html)
 

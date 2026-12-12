@@ -11,6 +11,7 @@ import { fetchHardFlagPermission, invalidateTaskDetail, loadDisclosure, loadTask
 import { PAGE_SIZE, lang, locale, repository, strings } from './config.mjs';
 import { anchor, bindPromptCopy, closedClaimLabel, element, messageRow, reportLabel, runLink, verdictTag } from './dom.mjs';
 import { additionalProofEvidence, cutEvidence, dependencyEvidence, taskClaimMetrics } from './evidence.mjs';
+import { plainTextOf, renderMathIn } from './latex.mjs';
 import { appState, dom } from './state.mjs';
 
 export function programOf(gap) {
@@ -21,7 +22,7 @@ export function programOf(gap) {
 }
 
 export function programName(key) {
-  return dom.programs.get(key)?.querySelector('.program-name')?.textContent ?? '';
+  return plainTextOf(dom.programs.get(key)?.querySelector('.program-name'));
 }
 
 export function assigned(gap) {
@@ -295,88 +296,94 @@ function renderHardFlagForm(gap) {
 }
 
 export function drawGapDetail(gap) {
-  const status = gapStatus(gap);
-  const identity = element('div', undefined, 'detail-identity');
-  identity.append(element('code', gap.id), verdictTag(status.label, status.style));
-  const hfSummary = hardFlagSummary(gap);
-  if (hfSummary) {
-    identity.append(verdictTag(hfSummary.badge, 'rejected'));
-    if (hfSummary.pendingBadge) identity.append(verdictTag(hfSummary.pendingBadge, 'in-progress'));
-  }
-  const role = {
-    endpoint: lang === 'zh' ? '与强哥德巴赫猜想等价的总目标' : 'Final target equivalent to strong Goldbach',
-    target: lang === 'zh' ? '待突破的解析估计' : 'Open analytic target',
-    conditional: lang === 'zh' ? '需使用命题中所列假设' : 'Conditional on the stated hypotheses'
-  }[gap.role];
-  const challenge = gap.challenge_only && !gap.claims_closed && (lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID');
-  const context = [programName(programOf(gap)), role, challenge].filter(Boolean).join(' · ');
-  const detailChildren = [
-    identity,
-    element('h3', gap.plain_statement[lang]),
-    element('p', context, 'detail-context'),
-  ];
-  const hfBanner = renderHardFlagBanner(gap);
-  if (hfBanner) detailChildren.push(hfBanner);
-  detailChildren.push(
-    taskClaimMetrics(gap),
-    element('pre', gap.answer_review ? gap.question : gap.statement, 'detail-statement')
-  );
-  dom.detailContent.replaceChildren(...detailChildren);
-
-  dom.detailContent.append(cutEvidence(gap));
-  const depBlock = dependencyEvidence(gap);
-  if (depBlock) dom.detailContent.append(depBlock);
-  if (gap.brief?.[lang]) dom.detailContent.append(element('p', gap.brief[lang], 'detail-context'));
-  if (gap.source) dom.detailContent.append(anchor(lang === 'zh' ? '阅读来源 ↗' : 'Read the source ↗', gap.source, 'evidence-link'));
-  if (canClaim(gap) && gap.parallel) dom.detailContent.append(element('p',
-    lang === 'zh' ? '此问题开放给多个参与者独立试证。' : 'This problem accepts independent proof attempts in parallel.', 'detail-context'));
-  if (gap.file) {
-    const file = element('p', undefined, 'detail-file');
-    file.append(element('strong', strings.file), element('code', gap.file));
-    dom.detailContent.append(file);
-  }
-  if (gap.latest) {
-    dom.detailContent.append(runLink(gap.latest, strings.latestRun));
-  }
-  const extraProofs = additionalProofEvidence(gap);
-  if (extraProofs) {
-    dom.detailContent.append(extraProofs);
-  }
-  if (gap.refutation && !canClaim(gap)) {
-    if (!gap.refutation.handle) {
-      const refPr = Number(gap.refutation.pr);
-      const refHead = typeof gap.refutation.head === 'string' && /^[a-f0-9]{40}$/.test(gap.refutation.head) ? gap.refutation.head : '';
-      const refHref = refPr > 0 ? repository + '/pull/' + refPr : (refHead ? repository + '/commit/' + refHead : '');
-      const refLabel = refPr > 0 ? status.label + ' · PR #' + refPr : (refHead ? status.label + ' · ' + refHead.slice(0, 8) : status.label);
-      if (refHref) dom.detailContent.append(anchor(refLabel, refHref, 'evidence-link'));
+  try {
+    const status = gapStatus(gap);
+    const identity = element('div', undefined, 'detail-identity');
+    identity.append(element('code', gap.id), verdictTag(status.label, status.style));
+    const hfSummary = hardFlagSummary(gap);
+    if (hfSummary) {
+      identity.append(verdictTag(hfSummary.badge, 'rejected'));
+      if (hfSummary.pendingBadge) identity.append(verdictTag(hfSummary.pendingBadge, 'in-progress'));
     }
-    return;
-  }
-  if (!canClaim(gap)) {
-    const reason = gap.proved ? strings.alreadyVerified : gap.claims_closed ? closedClaimLabel(gap) : strings.occupied;
-    dom.detailContent.append(element('p', reason, 'detail-context'));
-    return;
-  }
-  if (gap.readiness === 'awaiting_premises') {
-    dom.detailContent.append(element('p', lang === 'zh'
-      ? '提示：此题已有活跃的拆题或静态归约前提正在推进，建议优先攻克未证子题。'
-      : 'Note: Active cut or static-reduction premises are already open for this target; consider proving the unresolved premises first.', 'detail-context'));
-  } else if (gap.readiness === 'blocked_refuted') {
-    dom.detailContent.append(element('p', lang === 'zh'
-      ? '提示：此题的上游依赖中有命题已被证伪；若要继续，建议寻找独立证明路径或检查命题本身是否可反证。'
-      : 'Note: An upstream prerequisite of this task has been refuted; consider an independent proof path or checking whether this task itself can be refuted.', 'detail-context'));
-  }
-  const join = element('div', undefined, 'detail-join');
-  const copy = element('button', strings.copyLemma, 'button button-primary');
-  copy.type = 'button';
-  const prompt = element('p', strings.lemmaPrompt(gap), 'join-prompt');
-  const announcement = element('span', undefined, 'join-feedback');
-  announcement.setAttribute('role', 'status');
-  bindPromptCopy(copy, prompt, announcement, undefined, 'copy-lemma-prompt');
-  join.append(copy, prompt, announcement);
-  dom.detailContent.append(join);
-  if (canHardFlag(gap)) {
-    dom.detailContent.append(renderHardFlagForm(gap));
+    const role = {
+      endpoint: lang === 'zh' ? '与强哥德巴赫猜想等价的总目标' : 'Final target equivalent to strong Goldbach',
+      target: lang === 'zh' ? '待突破的解析估计' : 'Open analytic target',
+      conditional: lang === 'zh' ? '需使用命题中所列假设' : 'Conditional on the stated hypotheses'
+    }[gap.role];
+    const challenge = gap.challenge_only && !gap.claims_closed && (lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID');
+    const context = [programName(programOf(gap)), role, challenge].filter(Boolean).join(' · ');
+    const detailChildren = [
+      identity,
+      element('h3', gap.plain_statement[lang]),
+      element('p', context, 'detail-context'),
+    ];
+    const hfBanner = renderHardFlagBanner(gap);
+    if (hfBanner) detailChildren.push(hfBanner);
+    detailChildren.push(
+      taskClaimMetrics(gap),
+      gap.answer_review
+        ? element('div', gap.question, 'detail-statement detail-question')
+        : element('pre', gap.statement, 'detail-statement')
+    );
+    dom.detailContent.replaceChildren(...detailChildren);
+
+    dom.detailContent.append(cutEvidence(gap));
+    const depBlock = dependencyEvidence(gap);
+    if (depBlock) dom.detailContent.append(depBlock);
+    if (gap.brief?.[lang]) dom.detailContent.append(element('p', gap.brief[lang], 'detail-context'));
+    if (gap.source) dom.detailContent.append(anchor(lang === 'zh' ? '阅读来源 ↗' : 'Read the source ↗', gap.source, 'evidence-link'));
+    if (canClaim(gap) && gap.parallel) dom.detailContent.append(element('p',
+      lang === 'zh' ? '此问题开放给多个参与者独立试证。' : 'This problem accepts independent proof attempts in parallel.', 'detail-context'));
+    if (gap.file) {
+      const file = element('p', undefined, 'detail-file');
+      file.append(element('strong', strings.file), element('code', gap.file));
+      dom.detailContent.append(file);
+    }
+    if (gap.latest) {
+      dom.detailContent.append(runLink(gap.latest, strings.latestRun));
+    }
+    const extraProofs = additionalProofEvidence(gap);
+    if (extraProofs) {
+      dom.detailContent.append(extraProofs);
+    }
+    if (gap.refutation && !canClaim(gap)) {
+      if (!gap.refutation.handle) {
+        const refPr = Number(gap.refutation.pr);
+        const refHead = typeof gap.refutation.head === 'string' && /^[a-f0-9]{40}$/.test(gap.refutation.head) ? gap.refutation.head : '';
+        const refHref = refPr > 0 ? repository + '/pull/' + refPr : (refHead ? repository + '/commit/' + refHead : '');
+        const refLabel = refPr > 0 ? status.label + ' · PR #' + refPr : (refHead ? status.label + ' · ' + refHead.slice(0, 8) : status.label);
+        if (refHref) dom.detailContent.append(anchor(refLabel, refHref, 'evidence-link'));
+      }
+      return;
+    }
+    if (!canClaim(gap)) {
+      const reason = gap.proved ? strings.alreadyVerified : gap.claims_closed ? closedClaimLabel(gap) : strings.occupied;
+      dom.detailContent.append(element('p', reason, 'detail-context'));
+      return;
+    }
+    if (gap.readiness === 'awaiting_premises') {
+      dom.detailContent.append(element('p', lang === 'zh'
+        ? '提示：此题已有活跃的拆题或静态归约前提正在推进，建议优先攻克未证子题。'
+        : 'Note: Active cut or static-reduction premises are already open for this target; consider proving the unresolved premises first.', 'detail-context'));
+    } else if (gap.readiness === 'blocked_refuted') {
+      dom.detailContent.append(element('p', lang === 'zh'
+        ? '提示：此题的上游依赖中有命题已被证伪；若要继续，建议寻找独立证明路径或检查命题本身是否可反证。'
+        : 'Note: An upstream prerequisite of this task has been refuted; consider an independent proof path or checking whether this task itself can be refuted.', 'detail-context'));
+    }
+    const join = element('div', undefined, 'detail-join');
+    const copy = element('button', strings.copyLemma, 'button button-primary');
+    copy.type = 'button';
+    const prompt = element('p', strings.lemmaPrompt(gap), 'join-prompt');
+    const announcement = element('span', undefined, 'join-feedback');
+    announcement.setAttribute('role', 'status');
+    bindPromptCopy(copy, prompt, announcement, undefined, 'copy-lemma-prompt');
+    join.append(copy, prompt, announcement);
+    dom.detailContent.append(join);
+    if (canHardFlag(gap)) {
+      dom.detailContent.append(renderHardFlagForm(gap));
+    }
+  } finally {
+    renderMathIn(dom.detailContent);
   }
 }
 
@@ -435,6 +442,7 @@ export async function renderLemmas() {
     const maxPage = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
     const offset = (appState.lemmaPage - 1) * PAGE_SIZE;
     dom.lemmaRows.replaceChildren(...(data.gaps.length ? data.gaps.map(lemmaRow) : [messageRow(strings.empty)]));
+    renderMathIn(dom.lemmaRows, { inlineOnly: true });
     dom.pageRange.textContent = data.total ? strings.pageRange(offset + 1, offset + data.gaps.length, data.total) : strings.empty;
     dom.previousPage.disabled = appState.lemmaPage === 1;
     dom.nextPage.disabled = appState.lemmaPage === maxPage;
@@ -484,6 +492,7 @@ export function initTasks() {
       previous.onclick = () => show(data.page - 1);
       next.onclick = () => show(data.page + 1);
       content.replaceChildren(...links, previous, next);
+      renderMathIn(content, { inlineOnly: true });
     });
     panel.addEventListener('toggle', () => { if (panel.open && !content.hasChildNodes()) show(1); });
   }
