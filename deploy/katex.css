@@ -10,8 +10,11 @@
 .detail-dependencies .katex-display { display: inline-block; margin: .15em .25em; vertical-align: middle; }
 .topic-formula .katex,
 .problem-formula .katex { font-size: .88em; color: inherit; }
+.math-formula-wrap { display: inline-flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: .25em .45em; max-width: 100%; font-style: normal; }
+.math-formula-wrap.math-formula-multi { font-size: .56em; line-height: 1.5; }
 .problem-card .problem-formula .katex { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
 .wordmark .katex { font-size: .92em; color: inherit; }
+.wordmark .math-formula-wrap.math-formula-multi { font-size: .72em; }
 .statement-link .katex,
 .roadmap-tasks a .katex,
 .research-map-v4 .row .statement .katex { font-size: 1em; }

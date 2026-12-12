@@ -9,7 +9,10 @@ import { lang, strings } from '../src/js/config.mjs';
 import { initClickTracker } from '../src/js/chrome.mjs';
 import { agentName, bindPromptCopy, closedClaimLabel, rankingTimeText, reportLabel, taskHref, zhihuUrl } from '../src/js/dom.mjs';
 import { initDonations } from '../src/js/donations.mjs';
-import { hasLatex, plainTextOf, renderMathIn, resolveLatexAssetUrls, tokenizeLatex } from '../src/js/latex.mjs';
+import {
+  hasLatex, plainTextOf, renderMathIn, resolveLatexAssetUrls,
+  tokenizeBareMath, tokenizeLatex, tokenizeTextWithMath, tokenizeWholeFormula, unicodeMathToLatex,
+} from '../src/js/latex.mjs';
 import { ensureBrandSprite, isProofMeshContributor, seedRankingFeeds } from '../src/js/rankings.mjs';
 import { activityTotalPages } from '../src/js/records.mjs';
 import { createResearchMap } from '../src/js/research-map.mjs';
@@ -514,10 +517,12 @@ test('renderMathIn renders with KaTeX, respects exclusions, preserves mathSource
   const makeText = (value) => ({ nodeType: 3, nodeValue: value, parentNode: null, parentElement: null });
   const makeEl = (tag, classes = [], attrs = {}) => {
     const classSet = new Set(classes);
+    const attrKeys = Object.keys(attrs);
     const el = {
       nodeType: 1,
       tagName: tag.toUpperCase(),
       dataset: {},
+      attributes: { length: attrKeys.length },
       childNodes: [],
       parentNode: null,
       parentElement: null,
@@ -525,12 +530,59 @@ test('renderMathIn renders with KaTeX, respects exclusions, preserves mathSource
       classList: { contains: c => classSet.has(c), add: c => classSet.add(c) },
       hasAttribute: name => Object.hasOwn(attrs, name),
       closest: () => null,
+      get firstChild() { return el.childNodes[0] || null; },
+      get previousSibling() {
+        const siblings = el.parentNode?.childNodes || [];
+        const idx = siblings.indexOf(el);
+        return idx > 0 ? siblings[idx - 1] : null;
+      },
+      get nextSibling() {
+        const siblings = el.parentNode?.childNodes || [];
+        const idx = siblings.indexOf(el);
+        return idx !== -1 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
+      },
+      querySelector(selector) {
+        return el.querySelectorAll(selector)[0] || null;
+      },
+      querySelectorAll(selector) {
+        const parts = selector.split(',').map(s => s.trim());
+        const out = [];
+        const visit = (node) => {
+          for (const child of node.childNodes || []) {
+            if (child.nodeType !== 1) continue;
+            const matched = parts.some(p => (
+              p.startsWith('.') ? child.classList.contains(p.slice(1)) : child.tagName === p.toUpperCase()
+            ));
+            if (matched) out.push(child);
+            visit(child);
+          }
+        };
+        visit(el);
+        return out;
+      },
       append(...nodes) {
         for (const n of nodes) {
           n.parentNode = el;
           n.parentElement = el.nodeType === 1 ? el : el.parentElement;
           el.childNodes.push(n);
         }
+      },
+      insertBefore(frag, anchor) {
+        const idx = el.childNodes.indexOf(anchor);
+        assert.notEqual(idx, -1);
+        const inserted = frag.nodeType === 1 && frag.tagName === '#FRAGMENT' ? [...frag.childNodes] : [frag];
+        for (const n of inserted) {
+          n.parentNode = el;
+          n.parentElement = el;
+        }
+        el.childNodes.splice(idx, 0, ...inserted);
+      },
+      removeChild(target) {
+        const idx = el.childNodes.indexOf(target);
+        assert.notEqual(idx, -1);
+        el.childNodes.splice(idx, 1);
+        target.parentNode = null;
+        target.parentElement = null;
       },
       replaceChild(frag, target) {
         const idx = el.childNodes.indexOf(target);
@@ -613,4 +665,131 @@ test('renderMathIn renders with KaTeX, respects exclusions, preserves mathSource
   assert.equal(renderedCalls[0].displayMode, false);
   assert.equal(renderMathIn(inlineBox, { inlineOnly: true }), false);
   assert.equal(renderedCalls.length, 1);
+
+  // Coalescing inline <sub>/<sup> math (homepage Corrádi–Kátai & Li–Liu paragraphs) and wholeFormula cards.
+  renderedCalls.length = 0;
+  const storyP = makeEl('p');
+  const subLim = makeEl('sub'); subLim.append(makeText('N→∞'));
+  const subSum = makeEl('sub'); subSum.append(makeText('n=1'));
+  const supSum = makeEl('sup'); supSum.append(makeText('N−1'));
+  storyP.append(
+    makeText('等价地，lim'),
+    subLim,
+    makeText(' (1/N)·|∑'),
+    subSum,
+    supSum,
+    makeText(' λ(n)λ(N−n)| = 0。')
+  );
+  assert.equal(renderMathIn(storyP), true);
+  assert.equal(renderedCalls.length, 1);
+  assert.match(renderedCalls[0].expr, /^\\lim _\{N\\to \\infty \}.*\\sum _\{n=1\}\^\{N-1\}.*= 0$/);
+  assert.equal(plainTextOf(storyP), '等价地，limN→∞ (1/N)·|∑n=1N−1 λ(n)λ(N−n)| = 0。');
+
+  renderedCalls.length = 0;
+  const liLiuP = makeEl('p');
+  const sup09 = makeEl('sup'); sup09.append(makeText('0.9'));
+  liLiuP.append(makeText('分解 N = p + rq，限制为 r ≤ q'), sup09, makeText('。取到 r = 1。'));
+  assert.equal(renderMathIn(liLiuP), true);
+  assert.deepEqual(renderedCalls.map(c => c.expr), ['N = p + rq', 'r \\le  q^{0.9}', 'r = 1']);
+
+  // wholeFormula mode wraps multi-clause problem formulas and skips pre-rendered MathML.
+  renderedCalls.length = 0;
+  const multiCard = makeEl('div', ['target-figure', 'topic-formula']);
+  multiCard.append(makeText('I_{-1/2}(η,T) ≍ η^{-1/4},  |M(x)| ≪ √x exp(C√log x / log log x)'));
+  assert.equal(renderMathIn(multiCard, { wholeFormula: true }), true);
+  assert.equal(renderedCalls.length, 2);
+  assert.equal(multiCard.childNodes[0].className, 'math-formula-wrap math-formula-multi');
+
+  renderedCalls.length = 0;
+  const mathmlCard = makeEl('div', ['target-figure', 'topic-formula']);
+  const mathml = makeEl('math'); mathml.append(makeText('c < K'));
+  mathmlCard.append(mathml);
+  assert.equal(renderMathIn(mathmlCard, { wholeFormula: true }), false);
+  assert.equal(renderedCalls.length, 0);
+});
+
+test('bare-math detection and unicodeMathToLatex cover homepage and research-map formulas without false positives', () => {
+  const katexSrc = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '../katex.js'), 'utf8');
+  const katexSandbox = {
+    console, Math, RegExp, Object, Array, String, Number, Boolean, Error, TypeError, RangeError,
+    Map, Set, Symbol, Promise, JSON, parseInt, parseFloat, isNaN, isFinite,
+  };
+  katexSandbox.window = katexSandbox;
+  katexSandbox.self = katexSandbox;
+  katexSandbox.globalThis = katexSandbox;
+  vm.runInNewContext(katexSrc, katexSandbox);
+  const katex = katexSandbox.katex;
+  const assertRenders = (expr) => {
+    const html = katex.renderToString(expr, { throwOnError: true, strict: false, trust: false });
+    assert.match(html, /class="katex/);
+  };
+
+  // Screenshot L-erdos-p1016 & L-erdos-p1013 statements.
+  const p1016 = '原题 https://www.erdosproblems.com/1016 。本任务形式化题面后半句明确提出的问题 h(n) ≥ log₂ n + log_* n − O(1)（Griffin 已证的下界只有 log₂(n−1)−1，上界 log₂ n + log_* n + O(1) 由 Bondy 声称）。h(n) 写成「最小的可行值」：h 可行（存在 n 个顶点、n+h 条边的泛圈图）且任何更小的 h\' 都不可行；泛圈指含所有长度 3≤k≤n 的圈；log_* n 取反复取 ⌊log₂⌋ 直到 ≤1 的次数，−O(1) 写成与 n 无关的常数 C。注意：2026-09-24 论坛有一条证明声明（KNT，附约 685 个模块的 Lean 形式化），声称已证 h(n)=log₂ n+log_* n+O(1)。';
+  const p1016Maths = tokenizeTextWithMath(p1016).filter(t => t.type === 'math');
+  assert.deepEqual(p1016Maths.map(t => t.raw), [
+    'h(n) ≥ log₂ n + log_* n − O(1)',
+    'log₂(n−1)−1',
+    'log₂ n + log_* n + O(1)',
+    'h(n)',
+    'n+h',
+    "h'",
+    '3≤k≤n',
+    'log_* n',
+    '⌊log₂⌋',
+    '≤1',
+    '−O(1)',
+    'h(n)=log₂ n+log_* n+O(1)',
+  ]);
+  for (const m of p1016Maths) assertRenders(m.value);
+
+  // Complex Goldbach bare formulas (sub/sup signs, CJK subscript, floor power, set difference, ampersand, accents).
+  const goldbachSamples = [
+    ['可用 |x|≤M 时 (x²+Mx)/(2M)≤x_+ 结合 H² 权类在 H¹ 中的有限覆盖', ['|x|≤M', '(x²+Mx)/(2M)≤x_+', 'H²', 'H¹']],
+    ['写 f = 1_{奇} * h，h 积性，h(p) = 2/(p − 2)', ['f = 1_{奇} * h', 'h(p) = 2/(p − 2)']],
+    ['升级至 ⋃_α Λ_α^* 与 R = 2^⌊(1/2−ε/16) log L / log 2⌋ 及 ∫_{[0,1]\\M_arc} e(θ(t/H−b+a)) dθ', [
+      '⋃_α Λ_α^*', 'R = 2^⌊(1/2−ε/16) log L / log 2⌋', '∫_{[0,1]\\M_arc} e(θ(t/H−b+a)) dθ',
+    ]],
+    ['gcd(m,H)=1 & W̃_Chen', ['gcd(m,H)=1', 'W̃_Chen']],
+    ['强哥德巴赫猜想 · 每个偶数 n ≥ 4 可表为 p + q', ['n ≥ 4', 'p + q']],
+    ['对每个 x ≥ 2，区间 (x, x + 123(ln x)²] 里使 N − p 为素数', ['x ≥ 2', '(x, x + 123(ln x)²]', 'N − p']],
+    ['对无穷多个 n，存在整除 n² + 1 的素数 p，且 p > nᵅ 与 p > n¹·³²³。', ['n² + 1', 'p > nᵅ', 'p > n¹·³²³']],
+    ['The divisor sum σ includes the number itself. Zero-z₀ stays safe.', ['σ']],
+  ];
+  for (const [input, expectedRaw] of goldbachSamples) {
+    const maths = tokenizeTextWithMath(input).filter(t => t.type === 'math');
+    assert.deepEqual(maths.map(t => t.raw), expectedRaw, `mismatch for: ${input}`);
+    for (const m of maths) assertRenders(m.value);
+  }
+
+  // Whole-formula cards: multi-clause splitting, trailing question mark, and non-formula labels.
+  assert.deepEqual(tokenizeWholeFormula('Erdős'), [{ type: 'text', value: 'Erdős' }]);
+  const polylog = tokenizeWholeFormula('D(M) ≤ polylog(r + 1)?');
+  assert.equal(polylog.length, 2);
+  assert.equal(polylog[0].type, 'math');
+  assert.equal(polylog[1].value, ' ?');
+  assertRenders(polylog[0].value);
+  const sieve = tokenizeWholeFormula('θ_Gold = 107/189,  D⁺ = 7/12,  K ≪ H(log log H)²/(log H)³');
+  const sieveMaths = sieve.filter(t => t.type === 'math');
+  assert.equal(sieveMaths.length, 3);
+  for (const m of sieveMaths) assertRenders(m.value);
+
+  // False-positive guards: URLs, dates, years, task IDs, Lean names, milestones, specs, currency.
+  const noMathStrings = [
+    'https://www.erdosproblems.com/1016',
+    '2026-09-24 论坛发布 L-erdos-p1016 和 erdos_1013.parts.ii 与 grh_show_term',
+    '从「1 + 2」细化到「1 + 1.9」，标准档（8C / 32 GiB）节点，详见 B 站视频',
+    'Between $100 and $200 in 2026, run --check on commit 45d84ca.',
+  ];
+  for (const s of noMathStrings) {
+    assert.deepEqual(tokenizeBareMath(s), [{ type: 'text', value: s }], `unexpected bare math in: ${s}`);
+    assert.deepEqual(tokenizeTextWithMath(s), [{ type: 'text', value: s }], `unexpected math in: ${s}`);
+  }
+
+  // Direct unicodeMathToLatex checks.
+  assert.equal(unicodeMathToLatex('1_{奇}'), '1_{\\text{奇}}');
+  assert.equal(unicodeMathToLatex('Λ_α^*'), '\\Lambda _{\\alpha }^{*}');
+  assert.equal(unicodeMathToLatex('x_−'), 'x_{-}');
+  assert.equal(unicodeMathToLatex('[0,1]\\M_arc'), '[0,1] \\setminus M_{\\mathrm{arc}}');
+  assertRenders(unicodeMathToLatex('2^⌊(1/2−ε/16) log L / log 2⌋'));
 });

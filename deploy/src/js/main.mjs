@@ -115,11 +115,17 @@ export function bootstrap() {
   scheduleSponsorMarquee();
   initDesktopChrome();
   initClickTracker();
+  for (const el of document.querySelectorAll('.topic-formula, .problem-formula')) {
+    renderMathIn(el, { wholeFormula: true });
+  }
+  for (const el of document.querySelectorAll('body[data-problem] .brand .wordmark')) {
+    renderMathIn(el, { wholeFormula: true, inlineOnly: true });
+  }
   for (const sel of ['.hero', '.method-note', '#roadmap']) {
     for (const el of document.querySelectorAll(sel)) renderMathIn(el);
   }
-  for (const sel of ['.map-programs', '.brand .wordmark']) {
-    for (const el of document.querySelectorAll(sel)) renderMathIn(el, { inlineOnly: true });
+  for (const el of document.querySelectorAll('.map-programs')) {
+    renderMathIn(el, { inlineOnly: true });
   }
 
   loadStatus();
