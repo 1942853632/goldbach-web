@@ -319,6 +319,19 @@ class ThreeDatabaseQueueTests(unittest.TestCase):
         bootstrap(self.work)
         self.store = self.enterContext(closing(PlatformStore(root / "vault", three_db_dir=self.work)))
 
+    def test_desk_lists_use_readers_outside_writes_and_follow_rollback_inside(self):
+        store = self.store
+        with ThreadPoolExecutor(1) as pool, store._lock:
+            before = pool.submit(store.list_desks).result(timeout=10)
+        self.assertTrue(any(d["slug"] == "goldbach" for d in before))
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with store._tx():
+                store._conn.execute("UPDATE desks SET title_zh='temporary' WHERE slug='goldbach'")
+                current = {d["slug"]: d for d in store.list_desks()}
+                self.assertEqual(current["goldbach"]["title_zh"], "temporary")
+                raise RuntimeError("rollback")
+        self.assertEqual(store.list_desks(), before)
+
     def test_nested_reads_see_uncommitted_data_without_publishing_it(self):
         store = self.store
         original = store.overview()
@@ -382,6 +395,37 @@ class PostgresQueueTests(unittest.TestCase):
         pg.PostgresFixture.configure_core(self, creds)
         self.addCleanup(core_postgres.close_pools)
         self.store = self.enterContext(closing(PlatformStore(self.parent / "vault", three_db_dir=self.work)))
+
+    def test_operator_access_timestamps_leave_scoped_counts_intact_until_a_business_write(self):
+        store = self.store
+        tokens = [store.issue_token(scope + "-viewer", [scope])["token"] for scope in ("admin", "publish")]
+        with store._tx():
+            store._conn.execute("""INSERT INTO desks(slug,title_zh,title_en,created_at,visibility)
+                                    VALUES('hidden','hidden','hidden',1,'reserve')""")
+            store._conn.execute("""INSERT INTO jobs(id,kind,desk,target_id,payload_json,created_at)
+                                    VALUES('j','assembly','hidden','g','{}',1)""")
+        with patch("deploy.web.control_plane.store.time") as clock, \
+                patch.object(store, "_overview_snapshot", wraps=store._overview_snapshot) as build:
+            clock.monotonic.return_value = 10
+            clock.time.return_value = 1800000000
+            store.pending_v3_only_counts("goldbach")
+            pending = store._pending_counts_cache
+            for second in (1800000000, 1800000001):
+                clock.time.return_value = second
+                for token in tokens:
+                    user = store.authenticate_token(token, "publish")
+                    last_used = store._conn.execute("SELECT last_used_at FROM api_tokens WHERE id=?",
+                                                    (user["token_id"],)).fetchone()[0]
+                    self.assertEqual(last_used, second)
+                    self.assertEqual(store.overview()["jobs"], {"queued": 1})
+                    self.assertEqual(store.overview(public_only=True)["jobs"], {})
+            self.assertEqual(build.call_count, 2)
+            self.assertIs(store._pending_counts_cache, pending)
+            with store._tx():
+                store._conn.execute("UPDATE desks SET visibility='public' WHERE slug='hidden'")
+            self.assertIsNone(store._pending_counts_cache)
+            self.assertEqual(store.overview(public_only=True)["jobs"], {"queued": 1})
+            self.assertEqual(build.call_count, 3)
 
     def test_cross_session_revocation_and_retired_writer_same_second(self):
         import psycopg

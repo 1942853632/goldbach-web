@@ -356,6 +356,10 @@ def atomic_write_bytes(path: Path, data: bytes) -> _FileVersion:
         Path(tmp_name).unlink(missing_ok=True)
 
 
+def _conn_has_desk_profiles(conn: sqlite3.Connection) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_profiles'").fetchone())
+
+
 def _conn_has_hard_flag_tables(conn: sqlite3.Connection) -> bool:
     rows = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('task_hard_flags', 'actor_hard_flag_permissions')"
@@ -915,9 +919,12 @@ class PlatformStore:
         # transaction. A second use in the same second need not rewrite the
         # same timestamp or evict read caches. Keep the PostgreSQL authority
         # trigger on the write path if this session has been retired.
-        authority = "(SELECT writable FROM core_authority WHERE singleton)" if hasattr(self._conn, "pg") else "1"
+        postgres = hasattr(self._conn, "pg")
+        authority = "(SELECT writable FROM core_authority WHERE singleton)" if postgres else "1"
         touched = False
-        with self._tx(changed=lambda: touched):
+        # A timestamp-only write cannot change the overview or pending jobs.
+        # Keep SQLite's total_changes invalidation for direct connection writes.
+        with self._tx(changed=lambda: touched and not postgres):
             row = self._conn.execute(
                 f"""
                 SELECT t.id AS token_id, t.actor_id, t.scopes, t.expires_at, t.revoked_at,
@@ -974,11 +981,7 @@ class PlatformStore:
             return {r["slug"] for r in rows}
 
     def _has_desk_profiles_locked(self) -> bool:
-        return bool(
-            self._conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_profiles'"
-            ).fetchone()
-        )
+        return _conn_has_desk_profiles(self._conn)
 
     def _ensure_desk_profiles_locked(self) -> None:
         if not self._has_desk_profiles_locked():
@@ -1080,58 +1083,42 @@ class PlatformStore:
             return [self._hydrate_desk_row(r) for r in rows]
 
     def list_desks(self, *, include_hidden: bool = False, visibility: str | None = None) -> list[dict[str, Any]]:
-        with self._lock:
-            clauses: list[str] = []
-            params: list[Any] = []
-            if visibility and visibility != "all":
-                clauses.append("d.visibility = ?")
-                params.append(visibility)
-            elif not include_hidden:
-                clauses.append("d.visibility = 'public'")
-            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-            has_profiles = self._has_desk_profiles_locked()
+        where, params = "", ()
+        if visibility and visibility != "all":
+            where, params = "WHERE d.visibility = ?", (visibility,)
+        elif not include_hidden:
+            where = "WHERE d.visibility = 'public'"
+
+        full = include_hidden or (visibility and visibility != "public")
+        task_filter = "" if full else "WHERE visibility = 'public'"
+        reserve = "SUM(CASE WHEN t.visibility='reserve' THEN t.n ELSE 0 END) AS reserve_tasks," if full else ""
+        with self._read_core() as db:
+            has_profiles = _conn_has_desk_profiles(db)
             profile_cols = (
                 ", p.question_zh, p.question_en, p.formula, p.summary_zh, p.summary_en,"
                 " p.background_zh, p.background_en, p.materials_json, p.origin, p.created_by"
-                if has_profiles
-                else ""
+                if has_profiles else ""
             )
             profile_join = "LEFT JOIN desk_profiles p ON p.slug = d.slug" if has_profiles else ""
             group_keys = "d.slug, p.slug" if has_profiles else "d.slug"
-            if include_hidden or (visibility and visibility != "public"):
-                rows = self._conn.execute(
-                    f"""
-                    SELECT d.*{profile_cols},
-                           SUM(CASE WHEN t.status = 'open' AND t.visibility = 'public' THEN 1 ELSE 0 END) AS open_tasks,
-                           SUM(CASE WHEN t.status = 'proved' AND t.visibility = 'public' THEN 1 ELSE 0 END) AS proved_tasks,
-                           SUM(CASE WHEN t.visibility = 'reserve' THEN 1 ELSE 0 END) AS reserve_tasks,
-                           COUNT(t.id) AS total_tasks
-                    FROM desks d
-                    {profile_join}
-                    LEFT JOIN tasks t ON t.desk = d.slug
-                    {where}
-                    GROUP BY {group_keys}
-                    ORDER BY d.slug
-                    """,
-                    params,
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    f"""
-                    SELECT d.*{profile_cols},
-                           SUM(CASE WHEN t.status = 'open' AND t.visibility = 'public' THEN 1 ELSE 0 END) AS open_tasks,
-                           SUM(CASE WHEN t.status = 'proved' AND t.visibility = 'public' THEN 1 ELSE 0 END) AS proved_tasks,
-                           SUM(CASE WHEN t.visibility = 'public' THEN 1 ELSE 0 END) AS total_tasks
-                    FROM desks d
-                    {profile_join}
-                    LEFT JOIN tasks t ON t.desk = d.slug
-                    {where}
-                    GROUP BY {group_keys}
-                    ORDER BY d.slug
-                    """,
-                    params,
-                ).fetchall()
-            return [self._hydrate_desk_row(r) for r in rows]
+            # The visibility index covers this narrow grouping. Join a handful of
+            # counts to each profile instead of grouping thousands of wide rows.
+            rows = db.execute(f"""
+                WITH counts AS (
+                    SELECT visibility, desk, status, COUNT(*) AS n
+                    FROM tasks {task_filter} GROUP BY visibility, desk, status
+                )
+                SELECT d.*{profile_cols},
+                       SUM(CASE WHEN t.status='open' AND t.visibility='public' THEN t.n ELSE 0 END) AS open_tasks,
+                       SUM(CASE WHEN t.status='proved' AND t.visibility='public' THEN t.n ELSE 0 END) AS proved_tasks,
+                       {reserve} COALESCE(SUM(t.n), 0) AS total_tasks
+                FROM desks d {profile_join}
+                LEFT JOIN counts t ON t.desk = d.slug
+                {where}
+                GROUP BY {group_keys}
+                ORDER BY d.slug
+            """, params).fetchall()
+        return [self._hydrate_desk_row(row) for row in rows]
 
     def get_desk(
         self,
