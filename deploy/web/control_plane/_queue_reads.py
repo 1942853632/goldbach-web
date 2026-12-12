@@ -1,0 +1,200 @@
+"""Read-only projections for submissions, CI jobs and aggregate queue counters.
+
+The caller owns the connection and its transaction. Row conversion and JSON
+decoding run after database access, without holding the platform writer lock.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+
+# Require both the original submission desk and the task's current location.
+# Moving a task must not make a previously hidden desk's archive public.
+_PUBLIC_SUBMISSION = """EXISTS (
+    SELECT 1 FROM tasks t JOIN desks d ON d.slug=t.desk JOIN desks original ON original.slug=submissions.desk
+    WHERE t.id=submissions.task_id AND t.visibility='public'
+      AND d.visibility='public' AND original.visibility='public')"""
+_PUBLIC_JOB = f"""EXISTS (SELECT 1 FROM desks d WHERE d.slug=jobs.desk AND d.visibility='public')
+    AND (jobs.kind!='verify' OR EXISTS (
+        SELECT 1 FROM submissions WHERE submissions.id=jobs.target_id AND {_PUBLIC_SUBMISSION}))"""
+
+# Bulk reads can reuse the small set of public slugs. IS TRUE keeps these
+# membership tests as filters in PostgreSQL, avoiding a distinct task ID scan
+# followed by one submission lookup per (task, desk) on small desk catalogues.
+_PUBLIC_DESKS = "(SELECT slug FROM desks WHERE visibility='public')"
+_PUBLIC_SUBMISSIONS_SCAN = f"""(submissions.desk IN {_PUBLIC_DESKS}) IS TRUE
+    AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=submissions.task_id
+                AND t.visibility='public' AND (t.desk IN {_PUBLIC_DESKS}) IS TRUE)"""
+
+
+def _public_jobs_scan(submission_ids: str) -> str:
+    return f"""(jobs.desk IN {_PUBLIC_DESKS}) IS TRUE
+        AND (jobs.kind!='verify' OR jobs.target_id IN ({submission_ids}))"""
+
+
+_PUBLIC_JOBS_SCAN = _public_jobs_scan(f"SELECT id FROM submissions WHERE {_PUBLIC_SUBMISSIONS_SCAN}")
+
+
+_SUBMISSION_FIELDS = (
+    "id", "desk", "task_id", "kind", "module", "entry_file", "handle", "model", "harness",
+    "harness_version", "bundle_sha256", "file_count", "total_bytes", "state", "points_awarded",
+    "elapsed_ms", "created_at", "started_at", "finished_at",
+)
+_JOB_FIELDS = (
+    "id", "kind", "desk", "target_id", "capability", "ci_backend", "state", "stage", "attempts",
+    "created_at", "started_at", "finished_at",
+)
+_LATEST_JOB = ("id", "state", "stage", "worker_id", "attempts")
+
+
+def submission_row(db, submission_id: str, *, authenticated: bool):
+    # Visibility, current state and the latest job must come from one statement.
+    private = ("files_json, diagnostic, manifest_json" if authenticated else
+               "CASE WHEN submissions.state='accepted' THEN manifest_json END AS manifest_json")
+    return db.execute(f"""
+        SELECT {', '.join('submissions.' + field for field in _SUBMISSION_FIELDS)},
+               submissions.actor_id, submissions.uses_grh, submissions.priority,
+               {private}, ({_PUBLIC_SUBMISSION}) AS is_public,
+               {', '.join('j.' + field + ' AS job_' + field for field in _LATEST_JOB)}
+        FROM submissions
+        LEFT JOIN jobs j ON j.id=(
+            SELECT id FROM jobs WHERE target_id=submissions.id ORDER BY created_at DESC LIMIT 1
+        )
+        WHERE submissions.id=?
+    """, (submission_id,)).fetchone()
+
+
+def submission_view(row, *, privileged: bool) -> dict[str, Any]:
+    out = {key: row[key] for key in _SUBMISSION_FIELDS}
+    priority = int(row["priority"] or 0)
+    job = {key: row["job_" + key] for key in _LATEST_JOB} if row["job_id"] is not None else None
+    out.update(uses_grh=bool(row["uses_grh"]), priority=priority,
+               queue="priority" if priority > 0 else "normal", job=job)
+    if privileged:
+        out["files"] = json.loads(row["files_json"] or "[]")
+        out["diagnostic"] = row["diagnostic"]
+    if privileged or row["state"] == "accepted":
+        out["manifest"] = json.loads(row["manifest_json"]) if row["manifest_json"] else None
+    return out
+
+
+def job_row(db, job_id: str, *, authenticated: bool):
+    private = ", worker_id, payload_json, result_json" if authenticated else ""
+    return db.execute(f"""
+        SELECT {', '.join(_JOB_FIELDS)}, owner_actor_id, ({_PUBLIC_JOB}) AS is_public {private}
+        FROM jobs WHERE id=?
+    """, (job_id,)).fetchone()
+
+
+def job_view(row, *, privileged: bool) -> dict[str, Any]:
+    out = {key: row[key] for key in _JOB_FIELDS}
+    if privileged:
+        out["worker_id"] = row["worker_id"]
+        out["payload"] = json.loads(row["payload_json"] or "{}")
+        out["result"] = json.loads(row["result_json"]) if row["result_json"] else None
+    return out
+
+
+def _queue_counts(db, *, public_only: bool, now: int):
+    # Count submissions and jobs in a single snapshot. A public scan checks
+    # each submission's current and original desk only once. Operator totals
+    # can use the state index alone for the historical part of the queue.
+    if public_only:
+        visible = f"""WITH visible AS MATERIALIZED (
+            SELECT id, state FROM submissions WHERE {_PUBLIC_SUBMISSIONS_SCAN}
+        )"""
+        submissions = "visible"
+        where = _public_jobs_scan("SELECT id FROM visible")
+        backend = "CASE WHEN state IN ('queued','running') THEN ci_backend ELSE '' END"
+        historical = ""
+    else:
+        visible = ""
+        submissions = "submissions"
+        where = "state IN ('queued','running')"
+        backend = "ci_backend"
+        historical = """UNION ALL SELECT 'job', state, '', COUNT(*), 0, 0 FROM jobs
+            WHERE state NOT IN ('queued','running') GROUP BY state"""
+    return db.execute(f"""
+        {visible}
+        SELECT 'submission', state, '', COUNT(*), 0, 0 FROM {submissions} GROUP BY state
+        UNION ALL
+        SELECT 'job', state, {backend}, COUNT(*), COUNT(ci_v4_dispatched_at),
+               COUNT(CASE WHEN ci_v4_dispatched_at IS NULL AND ci_v4_next_retry_at <= ? THEN 1 END)
+        FROM jobs WHERE {where} GROUP BY {backend}, state
+        {historical}
+    """, (now,))
+
+
+def overview_counts(db, *, public_only: bool, now: int) -> dict[str, Any]:
+    task_filter = f"WHERE visibility='public' AND desk IN {_PUBLIC_DESKS}" if public_only else ""
+    tasks = dict(db.execute(f"SELECT status, COUNT(*) FROM tasks {task_filter} GROUP BY status"))
+    queue = dict.fromkeys(("v3_queued", "v3_running", "v4_ready", "v4_retry", "v4_dispatched", "v4_running"), 0)
+    jobs, submissions = {}, {}
+    for source, state, backend, n, sent, ready in _queue_counts(db, public_only=public_only, now=now):
+        if source == "submission":
+            submissions[state] = n
+            continue
+        jobs[state] = jobs.get(state, 0) + n
+        if backend == "v4" and state == "queued":
+            queue.update(v4_ready=ready, v4_retry=n - sent - ready, v4_dispatched=sent)
+        elif state in ("queued", "running") and backend in ("v3", "v4"):
+            queue[f"{backend}_{state}"] = n
+    workers, online = db.execute("""
+        SELECT COUNT(*), COUNT(CASE WHEN last_seen_at >= ? THEN 1 END) FROM workers
+    """, (now - 180,)).fetchone()
+    return {
+        "tasks": tasks, "submissions": submissions, "jobs": jobs, "ci_queue": queue,
+        "ci_v3_inflight": queue["v3_queued"] + queue["v3_running"],
+        "ci_v4_inflight": queue["v4_ready"] + queue["v4_retry"] + queue["v4_dispatched"] + queue["v4_running"],
+        "verified_imports_count": db.execute("SELECT COUNT(*) FROM verified_proofs").fetchone()[0],
+        "workers_online": online, "workers_total": workers,
+    }
+
+
+def pending_jobs(db, *, now: int, limit: int):
+    # Sort narrow IDs first. Only the selected batch needs job payloads,
+    # submitter metadata and potentially large statement drafts.
+    return db.execute("""
+        WITH pending AS (
+            SELECT id, CASE kind WHEN 'check_statement' THEN 0 WHEN 'assembly' THEN 1 ELSE 2 END AS rank
+            FROM jobs
+            WHERE ci_backend='v4' AND state='queued'
+              AND ci_v4_dispatched_at IS NULL AND ci_v4_next_retry_at <= ?
+            ORDER BY rank, created_at LIMIT ?
+        )
+        SELECT j.id, j.kind, j.desk, j.target_id, j.capability, j.created_at, j.ci_v4_attempts, j.payload_json,
+               s.handle AS sub_handle, s.model AS sub_model, s.harness AS sub_harness,
+               s.harness_version AS sub_harness_version, d.handle AS draft_handle, d.tasks_json AS draft_tasks_json
+        FROM pending p JOIN jobs j ON j.id=p.id
+        LEFT JOIN submissions s ON j.kind='verify' AND s.id=j.target_id
+        LEFT JOIN pending_task_drafts d ON j.kind='check_statement' AND d.job_id=j.id
+        ORDER BY p.rank, j.created_at
+    """, (now, limit)).fetchall()
+
+
+def dispatch_item(row) -> dict[str, Any]:
+    draft_modules = {}
+    if row["draft_tasks_json"]:
+        try:
+            for task in json.loads(row["draft_tasks_json"]):
+                if isinstance(task, dict) and task.get("id") and task.get("module"):
+                    draft_modules[str(task["id"])] = str(task["module"])
+        except ValueError:
+            pass
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "desk": row["desk"],
+        "target_id": row["target_id"],
+        "capability": row["capability"],
+        "created_at": int(row["created_at"]),
+        "ci_v4_attempts": int(row["ci_v4_attempts"] or 0),
+        "payload": json.loads(row["payload_json"] or "{}"),
+        "submitter": row["sub_handle"] or row["draft_handle"] or "contributor",
+        "model": row["sub_model"] or "",
+        "harness": row["sub_harness"] or "",
+        "harness_version": row["sub_harness_version"] or "",
+        "draft_modules": draft_modules,
+    }

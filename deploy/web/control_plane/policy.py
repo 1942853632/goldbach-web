@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
@@ -336,7 +336,7 @@ def is_import_allowed(
     mod: str,
     *,
     task_imports: set[str],
-    verified_modules: set[str],
+    verified_modules: Container[str],
     bundle_modules: set[str],
 ) -> bool:
     if mod in bundle_modules or mod in task_imports or mod in verified_modules:
@@ -360,7 +360,8 @@ def static_guard_files(
     entry_file: str,
     kind: str,
     task_imports: list[str] | set[str],
-    verified_modules: set[str],
+    verified_modules: Container[str],
+    resolve_verified: Callable[[set[str]], set[str]] | None = None,
     limits: BundleLimits = STANDARD_BUNDLE_LIMITS,
 ) -> dict[str, Any]:
     """Run deterministic static guardrails across a single-file or folder submission.
@@ -413,6 +414,7 @@ def static_guard_files(
     allowed_task_imports = set(task_imports)
     all_external_imports: set[str] = set()
     bundle_imports: dict[str, list[str]] = {}
+    deferred_imports: dict[int, str] = {}
     uses_grh = False
 
     for relpath, raw in sorted(files.items()):
@@ -439,6 +441,8 @@ def static_guard_files(
                 verified_modules=verified_modules,
                 bundle_modules=bundle_modules,
             ):
+                if resolve_verified is not None:
+                    deferred_imports[len(errors)] = mod
                 errors.append(f"{relpath}: import {mod!r} is not in allowed Mathlib/GRH/verified/bundle imports")
             if mod not in bundle_modules:
                 all_external_imports.add(mod)
@@ -452,6 +456,13 @@ def static_guard_files(
 
         if relpath == entry_file and not THEOREM_DECL_RE.search(text):
             errors.append(f"{relpath}: entry file must declare at least one theorem")
+
+    # Resolve the whole bundle in one batch, retaining the original diagnostic
+    # order and all non-import errors. Static callers supply just a container.
+    if resolve_verified is not None and deferred_imports:
+        allowed = resolve_verified(set(deferred_imports.values()))
+        errors = [msg for i, msg in enumerate(errors)
+                  if i not in deferred_imports or deferred_imports[i] not in allowed]
 
     # Structured bundle DAG checks: reject internal import cycles and unreachable helper islands.
     if len(bundle_modules) > 1 and entry_file in files:

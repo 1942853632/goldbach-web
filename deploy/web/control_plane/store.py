@@ -22,7 +22,8 @@ from typing import Any, Callable, Iterator
 
 from ..desk.models import submission_telemetry
 from ..desk.schema import ensure_submission_telemetry_columns
-from . import ci_v4, policy
+from . import _queue_reads, _task_batch, ci_v4, policy
+from ._queue_reads import _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
 
 DEFAULT_DESKS = (
     ("goldbach", "哥德巴赫猜想", "Goldbach Conjecture"),
@@ -337,17 +338,6 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         Path(tmp_name).unlink(missing_ok=True)
 
 
-# Require both the original submission desk and the task's current location.
-# Moving a task must not make a previously hidden desk's archive public.
-_PUBLIC_SUBMISSION = """EXISTS (
-    SELECT 1 FROM tasks t JOIN desks d ON d.slug=t.desk JOIN desks original ON original.slug=submissions.desk
-    WHERE t.id=submissions.task_id AND t.visibility='public'
-      AND d.visibility='public' AND original.visibility='public')"""
-_PUBLIC_JOB = f"""EXISTS (SELECT 1 FROM desks d WHERE d.slug=jobs.desk AND d.visibility='public')
-    AND (jobs.kind!='verify' OR EXISTS (
-        SELECT 1 FROM submissions WHERE submissions.id=jobs.target_id AND {_PUBLIC_SUBMISSION}))"""
-
-
 def _conn_has_hard_flag_tables(conn: sqlite3.Connection) -> bool:
     rows = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('task_hard_flags', 'actor_hard_flag_permissions')"
@@ -410,11 +400,13 @@ class PlatformStore:
         self.proofs_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self._tx_thread: int | None = None
+        self._overview_locks = {False: threading.Lock(), True: threading.Lock()}
         self.stage_desk_visibility = None
         self.stage_desk_upsert = None
         self._vault_lock = threading.Lock()
         self._verified_index_cache: tuple[tuple[int, int] | None, bytes, str] | None = None
-        self._pending_counts_cache: dict[str, tuple[float, dict[str, int]]] = {}
+        self._pending_counts_cache: tuple[float, dict[str, dict[str, int]]] | None = None
         self._overview_cache: dict[tuple[bool, str, bool], tuple[float, int, int, dict[str, Any]]] = {}
         self._task_status_sets_cache: tuple[float, int, int, frozenset[str], frozenset[str]] | None = None
         self._write_epoch: int = 0
@@ -674,15 +666,31 @@ class PlatformStore:
 
     def _invalidate_read_caches(self) -> None:
         self._write_epoch += 1
-        self._pending_counts_cache = {}
+        self._pending_counts_cache = None
         self._overview_cache = {}
         self._task_status_sets_cache = None
 
     @contextmanager
-    def _tx(self, *, after_commit=None) -> Iterator[None]:
+    def _read_core(self, *, short: bool = False):
+        """Keep point reads cheap and run bulk reads off the platform writer.
+
+        Nested reads in a write transaction must see that transaction's changes.
+        A separate reader is always bound and checked by the active lifecycle.
+        """
+        core = self.three_db_lifecycle
+        if short or core is None or self._tx_thread == threading.get_ident():
+            with self._lock:
+                yield self._conn
+        else:
+            with core._db(core.core_path) as db:
+                yield db
+
+    @contextmanager
+    def _tx(self, *, after_commit=None, changed: Callable[[], bool] | None = None) -> Iterator[None]:
         """Explicit BEGIN IMMEDIATE write transaction with guaranteed ROLLBACK on error."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
+            self._tx_thread = threading.get_ident()
             try:
                 yield
                 if self._conn.in_transaction:
@@ -691,7 +699,10 @@ class PlatformStore:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
-            self._invalidate_read_caches()
+            finally:
+                self._tx_thread = None
+            if changed is None or changed():
+                self._invalidate_read_caches()
             if after_commit is not None:
                 after_commit()
             if self.three_db_lifecycle is not None:
@@ -884,10 +895,17 @@ class PlatformStore:
             raise StoreError("auth_required", "missing bearer token", status=401)
         token_hash = policy.sha256_text(raw_token.strip())
         now = int(time.time())
-        with self._tx():
+        # Always recheck scopes, expiry, revocation and bans under the writer
+        # transaction. A second use in the same second need not rewrite the
+        # same timestamp or evict read caches. Keep the PostgreSQL authority
+        # trigger on the write path if this session has been retired.
+        authority = "(SELECT writable FROM core_authority WHERE singleton)" if hasattr(self._conn, "pg") else "1"
+        touched = False
+        with self._tx(changed=lambda: touched):
             row = self._conn.execute(
-                """
+                f"""
                 SELECT t.id AS token_id, t.actor_id, t.scopes, t.expires_at, t.revoked_at,
+                       t.last_used_at, {authority} AS writer_active,
                        a.handle, a.display_name, a.banned, a.ban_reason
                 FROM api_tokens t JOIN actors a ON a.id = t.actor_id
                 WHERE t.token_hash = ?
@@ -910,7 +928,9 @@ class PlatformStore:
                     allowed = required_scope in scopes or bool(scopes & {"admin", "super_admin"})
                 if not allowed:
                     raise StoreError("forbidden", f"token lacks required scope {required_scope!r}", status=403)
-            self._conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now, row["token_id"]))
+            touched = row["last_used_at"] != now or not row["writer_active"]
+            if touched:
+                self._conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now, row["token_id"]))
             return {
                 "token_id": row["token_id"],
                 "actor_id": row["actor_id"],
@@ -2132,16 +2152,24 @@ class PlatformStore:
         return task
 
     def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]], *, allow_cross_desk: bool = False) -> None:
-        if allow_cross_desk:
-            all_known = {r["id"] for r in self._conn.execute("SELECT id FROM tasks").fetchall()} | set(overrides.keys())
-            graph: dict[str, set[str]] = {}
-            for r in self._conn.execute("SELECT id, depends_on_json FROM tasks").fetchall():
-                graph[r["id"]] = set(json.loads(r["depends_on_json"] or "[]"))
-        else:
-            all_known = {r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE desk = ?", (desk,)).fetchall()} | set(overrides.keys())
-            graph = {}
-            for r in self._conn.execute("SELECT id, depends_on_json FROM tasks WHERE desk = ?", (desk,)).fetchall():
-                graph[r["id"]] = set(json.loads(r["depends_on_json"] or "[]"))
+        # Isolated vertices cannot participate in a cycle. Keep all edges
+        # (including disconnected cycles), plus any potential leaf referenced
+        # by this batch so unknown-dependency checks stay exact.
+        leaves = set().union(*overrides.values()) - overrides.keys()
+        clauses = [] if allow_cross_desk else ["desk = ?"]
+        params = [] if allow_cross_desk else [desk]
+        if len(leaves) <= 500 and all("\0" not in dep for dep in leaves):
+            edge_filter = "depends_on_json != '[]'"
+            if leaves:
+                edge_filter += " OR id IN (" + ",".join("?" for _ in leaves) + ")"
+                params.extend(sorted(leaves))
+            clauses.append(f"({edge_filter})")
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        graph = {
+            tid: set(json.loads(deps or "[]"))
+            for tid, deps in self._conn.execute(f"SELECT id, depends_on_json FROM tasks{where}", params)
+        }
+        all_known = graph.keys() | overrides.keys()
         for tid, deps in overrides.items():
             for d in deps:
                 if d not in all_known:
@@ -2165,14 +2193,17 @@ class PlatformStore:
         if not items or len(items) > 64:
             raise StoreError("invalid_batch", "tasks batch must contain 1..64 items")
 
-        existing_ids = {r["id"] for r in self._conn.execute("SELECT id FROM tasks").fetchall()}
-        existing_mods = {r["module"].casefold() for r in self._conn.execute("SELECT module FROM tasks").fetchall()}
-        existing_files = {r["file"].casefold() for r in self._conn.execute("SELECT file FROM tasks").fetchall()}
-        existing_stmts = {
-            r["statement_sha256"]: r["id"]
-            for r in self._conn.execute("SELECT statement_sha256, id FROM tasks").fetchall()
-        }
-        verified_mods = set(self._baseline_verified_imports.keys()) | set(self._verified_imports_map_from_db_locked().keys())
+        candidates = [_task_batch.Candidate.prepare(desk, raw) for raw in items]
+        existing_ids: set[str] = set()
+        existing_mods: set[str] = set()
+        existing_files: set[str] = set()
+        existing_stmts: dict[str, str] = {}
+        for tid, module, path, digest in _task_batch.possible_conflicts(self._conn, candidates):
+            existing_ids.add(tid)
+            existing_mods.add(module.casefold())
+            existing_files.add(path.casefold())
+            existing_stmts[digest] = tid
+        unverified = self._unverified_task_imports({m for c in candidates for m in c.imports})
 
         batch_ids: set[str] = set()
         batch_mods: set[str] = set()
@@ -2180,23 +2211,23 @@ class PlatformStore:
         prepared: list[dict[str, Any]] = []
 
         for idx, raw in enumerate(items):
-            tid = str(raw.get("id", "")).strip()
+            candidate = candidates[idx]
+            tid = candidate.task_id
             if not tid or len(tid) > 80 or not policy.TASK_ID_RE.fullmatch(tid):
                 raise StoreError("invalid_task_id", f"item[{idx}]: invalid task id {tid!r}")
             if tid in existing_ids or tid in batch_ids:
                 raise StoreError("duplicate_task_id", f"task id {tid!r} already exists", status=409)
-            try:
-                module, file_path = policy.proof_location(desk, tid)
-            except ValueError as exc:
-                raise StoreError("invalid_task_id", str(exc))
+            if candidate.location_error:
+                raise StoreError("invalid_task_id", candidate.location_error)
+            module, file_path = candidate.module, candidate.path
             if module.casefold() in existing_mods or module.casefold() in batch_mods or file_path.casefold() in existing_files:
                 raise StoreError("duplicate_module", f"module/file collision for {tid!r} ({module})", status=409)
 
-            stmt = policy.normalize_statement(str(raw.get("statement", "")))
+            stmt = candidate.statement
             stmt_errs = policy.check_statement_static(stmt)
             if stmt_errs:
                 raise StoreError("invalid_statement", f"{tid}: " + "; ".join(stmt_errs))
-            stmt_sha = policy.sha256_text(stmt)
+            stmt_sha = candidate.digest
             if stmt_sha in existing_stmts:
                 raise StoreError(
                     "duplicate_statement",
@@ -2206,9 +2237,9 @@ class PlatformStore:
             if stmt_sha in batch_stmts:
                 raise StoreError("duplicate_statement", f"{tid}: duplicate statement inside batch", status=409)
 
-            imports = [str(m).strip() for m in (raw.get("imports") or []) if str(m).strip()]
+            imports = candidate.imports
             for m in imports:
-                if m not in verified_mods and not m.startswith("ResearchSupport.") and not m.startswith("Lib."):
+                if m in unverified:
                     raise StoreError("unverified_import", f"{tid}: import {m!r} is not in verified-imports.json")
 
             deps = [str(d).strip() for d in (raw.get("depends_on") or []) if str(d).strip()]
@@ -2477,10 +2508,10 @@ class PlatformStore:
                 if row["origin"] == "seed":
                     meta["meta_overridden"] = True
             if "imports" in patch:
-                verified = set(self._baseline_verified_imports.keys()) | set(self._verified_imports_map_from_db_locked().keys())
                 new_imports = [str(m).strip() for m in patch["imports"] if str(m).strip()]
+                unverified = self._unverified_task_imports(set(new_imports))
                 for m in new_imports:
-                    if m not in verified and not m.startswith("ResearchSupport.") and not m.startswith("Lib."):
+                    if m in unverified:
                         raise StoreError("unverified_import", f"import {m!r} is not verified")
                 imports = new_imports
                 if row["origin"] == "seed":
@@ -2797,7 +2828,7 @@ class PlatformStore:
         written_files: list[Path] = []
 
         try:
-            # Phase 1: short read under self._lock to validate task metadata & fetch verified module set.
+            # Phase 1: short read under self._lock to validate task metadata.
             with self._lock:
                 row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if not row:
@@ -2850,12 +2881,6 @@ class PlatformStore:
                         # Always server-minted Cut module bound exclusively to this submission_id
                         module, entry_file = policy.cut_module_for(desk, task_id, sub_id)
 
-                # Main repository (baseline snapshot + proofs already archived to main) is the source of truth on CI v4
-                verified_mods = (
-                    set(self._baseline_verified_imports.keys())
-                    | set(self._archived_verified_imports_from_db_locked().keys())
-                )
-
             # Phase 2: CPU-heavy static guard + disk fsync writes run strictly OUTSIDE self._lock / SQLite tx.
             norm_files: dict[str, bytes] = {}
             if len(files) == 1 and entry_file not in files:
@@ -2869,7 +2894,8 @@ class PlatformStore:
                 entry_file=entry_file,
                 kind=kind,
                 task_imports=task_imports,
-                verified_modules=verified_mods,
+                verified_modules=self._baseline_verified_imports,
+                resolve_verified=self._verified_modules,
                 limits=limits,
             )
             if not guard["ok"]:
@@ -3109,103 +3135,46 @@ class PlatformStore:
             return dict(row) if row is not None else None
 
     def pending_v3_only_counts(self, desk: str) -> dict[str, int]:
-        """Count queued/running direct v3 submissions not already tracked in goldbach_leases."""
-        now_mono = time.monotonic()
-        cached = self._pending_counts_cache.get(desk)
-        if cached is not None and cached[0] > now_mono:
-            return dict(cached[1])
+        """Count direct submissions once across desks, excluding Desk-linked receipts."""
+        in_tx = self._tx_thread == threading.get_ident()
+        cached = self._pending_counts_cache
+        if not in_tx and cached is not None and cached[0] > time.monotonic():
+            return dict(cached[1].get(desk, {}))
         with self._lock:
-            cached = self._pending_counts_cache.get(desk)
-            if cached is not None and cached[0] > time.monotonic():
-                return dict(cached[1])
-            active_subs = self._conn.execute(
-                """
-                SELECT id, task_id
-                FROM submissions
-                WHERE desk = ? AND state IN ('queued', 'running')
-                """,
-                (desk,),
-            ).fetchall()
-            if not active_subs:
-                self._pending_counts_cache[desk] = (time.monotonic() + 5.0, {})
-                return {}
-            sub_ids = [str(r["id"]) for r in active_subs]
-            placeholders = ",".join("?" for _ in sub_ids)
-            desk_linked = {
-                str(r["target_id"])
-                for r in self._conn.execute(
-                    f"""
-                    SELECT target_id
-                    FROM jobs
-                    WHERE target_id IN ({placeholders})
-                      AND kind = 'verify'
-                      AND COALESCE(json_extract(payload_json, '$.desk_submission_id'), '') != ''
-                    """,
-                    sub_ids,
-                ).fetchall()
-            }
-            counts: dict[str, int] = {}
-            for r in active_subs:
-                if str(r["id"]) in desk_linked:
-                    continue
-                tid = str(r["task_id"])
-                counts[tid] = counts.get(tid, 0) + 1
-            self._pending_counts_cache[desk] = (time.monotonic() + 5.0, counts)
-            return dict(counts)
+            cached = self._pending_counts_cache
+            if in_tx or cached is None or cached[0] <= time.monotonic():
+                counts: dict[str, dict[str, int]] = {}
+                for slug, task_id, count in self._conn.execute("""
+                    SELECT s.desk, s.task_id, COUNT(*)
+                    FROM submissions s
+                    WHERE s.state IN ('queued','running') AND NOT EXISTS (
+                        SELECT 1 FROM jobs j WHERE j.target_id=s.id AND j.kind='verify'
+                          AND COALESCE(json_extract(j.payload_json, '$.desk_submission_id'), '') != ''
+                    )
+                    GROUP BY s.desk, s.task_id
+                """):
+                    counts.setdefault(slug, {})[task_id] = count
+                cached = (time.monotonic() + 5.0, counts)
+                if not in_tx:
+                    self._pending_counts_cache = cached
+        return dict(cached[1].get(desk, {}))
 
     def get_submission(self, submission_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
-            if not row:
-                raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
-            job = self._conn.execute(
-                "SELECT id, state, stage, worker_id, attempts FROM jobs WHERE target_id = ? ORDER BY created_at DESC LIMIT 1",
-                (submission_id,),
-            ).fetchone()
-            is_privileged = bool(
-                viewer and (viewer["actor_id"] == row["actor_id"] or "admin" in viewer.get("scopes", ()))
-            )
-            if not is_privileged and not self._conn.execute(
-                f"SELECT 1 FROM submissions WHERE id=? AND {_PUBLIC_SUBMISSION}", (submission_id,)
-            ).fetchone():
-                raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
-            out: dict[str, Any] = {
-                "id": row["id"],
-                "desk": row["desk"],
-                "task_id": row["task_id"],
-                "kind": row["kind"],
-                "module": row["module"],
-                "entry_file": row["entry_file"],
-                "handle": row["handle"],
-                "model": row["model"],
-                "harness": row["harness"],
-                "harness_version": row["harness_version"],
-                "bundle_sha256": row["bundle_sha256"],
-                "file_count": row["file_count"],
-                "total_bytes": row["total_bytes"],
-                "uses_grh": bool(row["uses_grh"]),
-                "priority": int(row["priority"] or 0) if "priority" in row.keys() else 0,
-                "queue": "priority" if ("priority" in row.keys() and int(row["priority"] or 0) > 0) else "normal",
-                "state": row["state"],
-                "points_awarded": row["points_awarded"],
-                "elapsed_ms": row["elapsed_ms"],
-                "created_at": row["created_at"],
-                "started_at": row["started_at"],
-                "finished_at": row["finished_at"],
-                "job": dict(job) if job else None,
-            }
-            if is_privileged:
-                out["files"] = json.loads(row["files_json"] or "[]")
-                out["diagnostic"] = row["diagnostic"]
-                out["manifest"] = json.loads(row["manifest_json"]) if row["manifest_json"] else None
-            elif row["state"] == "accepted":
-                out["manifest"] = json.loads(row["manifest_json"]) if row["manifest_json"] else None
-            return out
+            row = _queue_reads.submission_row(self._conn, submission_id, authenticated=bool(viewer))
+        privileged = bool(row and viewer and (
+            viewer["actor_id"] == row["actor_id"] or "admin" in viewer.get("scopes", ())
+        ))
+        if not row or not (privileged or row["is_public"]):
+            raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
+        return _queue_reads.submission_view(row, privileged=privileged)
 
     def list_submissions(self, *, handle: str | None = None, task_id: str | None = None, limit: int = 30,
                          public_only: bool = False) -> list[dict[str, Any]]:
         limit = max(1, min(200, int(limit)))
-        clauses: list[str] = [_PUBLIC_SUBMISSION] if public_only else []
+        clauses: list[str] = []
+        if public_only:
+            clauses.append(_PUBLIC_SUBMISSION if task_id or handle else _PUBLIC_SUBMISSIONS_SCAN)
         params: list[Any] = []
         if handle:
             clauses.append("handle = ?")
@@ -3214,8 +3183,8 @@ class PlatformStore:
             clauses.append("task_id = ?")
             params.append(task_id)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_core(short=bool(task_id)) as db:
+            rows = db.execute(
                 f"""
                 SELECT id, desk, task_id, kind, module, handle, model, harness,
                        file_count, total_bytes, state, points_awarded, elapsed_ms,
@@ -3225,7 +3194,7 @@ class PlatformStore:
                 """,
                 (*params, limit),
             ).fetchall()
-            return [dict(r) for r in rows]
+        return [dict(r) for r in rows]
 
     def cancel_submission(self, submission_id: str, *, actor: dict[str, Any]) -> dict[str, Any]:
         with self._tx():
@@ -3327,37 +3296,17 @@ class PlatformStore:
             }
 
     def get_job(self, job_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Return safe job view: NEVER exposes lease_token; restricts payload/result to owner/admin/publisher."""
+        """Never expose lease tokens. Restrict payload/results to owner/admin or a draft publisher."""
         with self._lock:
-            row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if not row:
-                raise StoreError("job_not_found", f"job {job_id!r} not found", status=404)
-            scopes = set(viewer.get("scopes", ())) if viewer else set()
-            is_owner = bool(viewer and row["owner_actor_id"] is not None and viewer["actor_id"] == row["owner_actor_id"])
-            can_see_details = is_owner or ("admin" in scopes) or (row["kind"] == "check_statement" and "publish" in scopes)
-            if not can_see_details and not self._conn.execute(
-                f"SELECT 1 FROM jobs WHERE id=? AND {_PUBLIC_JOB}", (job_id,)
-            ).fetchone():
-                raise StoreError("job_not_found", f"job {job_id!r} not found", status=404)
-            out: dict[str, Any] = {
-                "id": row["id"],
-                "kind": row["kind"],
-                "desk": row["desk"],
-                "target_id": row["target_id"],
-                "capability": row["capability"],
-                "ci_backend": row["ci_backend"] if "ci_backend" in row.keys() else "v3",
-                "state": row["state"],
-                "stage": row["stage"],
-                "attempts": row["attempts"],
-                "created_at": row["created_at"],
-                "started_at": row["started_at"],
-                "finished_at": row["finished_at"],
-            }
-            if can_see_details:
-                out["worker_id"] = row["worker_id"]
-                out["payload"] = json.loads(row["payload_json"] or "{}")
-                out["result"] = json.loads(row["result_json"]) if row["result_json"] else None
-            return out
+            row = _queue_reads.job_row(self._conn, job_id, authenticated=bool(viewer))
+        scopes = set(viewer.get("scopes", ())) if viewer else set()
+        privileged = bool(row and viewer and (
+            (row["owner_actor_id"] is not None and viewer["actor_id"] == row["owner_actor_id"])
+            or "admin" in scopes or (row["kind"] == "check_statement" and "publish" in scopes)
+        ))
+        if not row or not (privileged or row["is_public"]):
+            raise StoreError("job_not_found", f"job {job_id!r} not found", status=404)
+        return _queue_reads.job_view(row, privileged=privileged)
 
     # ------------------------------------------------------------------
     # Job Completion (invoked by CI v4 Webhook Ingestion)
@@ -4117,12 +4066,30 @@ class PlatformStore:
         ).fetchall()
         return {r["module"]: r["entry_sha256"] for r in rows}
 
-    def _archived_verified_imports_from_db_locked(self) -> dict[str, str]:
-        rows = self._conn.execute(
-            "SELECT module, entry_sha256 FROM verified_proofs "
-            "WHERE COALESCE(archived_commit_sha, '') != '' ORDER BY module ASC"
-        ).fetchall()
-        return {r["module"]: r["entry_sha256"] for r in rows}
+    def _verified_modules(self, names: set[str], *, archived_only: bool = True) -> set[str]:
+        """Resolve only referenced modules. CI v4 permits archived overlays only."""
+        if not names:
+            return set()
+        # Bind one collection per bundle, including very large bundles. Both
+        # branches can use the primary-key index and only return matching names.
+        if hasattr(self._conn, "pg"):
+            predicate = "module = ANY(?::text[])"
+            values = [name for name in names if "\0" not in name]
+        else:
+            predicate = "module IN (SELECT value FROM json_each(?))"
+            values = json.dumps(list(names))
+        if archived_only:
+            predicate += " AND COALESCE(archived_commit_sha, '') != ''"
+        with self._lock:
+            rows = self._conn.execute(f"SELECT module FROM verified_proofs WHERE {predicate}", (values,))
+            return {row[0] for row in rows}
+
+    def _unverified_task_imports(self, names: set[str]) -> set[str]:
+        # Task authors may reference verified proofs before archival, unlike
+        # submitters sending a bundle for compilation on the main branch.
+        missing = {m for m in names if m not in self._baseline_verified_imports
+                   and not m.startswith(("ResearchSupport.", "Lib."))}
+        return missing - self._verified_modules(missing, archived_only=False)
 
     def _verified_index_stat(self) -> tuple[int, int] | None:
         try:
@@ -4253,58 +4220,9 @@ class PlatformStore:
         return out
 
     def list_pending_ci_v4_jobs(self, *, limit: int = 16) -> list[dict[str, Any]]:
-        now = int(time.time())
-        cap = max(1, min(64, int(limit)))
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT j.*,
-                       s.handle AS sub_handle,
-                       s.model AS sub_model,
-                       s.harness AS sub_harness,
-                       s.harness_version AS sub_harness_version,
-                       d.handle AS draft_handle,
-                       d.tasks_json AS draft_tasks_json
-                FROM jobs j
-                LEFT JOIN submissions s ON j.kind = 'verify' AND s.id = j.target_id
-                LEFT JOIN pending_task_drafts d ON j.kind = 'check_statement' AND d.job_id = j.id
-                WHERE j.ci_backend = 'v4'
-                  AND j.state = 'queued'
-                  AND j.ci_v4_dispatched_at IS NULL
-                  AND j.ci_v4_next_retry_at <= ?
-                ORDER BY
-                    CASE j.kind WHEN 'check_statement' THEN 0 WHEN 'assembly' THEN 1 ELSE 2 END,
-                    j.created_at ASC
-                LIMIT ?
-                """,
-                (now, cap),
-            ).fetchall()
-            items: list[dict[str, Any]] = []
-            for r in rows:
-                draft_modules: dict[str, str] = {}
-                if r["draft_tasks_json"]:
-                    try:
-                        for t in json.loads(r["draft_tasks_json"]):
-                            if isinstance(t, dict) and t.get("id") and t.get("module"):
-                                draft_modules[str(t["id"])] = str(t["module"])
-                    except ValueError:
-                        pass
-                items.append({
-                    "id": r["id"],
-                    "kind": r["kind"],
-                    "desk": r["desk"],
-                    "target_id": r["target_id"],
-                    "capability": r["capability"],
-                    "created_at": int(r["created_at"]),
-                    "ci_v4_attempts": int(r["ci_v4_attempts"] or 0),
-                    "payload": json.loads(r["payload_json"] or "{}"),
-                    "submitter": r["sub_handle"] or r["draft_handle"] or "contributor",
-                    "model": r["sub_model"] or "",
-                    "harness": r["sub_harness"] or "",
-                    "harness_version": r["sub_harness_version"] or "",
-                    "draft_modules": draft_modules,
-                })
-            return items
+            rows = _queue_reads.pending_jobs(self._conn, now=int(time.time()), limit=max(1, min(64, int(limit))))
+        return [_queue_reads.dispatch_item(row) for row in rows]
 
     def mark_ci_v4_dispatched(self, job_id: str) -> None:
         now = int(time.time())
@@ -5634,58 +5552,37 @@ class PlatformStore:
 
     @staticmethod
     def _copy_overview(data: dict[str, Any]) -> dict[str, Any]:
-        return {
-            **data,
-            "tasks": dict(data["tasks"]),
-            "submissions": dict(data["submissions"]),
-            "jobs": dict(data["jobs"]),
-        }
+        return {key: dict(value) if isinstance(value, dict) else value for key, value in data.items()}
 
-    def overview(self, *, public_only: bool = False) -> dict[str, Any]:
-        dispatch_mode = self.current_dispatch_mode()
-        v4_configured = bool(ci_v4.get_ci_v4_token())
-        cache_key = (bool(public_only), dispatch_mode, v4_configured)
-        now_mono = time.monotonic()
-        epoch, changes = self._conn_change_token()
-        cached = self._overview_cache.get(cache_key)
-        if cached is not None and cached[0] > now_mono and cached[1] == epoch and cached[2] == changes:
-            return self._copy_overview(cached[3])
-        with self._lock:
-            epoch, changes = self._conn_change_token()
-            cached = self._overview_cache.get(cache_key)
-            if cached is not None and cached[0] > time.monotonic() and cached[1] == epoch and cached[2] == changes:
-                return self._copy_overview(cached[3])
-            task_filter = ("WHERE visibility='public' AND desk IN (SELECT slug FROM desks WHERE visibility='public')"
-                           if public_only else "")
-            sub_filter = f"WHERE {_PUBLIC_SUBMISSION}" if public_only else ""
-            job_filter = f"WHERE {_PUBLIC_JOB}" if public_only else ""
-            task_counts = dict(self._conn.execute(f"SELECT status, COUNT(*) FROM tasks {task_filter} GROUP BY status"))
-            sub_counts = dict(self._conn.execute(f"SELECT state, COUNT(*) FROM submissions {sub_filter} GROUP BY state"))
-            job_counts = dict(self._conn.execute(f"SELECT state, COUNT(*) FROM jobs {job_filter} GROUP BY state"))
-            backend_inflight = dict(
-                self._conn.execute(
-                    "SELECT ci_backend, COUNT(*) FROM jobs WHERE state IN ('queued', 'running') "
-                    + (f"AND {_PUBLIC_JOB} " if public_only else "") + "GROUP BY ci_backend"
-                ).fetchall()
-            )
-            verified_count = self._conn.execute("SELECT COUNT(*) FROM verified_proofs").fetchone()[0]
-        workers = self.list_workers()
-        result = {
+    def _overview_snapshot(self, public_only: bool, dispatch_mode: str, v4_configured: bool) -> dict[str, Any]:
+        with self._read_core() as db:
+            counts = _queue_reads.overview_counts(db, public_only=public_only, now=int(time.time()))
+        return {
             "policy_version": policy.POLICY_VERSION,
             "lean_toolchain": policy.LEAN_TOOLCHAIN,
             "ci_dispatch_mode": dispatch_mode,
             "ci_v4_configured": v4_configured,
-            "ci_v3_inflight": int(backend_inflight.get("v3", 0)),
-            "ci_v4_inflight": int(backend_inflight.get("v4", 0)),
-            "verified_imports_count": verified_count,
             "verified_imports_sha256": self.verified_imports_sha256(),
-            "tasks": task_counts,
-            "submissions": sub_counts,
-            "jobs": job_counts,
-            "workers_online": sum(1 for w in workers if w["online"]),
-            "workers_total": len(workers),
+            **counts,
         }
-        cur_epoch, cur_changes = self._conn_change_token()
-        if cur_epoch == epoch and cur_changes == changes:
-            self._overview_cache[cache_key] = (time.monotonic() + 2.0, epoch, changes, result)
-        return self._copy_overview(result)
+
+    def overview(self, *, public_only: bool = False) -> dict[str, Any]:
+        key = (bool(public_only), self.current_dispatch_mode(), bool(ci_v4.get_ci_v4_token()))
+        if self._tx_thread == threading.get_ident():
+            # Reads in a transaction must not hit or publish the committed cache.
+            return self._overview_snapshot(*key)
+        epoch, changes = self._conn_change_token()
+        cached = self._overview_cache.get(key)
+        if cached is not None and cached[0] > time.monotonic() and cached[1:3] == (epoch, changes):
+            return self._copy_overview(cached[3])
+        # Coalesce concurrent misses without serializing the core writer behind
+        # pooled reads. Public and operator summaries have separate views.
+        with self._overview_locks[bool(public_only)]:
+            epoch, changes = self._conn_change_token()
+            cached = self._overview_cache.get(key)
+            if cached is not None and cached[0] > time.monotonic() and cached[1:3] == (epoch, changes):
+                return self._copy_overview(cached[3])
+            result = self._overview_snapshot(*key)
+            if self._conn_change_token() == (epoch, changes):
+                self._overview_cache[key] = (time.monotonic() + 2.0, epoch, changes, result)
+            return self._copy_overview(result)
