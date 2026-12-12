@@ -94,6 +94,7 @@ def public_responses(app):
         responses['/api/task-page' + suffix] = body
         if lang:
             responses['/api/task-page' + suffix + '&page=1&state=all'] = body
+            responses['/api/task-page' + suffix + '&page=1&q=&state=all&program='] = body
     responses['/api/catalogue-status?view=compact'] = capture.public_json(
         app.catalogue_status(app.DESK, board, {'view': 'compact'}))
     responses['/api/presence'] = capture.public_json(app.counts())
@@ -110,7 +111,16 @@ def public_responses(app):
             body = capture._get_api_tasks(app.DESK, urlsplit(path))
             if body is not None:
                 responses[path] = body
-    return responses
+    frozen = {path: (body, 'application/json') for path, body in responses.items()}
+    # Staging and clients without a CDN route load the homepage bundle on this socket.
+    for name in ('site.css', 'site.js', 'theme.js', 'presence.js', 'agent-icons.svg',
+                 'goldbach-icon.svg', 'katex.css', 'katex.js', 'latex-boot.js'):
+        version = app.ASSET_VERSIONS.get(name)
+        if version:
+            path = '/' + name
+            asset = ((app.ROOT / name).read_bytes(), app.ASSETS[path])
+            frozen[path] = frozen[path + '?v=' + version] = asset
+    return frozen
 
 
 def request_line(request):

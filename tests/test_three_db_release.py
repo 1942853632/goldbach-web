@@ -178,7 +178,10 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             home = clients.submit(self.request, '/?lang=zh', handoff=True)
             health = clients.submit(self.request, '/health')
             self.assertIn(b'site.css', home.result(timeout=3))
+            self.assertTrue(self.request('/site.css', handoff=True))
+            self.assertTrue(self.request('/site.js', handoff=True))
             for path, field in [('/api/overview?lang=zh', 'counts'), ('/api/task-page', 'gaps'),
+                                ('/api/task-page?lang=zh&page=1&q=&state=all&program=', 'gaps'),
                                 ('/api/tasks?view=compact', 'tasks')]:
                 self.assertIn(field, json.loads(self.request(path, handoff=True)))
             self.assertEqual(self.request('/', method='HEAD', handoff=True), b'')

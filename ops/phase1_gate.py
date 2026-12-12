@@ -533,7 +533,7 @@ class Gate:
                         html = pages.get(host, pages['localhost']).decode()
                         self.respond(200, html.replace('本地只读', '只读浏览').encode(), 'text/html')
                     else:
-                        self.respond(200, responses[key])
+                        self.respond(200, *responses[key])
                 elif mode == 'unavailable':
                     if read and path == '/health':
                         self.respond(503, dict(status='unavailable', environment=gate.env, site_revision=gate.sha,
