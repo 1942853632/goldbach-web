@@ -799,8 +799,9 @@ def recover_bound_jobs(app, store):
         return
     _merged_workspace(app, store)
     with store._lock:
+        # As in sync_task_fences, keep SQLite's pending index usable for ordered replay.
         pending = store._conn.execute("""SELECT payload_json FROM core_outbox
-            WHERE kind=? AND processed_at IS NULL ORDER BY seq""", (RECEIPT_EVENT,)).fetchall()
+            WHERE kind=? AND processed_at IS NULL ORDER BY +seq""", (RECEIPT_EVENT,)).fetchall()
     for row in pending:
         payload = json.loads(row[0])
         _restore_proofs(store, payload)

@@ -456,7 +456,8 @@ class Lifecycle:
 
     def recover(self, *, now=None):
         with self._db(self.core_path) as db:
-            events = db.execute("SELECT event_id FROM core_outbox WHERE kind=? AND processed_at IS NULL ORDER BY seq",
+            # Sort only pending events, avoiding an ordered rowid scan of all SQLite history.
+            events = db.execute("SELECT event_id FROM core_outbox WHERE kind=? AND processed_at IS NULL ORDER BY +seq",
                                 (KIND,)).fetchall()
         return [self.process(row[0], now=now) for row in events]
 

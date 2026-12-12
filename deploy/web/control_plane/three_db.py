@@ -221,8 +221,10 @@ def connect_store(service):
 
 def sync_task_fences(db, service):
     """Deliver ordered task changes after releasing the core writer. Replay on startup."""
+    # seq is an integer primary key. ORDER BY +seq keeps its order but lets
+    # SQLite sort the pending index instead of scanning all historical rows.
     entries = db.execute("""SELECT event_id,payload_json FROM core_outbox
-        WHERE kind=? AND processed_at IS NULL ORDER BY seq""", (TASK_EVENT,)).fetchall()
+        WHERE kind=? AND processed_at IS NULL ORDER BY +seq""", (TASK_EVENT,)).fetchall()
     if not entries:
         return
     now = int(time.time())
