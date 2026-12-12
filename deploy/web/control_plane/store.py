@@ -4251,18 +4251,18 @@ class PlatformStore:
     def record_ci_v4_dispatch_error(self, job_id: str, error: str) -> None:
         now = int(time.time())
         with self._tx():
-            row = self._conn.execute(
-                "SELECT ci_v4_attempts FROM jobs WHERE id = ? AND ci_backend = 'v4'", (job_id,)
-            ).fetchone()
-            attempts = (int(row["ci_v4_attempts"]) + 1) if row else 1
-            backoff = min(60, 5 * (2 ** min(attempts - 1, 4)))
+            # Compute the 5, 10, 20, 40, 60 second backoff against the same
+            # row that is still eligible, even if a callback arrived first.
             self._conn.execute(
-                """
+                f"""
                 UPDATE jobs
-                SET ci_v4_attempts = ?, ci_v4_next_retry_at = ?, ci_v4_last_error = ?
-                WHERE id = ? AND ci_backend = 'v4' AND state = 'queued' AND ci_v4_dispatched_at IS NULL
+                SET ci_v4_attempts = ci_v4_attempts + 1,
+                    ci_v4_next_retry_at = ? + CASE ci_v4_attempts
+                        WHEN 0 THEN 5 WHEN 1 THEN 10 WHEN 2 THEN 20 WHEN 3 THEN 40 ELSE 60 END,
+                    ci_v4_last_error = ?
+                WHERE id = ? AND {_queue_reads.DISPATCHABLE_V4}
                 """,
-                (attempts, now + backoff, str(error)[:1000], job_id),
+                (now, str(error)[:1000], job_id),
             )
 
     def nudge_waiting_ci_v4_assemblies(self) -> int:
@@ -4363,6 +4363,9 @@ class PlatformStore:
             worker_id = str(payload.get("worker_id") or "").strip() or None
 
             if event_type in ("running", "phase"):
+                # A single child is not an acknowledgement of the whole
+                # batch. Its stable ID can be replayed if a later send fails.
+                child = job["kind"] == "check_statement" and sub_idx is not None
                 self._conn.execute(
                     """
                     UPDATE jobs
@@ -4370,10 +4373,11 @@ class PlatformStore:
                         stage = ?,
                         worker_id = COALESCE(?, worker_id),
                         started_at = COALESCE(started_at, ?),
-                        ci_v4_dispatched_at = COALESCE(ci_v4_dispatched_at, ?)
+                        ci_v4_dispatched_at = COALESCE(ci_v4_dispatched_at, ?),
+                        ci_v4_subresults_json = COALESCE(ci_v4_subresults_json, ?)
                     WHERE id = ? AND state IN ('queued', 'running')
                     """,
-                    (phase, worker_id, now, now, parent_job_id),
+                    (phase, worker_id, now, None if child else now, "{}" if child else None, parent_job_id),
                 )
                 if job["kind"] == "verify":
                     self._conn.execute(

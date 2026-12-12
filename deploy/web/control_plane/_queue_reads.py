@@ -157,15 +157,24 @@ def overview_counts(db, *, public_only: bool, now: int) -> dict[str, Any]:
     }
 
 
+# A child can report progress while its siblings are still being submitted.
+# Such parents have a result map but no full-batch acknowledgement. Keep the
+# explicit state filter so polling can use the existing active-job indexes.
+# IS TRUE keeps PostgreSQL from scanning the target/kind index for the OR.
+DISPATCHABLE_V4 = """
+    ci_backend='v4' AND state IN ('queued','running') AND ci_v4_dispatched_at IS NULL
+    AND (state='queued' OR (kind='check_statement' AND ci_v4_subresults_json IS NOT NULL)) IS TRUE
+"""
+
+
 def pending_jobs(db, *, now: int, limit: int):
     # Sort narrow IDs first. Only the selected batch needs job payloads,
     # submitter metadata and potentially large statement drafts.
-    return db.execute("""
+    return db.execute(f"""
         WITH pending AS (
             SELECT id, CASE kind WHEN 'check_statement' THEN 0 WHEN 'assembly' THEN 1 ELSE 2 END AS rank
             FROM jobs
-            WHERE ci_backend='v4' AND state='queued'
-              AND ci_v4_dispatched_at IS NULL AND ci_v4_next_retry_at <= ?
+            WHERE {DISPATCHABLE_V4} AND ci_v4_next_retry_at <= ?
             ORDER BY rank, created_at LIMIT ?
         )
         SELECT j.id, j.kind, j.desk, j.target_id, j.capability, j.created_at, j.ci_v4_attempts, j.payload_json,

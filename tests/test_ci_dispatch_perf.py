@@ -5,11 +5,14 @@ from __future__ import annotations
 import gzip
 import hashlib
 import io
+import json
 import tarfile
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from deploy.web.control_plane import ci_v4 as ci
+from deploy.web.control_plane.store import PlatformStore
 
 
 def check_job(number, *, count=1):
@@ -20,6 +23,112 @@ def check_job(number, *, count=1):
             for i in range(count)
         ]},
     }
+
+
+class StatementReplayTests(unittest.TestCase):
+    """Use the actual database state machine while substituting only the CI client."""
+
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.store = PlatformStore(root)
+        self.addCleanup(self.store.close)
+        self.clock = self.enterContext(patch("time.time", return_value=1_800_000_000))
+        self.enterContext(patch.object(ci, "get_ci_v4_callback_base", return_value=""))
+        self.client = Mock(token="test")
+        self.dispatch = ci.CiV4Dispatcher(self.store, client=self.client)
+        self.payload = json.dumps(check_job(1, count=3)["payload"])
+        self.store._conn.execute("""
+            INSERT INTO jobs(id,kind,desk,target_id,ci_backend,payload_json,created_at)
+            VALUES('batch','check_statement','goldbach','draft','v4',?,1)
+        """, (self.payload,))
+
+    def event(self, name, index, kind, **fields):
+        return self.store.apply_ci_v4_event({
+            "event_id": name, "job_id": f"batch__s{index}", "event_type": kind, **fields,
+        })
+
+    def parent(self):
+        return dict(self.store._conn.execute("SELECT * FROM jobs WHERE id='batch'").fetchone())
+
+    def test_progress_before_stop_can_resume_but_a_fully_submitted_batch_cannot(self):
+        def interrupt(*_):
+            self.event("running", 0, "running")
+            self.dispatch.stop()
+
+        self.client.submit_job.side_effect = interrupt
+        self.assertEqual(self.dispatch.dispatch_pending_once(), 0)
+        self.assertEqual(self.parent()["state"], "running")
+        self.assertIsNone(self.parent()["ci_v4_dispatched_at"])
+        self.client.submit_job.side_effect = None
+        restarted = ci.CiV4Dispatcher(self.store, client=self.client)
+        self.assertEqual(restarted.dispatch_pending_once(), 1)
+        self.assertEqual([c.args[0]["job_id"] for c in self.client.submit_job.call_args_list],
+                         ["batch__s0", "batch__s0", "batch__s1", "batch__s2"])
+        self.event("phase", 2, "phase", phase="compiling")
+        self.store.record_ci_v4_dispatch_error("batch", "late timeout")
+        self.clock.return_value += 300
+        self.assertEqual(restarted.dispatch_pending_once(), 0)
+        self.assertEqual(self.parent()["ci_v4_attempts"], 1)
+
+    def test_partial_success_and_conflict_retry_preserve_out_of_order_results(self):
+        def first_pass(meta, _):
+            if meta["job_id"] == "batch__s0":
+                self.assertTrue(self.event("first", 0, "completed", verdict="accepted")["partial"])
+                return 202, {}
+            raise ci.CiV4HttpError(409, "conflict")
+
+        self.client.submit_job.side_effect = first_pass
+        with self.assertLogs(ci.LOG, level="WARNING"):
+            self.assertEqual(self.dispatch.dispatch_pending_once(), 0)
+        self.assertEqual(self.parent()["ci_v4_next_retry_at"], self.clock.return_value + 5)
+        self.assertIn("409", self.parent()["ci_v4_last_error"])
+        self.event("late", 0, "phase")
+        self.clock.return_value += 4
+        self.assertFalse(self.store.list_pending_ci_v4_jobs())
+        self.clock.return_value += 1
+        self.client.submit_job.side_effect = [(200, {}), (202, {}), (202, {})]
+        self.assertEqual(self.dispatch.dispatch_pending_once(), 1)
+        self.assertTrue(self.event("first", 0, "completed", verdict="accepted")["duplicate"])
+        self.assertEqual(self.event("third", 2, "completed", verdict="accepted")["checked"], 2)
+        self.assertEqual(self.event("second", 1, "completed", verdict="accepted")["verdict"], "accepted")
+        self.assertEqual(self.parent()["state"], "completed")
+        self.assertTrue(self.event("stale", 1, "running")["ignored"])
+        self.assertFalse(self.store.list_pending_ci_v4_jobs())
+
+    def test_late_child_and_cancellation_respect_backoff_and_terminal_state(self):
+        for delay in (5, 10, 20, 40, 60, 60):
+            self.store.record_ci_v4_dispatch_error("batch", "timeout")
+            self.event(f"progress-{self.clock.return_value}", 0, "phase")
+            self.assertEqual(self.parent()["ci_v4_next_retry_at"], self.clock.return_value + delay)
+            self.assertFalse(self.store.list_pending_ci_v4_jobs())
+            self.clock.return_value += delay
+            self.assertEqual([item["id"] for item in self.store.list_pending_ci_v4_jobs()], ["batch"])
+        self.event("cancelled", 0, "cancelled")
+        self.store.record_ci_v4_dispatch_error("batch", "late timeout")
+        self.assertTrue(self.event("late", 1, "completed", verdict="accepted")["ignored"])
+        self.clock.return_value += 300
+        self.assertEqual(self.parent()["state"], "cancelled")
+        self.assertEqual(self.parent()["ci_v4_attempts"], 6)
+        self.assertFalse(self.store.list_pending_ci_v4_jobs())
+
+    def test_only_unacknowledged_running_batches_with_child_progress_are_replayed(self):
+        self.store._conn.executemany("""
+            INSERT INTO jobs(id,kind,desk,target_id,ci_backend,state,ci_v4_dispatched_at,
+                             ci_v4_subresults_json,payload_json,created_at)
+            VALUES(?,?,'goldbach','draft',?,?,?,?,?,1)
+        """, [(f"excluded{i}", kind, backend, state, sent, children, self.payload)
+              for i, (kind, backend, state, sent, children) in enumerate((
+                  ("check_statement", "v4", "queued", 1, "{}"),
+                  ("check_statement", "v4", "running", 1, "{}"),
+                  ("check_statement", "v4", "running", None, None),
+                  ("check_statement", "v4", "completed", None, "{}"),
+                  ("check_statement", "v4", "failed", None, "{}"),
+                  ("check_statement", "v3", "running", None, "{}"),
+                  ("verify", "v4", "running", None, "{}"),
+                  ("assembly", "v4", "running", None, "{}"),
+              ))])
+        self.event("early", 0, "running")
+        self.assertEqual([item["id"] for item in self.store.list_pending_ci_v4_jobs()], ["batch"])
 
 
 class DispatcherTests(unittest.TestCase):
