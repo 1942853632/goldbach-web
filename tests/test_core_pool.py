@@ -19,11 +19,24 @@ from deploy.web.desk.three_db import _TABLES, _VIEWS
 
 
 class CapacityTests(unittest.TestCase):
+    def test_atomic_credential_and_receipt_rotation(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(root)))
+        self.addCleanup(core.close_pools)
+        for name in ("old", "new"):
+            temp = root / "replacement"
+            temp.write_text(name)
+            temp.replace(root / "core-postgres")
+            temp.write_text(json.dumps(dict(postgres_schema="core_" + "a" * 32, workspace_id=name)))
+            temp.replace(root / "workspace.json")
+            self.assertEqual(core.binding(root / "goldbach.sqlite3")[1], name)
+            self.assertEqual(core._dsn(), name)
+
     def test_failed_open_timeout_and_shutdown(self):
         pool = SessionPool(1, .01, 60, 600)
         self.addCleanup(pool.close)
         with self.assertRaises(OSError):
-            pool.checkout((), lambda: self.fail_connect(), None)
+            pool.checkout((), self.fail_connect, None)
         self.assertEqual(pool.stats()["busy"], 0)
         pool.checkout((), object, None)
         with self.assertRaisesRegex(sqlite3.OperationalError, "timed out"):
@@ -105,11 +118,14 @@ class PostgresPoolTests(unittest.TestCase):
             self.assertEqual(db.pg.execute("SHOW goldbach.platform_writer").fetchone()[0], "on")
         with closing(self.connect(read_only=True)) as db:
             self.assertIsNot(db.pg, writer)
+            reader = db.pg
             self.assertEqual(db.pg.execute("SHOW transaction_read_only").fetchone()[0], "on")
         self.admin.execute(f"UPDATE {self.schema}.core_authority SET writable=false")
         with self.assertRaisesRegex(ValueError, "retired"):
             self.connect()
         self.assertTrue(writer.closed)
+        self.assertTrue(reader.closed)
+        self.assertIsNone(core.pool_stats())
         self.receipt.write_text(json.dumps(dict(self.doc, postgres_preview=True)))
         with closing(self.connect()) as db:
             self.assertEqual(db.pg.execute("SHOW transaction_read_only").fetchone()[0], "on")
@@ -128,6 +144,21 @@ class PostgresPoolTests(unittest.TestCase):
             self.assertFalse(active.closed)
         self.assertTrue(active.closed)
 
+    def test_workspace_change_during_checkout(self):
+        with closing(self.connect()) as db:
+            old = db.pg
+        validate = core._validate
+
+        def switch(*args):
+            validate(*args)
+            self.receipt.write_text(json.dumps(dict(self.doc, postgres_preview=True)))
+
+        with patch.object(core, "_validate", side_effect=switch):
+            with self.assertRaisesRegex(ValueError, "changed during"):
+                self.connect()
+        self.assertTrue(old.closed)
+        self.assertIsNone(core.pool_stats())
+
     def test_concurrent_checkout_and_drain(self):
         barrier = Barrier(32, timeout=10)
 
@@ -142,7 +173,11 @@ class PostgresPoolTests(unittest.TestCase):
         with ThreadPoolExecutor(32) as workers:
             sessions = list(workers.map(read, range(32)))
         self.assertLessEqual(len(set(map(id, sessions))), 4)
-        self.assertGreaterEqual(core._session_pool().stats()["reused"], 28)
+        stats = core.pool_stats()
+        self.assertGreaterEqual(stats["reused"], 28)
+        self.assertEqual(stats["opened"] + stats["reused"], 32)
+        self.assertEqual((stats["busy"], stats["timeouts"]), (0, 0))
+        self.assertNotIn(self.schema, json.dumps(stats))
         core.close_pools()
         self.assertTrue(all(pg.closed for pg in sessions))
 

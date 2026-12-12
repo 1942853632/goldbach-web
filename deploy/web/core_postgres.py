@@ -12,20 +12,34 @@ from threading import Lock
 from .core_pool import SessionPool
 
 
-def _receipt(path):
-    path = Path(path)
-    if path.name != "goldbach.sqlite3":
-        return None
-    receipt = path.parent / "workspace.json"
-    if not receipt.exists():
-        return None
-    doc = json.loads(receipt.read_bytes())
+def _version(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
+@lru_cache(maxsize=4)
+def _read_receipt(path, version):
+    doc = json.loads(path.read_bytes())
+    if _version(path) != version:
+        raise ValueError("Workspace changed during receipt read")
     schema = doc.get("postgres_schema")
     if schema is None:
         return None
     if not isinstance(schema, str) or not re.fullmatch(r"core_[0-9a-f]{32}", schema):
         raise ValueError("Invalid core PostgreSQL binding")
     return (schema, doc["workspace_id"]), bool(doc.get("postgres_preview"))
+
+
+def _receipt(path):
+    path = Path(path)
+    if path.name != "goldbach.sqlite3":
+        return None
+    receipt = path.parent / "workspace.json"
+    try:
+        version = _version(receipt)
+    except FileNotFoundError:
+        return None
+    return _read_receipt(receipt, version)
 
 
 def binding(path):
@@ -50,12 +64,19 @@ def _session_pool():
         return _pool
 
 
-def close_pools():
+def pool_stats():
+    with _pool_lock:
+        return _pool.stats() if _pool is not None else None
+
+
+def close_pools(*, expected=None):
     global _pool
     with _pool_lock:
-        if _pool is not None:
+        if _pool is not None and (expected is None or _pool is expected):
             _pool.close()
             _pool = None
+        _read_receipt.cache_clear()
+        _read_dsn.cache_clear()
 
 
 class Record(tuple):
@@ -110,8 +131,17 @@ def _open(dsn, target, read_only, platform, timeout):
         raise
 
 
+@lru_cache(maxsize=1)
+def _read_dsn(path, version):
+    dsn = path.read_text().strip()
+    if _version(path) != version:
+        raise ValueError("PostgreSQL credentials changed during read")
+    return dsn
+
+
 def _dsn():
-    return (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "core-postgres").read_text().strip()
+    path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "core-postgres"
+    return _read_dsn(path, _version(path))
 
 
 def raw_connection(path, target, *, read_only=False, platform=False, timeout=10):
@@ -143,10 +173,16 @@ def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10
             return False  # Only reconnect before handing the session to any business SQL.
 
     key = (sha256(dsn.encode()).digest(), target, read_only, timeout)
-    session = pool.checkout(key, lambda: _open(dsn, target, read_only, False, timeout), check)
     try:
-        if _receipt(path) != receipt:
-            raise ValueError("Workspace changed while waiting for a PostgreSQL connection")
+        session = pool.checkout(key, lambda: _open(dsn, target, read_only, False, timeout), check)
+    except ValueError:
+        # A retired authority or mismatched workspace invalidates the entire generation.
+        close_pools(expected=pool)
+        raise
+    try:
+        if _receipt(path) != receipt or _dsn() != dsn:
+            close_pools(expected=pool)
+            raise ValueError("Workspace or credentials changed during PostgreSQL checkout")
         return Connection(session.pg, path, target, implicit, pool, session)
     except BaseException:
         pool.release(session)

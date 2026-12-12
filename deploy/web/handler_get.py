@@ -18,7 +18,7 @@ except ImportError:
     from .. import donations, sponsors
     from ..zhihu_oauth import BASE as ZHIHU_PATH
 
-from . import community_showcase, static_release
+from . import community_showcase, core_postgres, static_release
 from .board import accepts_gzip, desk_has_task, public_verdicts, verdict_summary
 from .community import QR_CODES, qr_asset
 from .logging_util import emit_event
@@ -567,6 +567,9 @@ class GetRoutesMixin:
             return self._get_workbench_online()
         if url.path == "/api/metrics":
             snapshot = app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())
+            pool = core_postgres.pool_stats()
+            if pool is not None:
+                snapshot["db"]["postgres_pool"] = pool
             snapshot['analytics_v2'] = app.ANALYTICS.status()
             rate_limiter = getattr(app, "RATE_LIMITER", None)
             if rate_limiter is not None:
