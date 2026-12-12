@@ -102,6 +102,18 @@ def render_homepage(app, slug, lang, headers):
 
 
 class GetRoutesMixin:
+    def _get_admin_page(self):
+        app = self.APP
+        asset = app.ROOT / "admin" / "index.html"
+        if not asset.is_file():
+            return self.reply(404, b"{}")
+        page = asset.read_text(encoding="utf-8")
+        for path in app.ADMIN_ASSETS:
+            version = app.ASSET_VERSIONS.get(path[1:])
+            if version:
+                page = page.replace(f'"{path}"', f'"{path}?v={version}"')
+        return self.reply(200, page.encode(), "text/html", cache="no-store")
+
     def _get_workbench_online(self):
         app = self.APP
         try:
@@ -561,6 +573,12 @@ class GetRoutesMixin:
     def do_GET(self):
         app = self.APP
         url = urlsplit(self.path)
+        if url.path in {"/admin", "/admin/"}:
+            return self._get_admin_page()
+        if url.path.startswith("/admin/"):
+            if url.path in app.ADMIN_ASSETS:
+                return self._get_asset(None, url.path, url)
+            return self.reply(404, b"{}")
         if url.path.startswith("/api/v1/") or url.path in ("/downloads/gb.py", "/downloads/goldbach-cli/gb.py"):
             return app.CONTROL_PLANE.handle_request(self, "GET")
         if url.path == "/internal/workbench/online":

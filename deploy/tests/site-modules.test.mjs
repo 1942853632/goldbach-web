@@ -3,7 +3,6 @@ import test from 'node:test';
 
 import { webcrypto } from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
 import vm from 'node:vm';
 import { lang, strings } from '../src/js/config.mjs';
 import { initClickTracker } from '../src/js/chrome.mjs';
@@ -502,7 +501,7 @@ test('resolveLatexAssetUrls handles immutable CDN bundles and versioned origin f
 });
 
 test('renderMathIn renders with KaTeX, respects exclusions, preserves mathSource, and falls back on parse error', t => {
-  const katexSrc = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '../katex.js'), 'utf8');
+  const katexSrc = fs.readFileSync(new URL('../katex.js', import.meta.url), 'utf8');
   const katexSandbox = {
     console, Math, RegExp, Object, Array, String, Number, Boolean, Error, TypeError, RangeError,
     Map, Set, Symbol, Promise, JSON, parseInt, parseFloat, isNaN, isFinite,
@@ -709,7 +708,7 @@ test('renderMathIn renders with KaTeX, respects exclusions, preserves mathSource
 });
 
 test('bare-math detection and unicodeMathToLatex cover homepage and research-map formulas without false positives', () => {
-  const katexSrc = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '../katex.js'), 'utf8');
+  const katexSrc = fs.readFileSync(new URL('../katex.js', import.meta.url), 'utf8');
   const katexSandbox = {
     console, Math, RegExp, Object, Array, String, Number, Boolean, Error, TypeError, RangeError,
     Map, Set, Symbol, Promise, JSON, parseInt, parseFloat, isNaN, isFinite,

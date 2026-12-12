@@ -1,0 +1,67 @@
+.rs-page, .rs-fields { min-width: 0 }
+.rs-page .panel-head { gap: 12px; flex-wrap: wrap }
+.rs-page .toolbar select { max-width: 210px }
+.rs-page .toolbar > * { max-width: 100% }
+.rs-page .rs-end { margin-left: auto }
+.rs-page .rs-search { display: flex; position: relative; justify-content: center; align-items: center; min-width: 0 }
+.rs-page .rs-search svg { position: absolute; left: 11px; color: var(--muted); pointer-events: none }
+.rs-page .rs-search input { width: 222px; max-width: 100%; padding-left: 33px }
+.rs-page .rs-check { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; cursor: pointer }
+.rs-page .rs-remove { color: #bd3348 }
+.rs-page .rs-remove:hover { background: #fff1f3 }
+.rs-page .rs-link, .rs-page .rs-task { color: var(--accent); font-weight: 600 }
+.rs-page .rs-link { display: inline-flex; align-items: center; gap: 5px; margin-left: 4px; text-decoration: none; font-size: 13px }
+.rs-page .rs-task { background: transparent; border: 0; padding: 0; min-height: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; box-shadow: none }
+.rs-page .rs-link:hover, .rs-page .rs-task:hover { text-decoration: underline; text-underline-offset: 3px }
+.rs-page .rs-excerpt {
+  white-space: normal; overflow-wrap: anywhere; width: clamp(190px, 22vw, 390px);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  font-size: 12px; line-height: 1.6; margin-top: 4px;
+}
+.rs-page .rs-selection { padding: 12px 20px; background: #f1f0ff; color: var(--accent); font-size: 13px }
+.rs-page .rs-details { max-width: 335px; min-width: 160px; white-space: normal; overflow-wrap: anywhere }
+.rs-page .rs-details summary { cursor: pointer; color: var(--ink); font-weight: 600 }
+.rs-page .rs-details summary:hover { color: var(--accent) }
+.rs-page .rs-details p { color: var(--muted); line-height: 1.6; margin: 7px 0 }
+.rs-page .rs-wrap, .rs-page .rs-controls { white-space: normal; overflow-wrap: anywhere }
+.rs-page td .rs-wrap { display: block; max-width: 184px }
+.rs-page td .muted, .rs-page .rs-desk .muted { font-size: 12px }
+.rs-page td .muted { margin-top: 4px }
+.rs-page td .actions { min-width: 184px }
+
+.rs-desks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: 16px }
+.rs-desks .rs-desk { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere }
+.rs-desks .rs-desk .panel-head { align-items: flex-start; border-bottom: 0; padding: 20px 20px 0 }
+.rs-desks .rs-desk h2 { margin: 0 0 4px }
+.rs-desk .rs-body { padding: 16px 20px 18px; flex: 1; gap: 12px }
+.rs-desk .rs-formula {
+  background: var(--soft); color: var(--ink); font-family: Cambria, "Times New Roman", serif; padding: 10px 12px;
+  border-radius: 8px; font-size: 16px; white-space: nowrap; overflow: auto; scrollbar-width: thin;
+}
+.rs-desk .rs-blurb {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  line-height: 1.65; overflow: hidden;
+}
+.rs-desk .rs-counts { margin-top: auto; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 6px 0 }
+.rs-counts strong { display: block; font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; margin-bottom: 3px }
+.rs-desk .rs-controls { border-top: 1px solid var(--line); padding: 8px 12px; gap: 2px }
+
+.rs-fields { border: 0; margin: 0; padding: 0 }
+.rs-fields .form-grid > * { min-width: 0 }
+.rs-fields .rs-material { display: grid; grid-template-columns: 1fr 1fr 2fr auto; gap: 8px }
+.rs-fields .rs-material input { min-width: 0; width: 100% }
+.rs-note { display: grid; gap: 6px }
+.rs-success { display: flex; align-items: center; gap: 6px; color: #047758 }
+.rs-page .rs-code {
+  background: var(--soft); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 34vh; overflow: auto; line-height: 1.65; margin: 0;
+}
+@media (max-width: 660px) {
+  .rs-fields .rs-material { grid-template-columns: 1fr 1fr auto }
+  .rs-fields .rs-material input[type=url] { grid-column: 1 / 3 }
+  .rs-fields .rs-material button { grid-column: 3; grid-row: 1 }
+  .rs-page .toolbar { width: 100% }
+  .rs-page .rs-search { flex: 1 0 65% }
+  .rs-page .rs-search input { width: 100% }
+  .rs-page .toolbar select { flex: 1 0 40%; max-width: 100% }
+}

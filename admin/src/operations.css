@@ -1,0 +1,33 @@
+.op .panel-head, .panel.op .panel-head {flex-wrap:wrap; gap:12px}
+.op .toolbar {min-width:0}
+.op input, .op select {min-width:0; max-width:100%}
+.op .fields, .op pre {margin:0}
+.op pre {margin-top:12px; max-height:410px; white-space:pre-wrap; overflow:auto; overflow-wrap:anywhere}
+.op-grid {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px}
+.op .op-grid .fields dd {overflow-wrap:anywhere; min-width:0}
+.op .fields .actions {gap:4px}
+.op .fields .actions .icon {min-height:20px; height:20px; padding:0; width:20px}
+.op .fields .actions svg {width:14px; height:14px}
+.op .op-target {max-width:340px; min-width:150px; white-space:normal; overflow-wrap:anywhere}
+.op-tools, .op-tags {display:flex; gap:16px; align-items:center; flex-wrap:wrap}
+.op-tools {padding:16px 20px; justify-content:space-between}
+.op-tools a {display:inline-flex; align-items:center; gap:4px; padding:5px 6px; font-size:13px}
+.op-tools a:hover {background:var(--soft); border-radius:6px}
+.op-tools a svg {width:14px; height:14px}
+.op-tags h2 {min-width:112px}
+.op-tags .actions {flex:1 1 230px}
+.op-bars {display:grid; gap:15px}
+.op-bar {display:grid; grid-template-columns:98px 1fr minmax(45px, auto) 55px; gap:12px; font-size:13px; align-items:center; font-variant-numeric:tabular-nums}
+.op-bar b, .op-bar span:last-child {text-align:right}
+.op-bar div {height:8px; background:var(--soft); border-radius:5px; overflow:hidden}
+.op-bar i {display:block; height:100%; background:var(--accent); border-radius:5px}
+.op-bar .op-k2xx {background:#11ac90}
+.op-bar .op-k4xx {background:#f4a33d}
+.op-bar .op-k5xx {background:#dd5b6b}
+@media(max-width:1060px) {
+  .op-grid {grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:540px) {
+  .op-bar {gap:6px; font-size:12px; grid-template-columns:84px 1fr minmax(32px,auto) 42px}
+  .op .toolbar input {flex:1 1 100%; width:100%}
+}

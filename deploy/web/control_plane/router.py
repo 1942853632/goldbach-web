@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import bridge, ci_v4, policy
+from . import bridge, ci_v4, console, policy
 from .store import (
     DEFAULT_PRIORITY_QUEUE_LEVEL,
     PlatformStore,
@@ -575,6 +575,33 @@ class ControlPlane:
                     return
                 if path == "/api/v1/whoami":
                     self._send_json(handler, 200, require_auth())
+                    return
+                if path == "/api/v1/console/session":
+                    self._send_json(handler, 200, console.session(self.store, require_auth("publish")))
+                    return
+                if path == "/api/v1/console/overview":
+                    actor = require_auth("publish")
+                    self._send_json(handler, 200, console.overview(self.store, actor, q1("range", "24h")))
+                    return
+                if path == "/api/v1/console/submissions":
+                    actor = require_auth("publish")
+                    self._send_json(handler, 200, console.submissions(self.store, actor, q1))
+                    return
+                if path == "/api/v1/console/jobs":
+                    actor = require_auth("publish")
+                    self._send_json(handler, 200, console.jobs(self.store, actor, q1))
+                    return
+                if path == "/api/v1/console/records":
+                    require_auth("admin")
+                    self._send_json(handler, 200, console.records(self.app_view, q1))
+                    return
+                if path == "/api/v1/console/services":
+                    require_auth("admin")
+                    self._send_json(handler, 200, console.services(self.app_view))
+                    return
+                if path == "/api/v1/console/audit":
+                    require_auth("admin")
+                    self._send_json(handler, 200, console.audit(self.store, q1))
                     return
                 if path == "/api/v1/desks":
                     viewer = optional_auth()
