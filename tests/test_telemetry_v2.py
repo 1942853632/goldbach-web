@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "deploy"))
@@ -15,6 +16,33 @@ from web import logging_util, metrics as metrics_mod, storage
 
 
 class TelemetryAndLoggingV2Tests(unittest.TestCase):
+    def test_group_latency_has_bounded_keys_and_raw_bucket_counts(self):
+        m = metrics_mod.Metrics()
+        m.record("GET", "/api/metrics", 200, 900)
+        for i, value in enumerate((0, 10, 10.01, 50, 200, 1000, 1001)):
+            m.record("GET", f"/api/v1/console/jobs?q=private-{i}", 200, value)
+        m.record("POST", "/api/v1/ci-v4/events", 200, 50)
+        m.record("POST", "/api/v1/ci-v4/archived", 502, 2001)
+        m.record("GET", "/api/v1/submissions/private-id", 404, float("inf"))
+        m.record("GET", "/api/v1/tasks", 200, 20)
+        m.record("GET", "/problems/abc/api/tasks", 200, 3)
+        snap = m.snapshot()
+        self.assertNotIn("private", json.dumps(snap, allow_nan=False))
+        latency = snap["latency_ms"]
+        groups = latency["by_route_group"]
+        self.assertEqual(set(groups), {"console", "ci_callback", "control_plane", "tasks"})
+        self.assertEqual(groups["console"]["buckets"], {
+            "<=10": 2, "<=50": 2, "<=200": 1, "<=1000": 1, ">1000": 1,
+        })
+        self.assertEqual(groups["ci_callback"]["avg_ms"], 1025.5)
+        self.assertEqual(groups["control_plane"]["count"], 1)
+        self.assertEqual(snap["requests"]["by_route_group"]["control_plane"], 2)
+        self.assertEqual(latency["count"], 11)
+        for label, n in latency["buckets"].items():
+            self.assertEqual(n, sum(v["buckets"][label] for v in groups.values()))
+        groups["console"]["buckets"]["<=10"] = 0
+        self.assertEqual(m.snapshot()["latency_ms"]["by_route_group"]["console"]["buckets"]["<=10"], 2)
+
     def test_metrics_route_groups_latency_buckets_and_cache_db_stats(self):
         m = metrics_mod.Metrics()
         m.record("GET", "/", 200, latency_ms=4.2)
@@ -102,7 +130,7 @@ class TelemetryAndLoggingV2Tests(unittest.TestCase):
         self.assertEqual(logging_util.classify_client("Googlebot/2.1"), "bot")
         self.assertEqual(logging_util.classify_client(""), "other")
 
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(logging_util._LOGGER_CACHE):
             log_dir = Path(folder) / "logs"
             tok = logging_util.set_request_id("req123456789")
             try:
@@ -110,6 +138,13 @@ class TelemetryAndLoggingV2Tests(unittest.TestCase):
                 self.assertTrue(ok)
             finally:
                 logging_util.reset_request_id(tok)
+                # The rotating handler owns the file until it is explicitly
+                # closed, even after the request context is gone.
+                logger = logging_util.get_jsonl_logger("events", "events.jsonl", log_dir)
+                if logger:
+                    for handler in logger.handlers[:]:
+                        logger.removeHandler(handler)
+                        handler.close()
             lines = (log_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 1)
             ev = json.loads(lines[0])

@@ -91,6 +91,11 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   const pages = ['progress','rankings','desks','routes','tasks','flags','submissions','workers','runtime','policy','tokens','permissions','records','audit']
   for (const id of pages) {
     await visit(id)
+    if (id==='runtime') {
+      const times = page.getByRole('table',{name:'各类请求耗时'})
+      await times.getByRole('cell',{name:'管理控制台'}).waitFor()
+      await times.getByRole('cell',{name:'控制平面'}).waitFor()
+    }
     if(['progress','desks','tasks','runtime','submissions','workers','policy'].includes(id)) await snap(id)
   }
   await visit('routes')

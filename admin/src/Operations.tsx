@@ -6,6 +6,7 @@ import { Stat } from './Overview'
 import './operations.css'
 
 type Counts = Record<string, number>
+type Latency = {count: number; sum_ms: number; avg_ms: number; buckets: Counts}
 type Health = {
   status: string; environment?: string; active_slot?: string; site_revision?: string
   catalogue_revision?: string; proof_base_revision?: string; mode?: string; core_database?: string
@@ -14,7 +15,7 @@ type Health = {
 type Metrics = {
   started_at: number; uptime_seconds: number
   requests: {total: number; by_class: Counts; by_status: Counts; by_route_group: Counts}
-  latency_ms: {count: number; avg_ms: number; buckets: Counts}
+  latency_ms: Latency & {by_route_group?: Record<string, Latency>}
   errors: {client: number; server: number; total: number}
   db: {sqlite_errors: number; postgres_pool?: Counts}
   cache?: Counts
@@ -39,6 +40,30 @@ function Info({title,items,tag}: {title:string; items:[string,ReactNode][]; tag?
 const labels:Record<string,string> = {
   '<=10':'≤ 10 ms', '<=50':'10–50 ms', '<=200':'50–200 ms', '<=1000':'200–1,000 ms', '>1000':'> 1,000 ms',
   '1xx':'1xx 信息', '2xx':'2xx 成功', '3xx':'3xx 重定向', '4xx':'4xx 客户端', '5xx':'5xx 服务端', other:'其他',
+}
+const routeLabels:Record<string,string> = {
+  overview:'研究概览', tasks:'任务列表与搜索', task_detail:'任务详情', desk_write:'研究桌操作',
+  console:'管理控制台', control_plane:'控制平面', ci_callback:'CI 回调', html:'网页', static:'静态文件',
+  platform:'站点服务', graph:'依赖图', verdict:'裁决', ops:'运维', internal:'内部请求', other:'其他',
+}
+function RouteTimes({groups}: {groups: Record<string, Latency>}) {
+  const rows = Object.entries(groups).filter(([,v])=>v.count)
+    .sort(([,a],[,b])=>b.sum_ms-a.sum_ms)
+  if (!rows.length) return null
+  return <section className="panel">
+    <div className="panel-head"><h2>各类请求耗时</h2><small className="muted">进程启动以来，按累计耗时排序</small></div>
+    <div className="table-wrap"><table aria-label="各类请求耗时">
+      <thead><tr><th>请求类型</th><th>采样数</th><th>平均耗时</th><th>超过 200 ms</th><th>超过 1 秒</th><th>累计耗时</th></tr></thead>
+      <tbody>{rows.map(([group, row])=>{
+        const long = row.buckets['>1000'] || 0
+        return <tr key={group}>
+          <td>{routeLabels[group] || group}</td><td>{num(row.count)}</td><td>{num(row.avg_ms)} ms</td>
+          <td>{percent((row.buckets['<=1000'] || 0)+long,row.count)}</td>
+          <td>{num(long)} 次</td><td>{num(row.sum_ms/1000)} s</td>
+        </tr>
+      })}</tbody>
+    </table></div>
+  </section>
 }
 function Bars({title, data, total}: {title:string; data:Counts; total:number}) {
   return <section className="panel"><div className="panel-head"><h2>{title}</h2><small className="muted">{num(total)} 次</small></div>
@@ -92,6 +117,7 @@ export function Runtime() {
       {m && <><Bars title="HTTP 响应状态" data={m.requests.by_class} total={m.requests.total}/>
         <Bars title="响应时间分布" data={m.latency_ms.buckets} total={m.latency_ms.count}/></>}
     </div>
+    {m?.latency_ms.by_route_group && <RouteTimes groups={m.latency_ms.by_route_group}/>}
     {m && <section className="panel padded"><Details title="完整进程指标" value={m}/></section>}
     <Tools/>
   </div>
