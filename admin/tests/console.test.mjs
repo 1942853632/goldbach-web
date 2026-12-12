@@ -158,12 +158,27 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await button('退出登录').click()
   await login(generated)
   await page.getByText(/令牌已被撤销/).waitFor()
+  await page.route(fixture.url+'/admin/', async route => {
+    const response = await route.fetch()
+    const body = (await response.text()).replace('<body>', '<body><aside role="status">STAGING</aside>')
+    await route.fulfill({response, body})
+  })
   await page.reload()
   await page.setViewportSize({width:390,height:844})
   await button('进入控制台').waitFor()
   await snap('mobile-login')
   await login(fixture.super_admin)
   await page.locator('.recent tbody tr').first().waitFor()
+  await button('展开导航').click()
+  for (const height of [40, 79, 58]) {
+    await page.locator('body > aside').evaluate((el, h) => el.style.height = h+'px', height)
+    await page.waitForFunction(() => {
+      const banner = document.querySelector('body > aside').getBoundingClientRect()
+      const rail = document.querySelector('.rail').getBoundingClientRect()
+      return rail.top === banner.bottom && rail.bottom === innerHeight
+    })
+  }
+  await page.keyboard.press('Escape')
   await snap('mobile',true)
   for (const id of ['overview',...pages]) await visit(id)
   await page.reload()

@@ -206,4 +206,13 @@ function App() {
   </ConsoleContext.Provider>
 }
 
-createRoot(document.getElementById('root')!).render(<App/>)
+// Staging adds version details after load. The banner can then wrap onto
+// additional lines, including while the mobile navigation is open.
+const root = document.getElementById('root')!
+const banner = document.querySelector<HTMLElement>('body > aside[role=status]')
+if (banner) {
+  const syncHeight = () => root.style.setProperty('--banner', banner.offsetHeight + 'px')
+  syncHeight()
+  new ResizeObserver(syncHeight).observe(banner, { box: 'border-box' })
+}
+createRoot(root).render(<App/>)
