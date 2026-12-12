@@ -49,6 +49,23 @@ class QueueReadTests(unittest.TestCase):
             yield
         self.assertEqual(error.exception.code, code)
 
+    def test_graph_count_does_not_run_the_queue_overview_or_cache_uncommitted_rows(self):
+        with patch.object(self.store, "overview", side_effect=AssertionError("unexpected overview")):
+            with trace(self.db) as queries:
+                self.assertEqual(self.store.verified_proof_count(), 20)
+                self.assertEqual(self.store.verified_proof_count(), 20)
+            self.assertEqual([q for q in queries if q.startswith("SELECT")],
+                             ["SELECT COUNT(*) FROM verified_proofs"])
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                with self.store._tx():
+                    self.db.execute("DELETE FROM verified_proofs")
+                    self.assertEqual(self.store.verified_proof_count(), 0)
+                    raise RuntimeError("rollback")
+            self.assertEqual(self.store.verified_proof_count(), 20)
+            with self.store._tx():
+                self.db.execute("DELETE FROM verified_proofs")
+            self.assertEqual(self.store.verified_proof_count(), 0)
+
     def test_public_point_and_scan_agree_for_hidden_current_and_original_desks(self):
         with self.store._tx():
             self.db.execute("UPDATE desks SET visibility='reserve' WHERE slug='erdos'")
@@ -395,6 +412,29 @@ class PostgresQueueTests(unittest.TestCase):
         pg.PostgresFixture.configure_core(self, creds)
         self.addCleanup(core_postgres.close_pools)
         self.store = self.enterContext(closing(PlatformStore(self.parent / "vault", three_db_dir=self.work)))
+
+    def test_graph_readers_share_one_count_and_refresh_after_commit(self):
+        store = self.store
+        ready = threading.Barrier(8, timeout=10)
+        read_count = _queue_reads.verified_proof_count
+
+        def read():
+            ready.wait()
+            return store.verified_proof_count()
+
+        with patch.object(_queue_reads, "verified_proof_count", wraps=read_count) as count, \
+                ThreadPoolExecutor(8) as pool:
+            futures = [pool.submit(read) for _ in range(8)]
+            values = [f.result(timeout=10) for f in futures]
+            self.assertEqual(values, [values[0]] * 8)
+            count.assert_called_once()
+            with store._tx():
+                store._conn.execute("""INSERT INTO verified_proofs(module,desk,task_id,submission_id,entry_file,
+                                    entry_sha256,files_json,verified_at)
+                                    VALUES('LS.Count','goldbach','g','s','t.lean','a','[]',1)""")
+                self.assertEqual(store.verified_proof_count(), values[0] + 1)
+                self.assertEqual(pool.submit(store.verified_proof_count).result(timeout=10), values[0])
+            self.assertEqual(store.verified_proof_count(), values[0] + 1)
 
     def test_operator_access_timestamps_leave_scoped_counts_intact_until_a_business_write(self):
         store = self.store

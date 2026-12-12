@@ -127,6 +127,10 @@ def _queue_counts(db, *, public_only: bool, now: int):
     """, (now,))
 
 
+def verified_proof_count(db) -> int:
+    return db.execute("SELECT COUNT(*) FROM verified_proofs").fetchone()[0]
+
+
 def overview_counts(db, *, public_only: bool, now: int) -> dict[str, Any]:
     task_filter = f"WHERE visibility='public' AND desk IN {_PUBLIC_DESKS}" if public_only else ""
     tasks = dict(db.execute(f"SELECT status, COUNT(*) FROM tasks {task_filter} GROUP BY status"))
@@ -148,7 +152,7 @@ def overview_counts(db, *, public_only: bool, now: int) -> dict[str, Any]:
         "tasks": tasks, "submissions": submissions, "jobs": jobs, "ci_queue": queue,
         "ci_v3_inflight": queue["v3_queued"] + queue["v3_running"],
         "ci_v4_inflight": queue["v4_ready"] + queue["v4_retry"] + queue["v4_dispatched"] + queue["v4_running"],
-        "verified_imports_count": db.execute("SELECT COUNT(*) FROM verified_proofs").fetchone()[0],
+        "verified_imports_count": verified_proof_count(db),
         "workers_online": online, "workers_total": workers,
     }
 

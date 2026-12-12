@@ -423,13 +423,13 @@ class PlatformStore:
 
         self._lock = threading.RLock()
         self._tx_thread: int | None = None
-        self._overview_locks = {False: threading.Lock(), True: threading.Lock()}
+        self._overview_locks = {scope: threading.Lock() for scope in ("public", "operator", "proofs")}
         self.stage_desk_visibility = None
         self.stage_desk_upsert = None
         self._vault_lock = threading.Lock()
         self._verified_index_cache: tuple[_FileVersion, bytes, str] | None = None
         self._pending_counts_cache: tuple[float, dict[str, dict[str, int]]] | None = None
-        self._overview_cache: dict[tuple[bool, str, bool], tuple[float, int, int, dict[str, Any]]] = {}
+        self._overview_cache: dict[str, tuple[float, tuple, dict[str, Any]]] = {}
         self._write_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
         if self.three_db_lifecycle is not None:
@@ -4056,6 +4056,14 @@ class PlatformStore:
     # Proof Vault & Authoritative verified-imports.json
     # ------------------------------------------------------------------
 
+    def verified_proof_count(self) -> int:
+        """Read graph metadata without aggregating workers, tasks or queues."""
+        def count():
+            with self._read_core() as db:
+                return {"verified_imports_count": _queue_reads.verified_proof_count(db)}
+
+        return self._cached_counts("proofs", count)["verified_imports_count"]
+
     def _verified_imports_map_from_db_locked(self) -> dict[str, str]:
         rows = self._conn.execute(
             "SELECT module, entry_sha256 FROM verified_proofs ORDER BY module ASC"
@@ -5566,23 +5574,35 @@ class PlatformStore:
             **counts,
         }
 
-    def overview(self, *, public_only: bool = False) -> dict[str, Any]:
-        key = (bool(public_only), self.current_dispatch_mode(), bool(ci_v4.get_ci_v4_token()))
+    def _cached_counts(self, scope: str, load: Callable[[], dict[str, Any]], variant: tuple = ()) -> dict[str, Any]:
+        """Share committed counts for two seconds. Callers copy mutable values before returning."""
         if self._tx_thread == threading.get_ident():
-            # Reads in a transaction must not hit or publish the committed cache.
-            return self._overview_snapshot(*key)
-        epoch, changes = self._conn_change_token()
-        cached = self._overview_cache.get(key)
-        if cached is not None and cached[0] > time.monotonic() and cached[1:3] == (epoch, changes):
-            return self._copy_overview(cached[3])
-        # Coalesce concurrent misses without serializing the core writer behind
-        # pooled reads. Public and operator summaries have separate views.
-        with self._overview_locks[bool(public_only)]:
-            epoch, changes = self._conn_change_token()
-            cached = self._overview_cache.get(key)
-            if cached is not None and cached[0] > time.monotonic() and cached[1:3] == (epoch, changes):
-                return self._copy_overview(cached[3])
-            result = self._overview_snapshot(*key)
-            if self._conn_change_token() == (epoch, changes):
-                self._overview_cache[key] = (time.monotonic() + 2.0, epoch, changes, result)
-            return self._copy_overview(result)
+            return load()  # Neither read nor publish cached data from inside a transaction.
+
+        def lookup(version):
+            entry = self._overview_cache.get(scope)
+            if entry and entry[0] > time.monotonic() and entry[1] == version:
+                return entry[2]
+            return None
+
+        cached = lookup((self._conn_change_token(), variant))
+        if cached is not None:
+            return cached
+        with self._overview_locks[scope]:
+            version = (self._conn_change_token(), variant)
+            cached = lookup(version)
+            if cached is not None:
+                return cached
+            result = load()
+            if self._conn_change_token() == version[0]:
+                self._overview_cache[scope] = (time.monotonic() + 2.0, version, result)
+            return result
+
+    def overview(self, *, public_only: bool = False) -> dict[str, Any]:
+        variant = (self.current_dispatch_mode(), bool(ci_v4.get_ci_v4_token()))
+        result = self._cached_counts(
+            "public" if public_only else "operator",
+            lambda: self._overview_snapshot(bool(public_only), *variant),
+            variant,
+        )
+        return self._copy_overview(result)

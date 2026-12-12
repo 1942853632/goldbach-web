@@ -32,7 +32,7 @@ from web.verified_imports import VerifiedImports
 from web.dep_overlay import OVERLAY_VERSION, build_dependency_overlay, load_dependency_overlay
 from web.graph import (
     build_fact_graph_db,
-    build_live_graph_index,
+    LiveGraphCache,
     query_graph_summary,
     query_live_graph_summary,
     query_live_subgraph,
@@ -274,36 +274,11 @@ def _load_site(snapshot, work):
             except Exception:
                 return None
 
-        live_graph_lock = threading.Lock()
-        live_graph_state = {"key": None, "index": None}
+        live_graph = LiveGraphCache(len(verified_imports_map))
 
         def get_live_graph_index():
-            desks = getattr(app, "DESKS", None)
-            if not desks:
-                return None
             cache = getattr(app, "BOARD_CACHE", None)
-            cp = getattr(app, "CONTROL_PLANE", None)
-            cp_vi = 0
-            if cp is not None:
-                try:
-                    cp_vi = int(cp.store.overview().get("verified_imports_count", 0))
-                except Exception:
-                    cp_vi = 0
-            key = (
-                tuple(
-                    (slug, d, len(d.gaps), cache.gen.get(d, 0) if cache is not None else 0)
-                    for slug, d in sorted(desks.items())
-                ),
-                cp_vi,
-            )
-            with live_graph_lock:
-                if live_graph_state["key"] == key and live_graph_state["index"] is not None:
-                    return live_graph_state["index"]
-            idx = build_live_graph_index(desks, verified_imports_count=len(verified_imports_map) + cp_vi)
-            with live_graph_lock:
-                live_graph_state["key"] = key
-                live_graph_state["index"] = idx
-            return idx
+            return live_graph.get(getattr(app, "DESKS", None), getattr(cache, "gen", {}))
 
         class Site(app.Handler):
             @staticmethod
@@ -451,9 +426,17 @@ def _load_site(snapshot, work):
                         return self.reply(404,b'{"error":"unknown_desk"}')
                     live_idx = get_live_graph_index()
                     if live_idx is not None:
-                        return self.reply(200,json.dumps(query_live_graph_summary(
+                        payload = query_live_graph_summary(
                             live_idx,desk=desk_filter,limit=limit,live_overlay=live_graph_overlay
-                        )).encode())
+                        )
+                        cp = getattr(app, "CONTROL_PLANE", None)
+                        if cp is not None:
+                            try:
+                                payload["stats"]["verified_imports_count"] += cp.store.verified_proof_count()
+                            except Exception:
+                                # Keep the catalogue baseline when the control plane is unavailable.
+                                pass
+                        return self.reply(200, json.dumps(payload).encode())
                     if not graph_db_path.is_file():
                         return self.reply(503,b'{"error":"fact_graph_unavailable"}')
                     return self.reply(200,json.dumps(query_graph_summary(
