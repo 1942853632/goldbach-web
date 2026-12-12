@@ -1,6 +1,7 @@
 """Serve only approved public snapshots while the exclusive writer changes hands."""
 from contextlib import closing
 import json
+import re
 import socket
 import sqlite3
 import sys
@@ -17,11 +18,28 @@ def public_scope(work):
         from web.core_postgres import connect
     path = work / 'goldbach.sqlite3'
     pg = connect(path, read_only=True, pooled=True, timeout=2)
+    tables = """ FROM desks d LEFT JOIN tasks t ON t.desk=d.slug AND t.visibility='public'
+                 WHERE d.visibility='public'"""
     with closing(pg or sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
-        return frozenset(tuple(row) for row in db.execute("""
-            SELECT d.slug,t.id,t.task_rev FROM desks d
-            LEFT JOIN tasks t ON t.desk=d.slug AND t.visibility='public'
-            WHERE d.visibility='public'"""))
+        if pg:
+            # Return one fingerprint instead of transferring the task catalogue per request.
+            return pg.pg.execute("""
+                SELECT sha256(convert_to(coalesce(string_agg(
+                    json_build_array(d.slug,t.id,t.task_rev)::text, ',' ORDER BY d.slug,t.id
+                ), ''), 'UTF8'))""" + tables).fetchone()[0]
+        return frozenset(tuple(row) for row in db.execute("SELECT d.slug,t.id,t.task_rev" + tables))
+
+
+def snapshot_key(target):
+    # A full response is valid for a client carrying a prior revision token.
+    path, _, query = target.partition('?')
+    if path == '/api/overview' and re.fullmatch(r'lang=(zh|en)&known_tracks=[0-9a-f]{64}', query):
+        return target.split('&', 1)[0]
+    if path == '/api/catalogue-status' and re.fullmatch(r'view=compact&known_manifest=[0-9a-f]{64}', query):
+        return target.split('&', 1)[0]
+    if path == '/api/tasks' and re.fullmatch(r'limit=100&offset=[0-9]{1,6}&view=compact', query):
+        return target.replace('&offset=0&', '&')
+    return target
 
 
 def public_responses(app):
@@ -48,11 +66,22 @@ def public_responses(app):
         responses['/api/task-page' + suffix] = body
         if lang:
             responses['/api/task-page' + suffix + '&page=1&state=all'] = body
-    for path in ('/api/tasks', '/api/tasks?view=compact', '/api/tasks?limit=3', '/api/rankings'):
+    responses['/api/catalogue-status?view=compact'] = capture.public_json(
+        app.catalogue_status(app.DESK, board, {'view': 'compact'}))
+    responses['/api/presence'] = capture.public_json(app.counts())
+    compact = '/api/tasks?limit=100&view=compact'
+    for path in ('/api/tasks', '/api/tasks?view=compact', '/api/tasks?limit=3', '/api/rankings', compact):
         method = capture._get_api_rankings if path == '/api/rankings' else capture._get_api_tasks
         body = method(app.DESK, urlsplit(path))
         if body is not None:
             responses[path] = body
+    if compact in responses:
+        available = json.loads(responses[compact])['available']
+        for offset in range(100, min(available, 1000), 100):
+            path = f'/api/tasks?limit=100&offset={offset}&view=compact'
+            body = capture._get_api_tasks(app.DESK, urlsplit(path))
+            if body is not None:
+                responses[path] = body
     return responses
 
 
@@ -107,7 +136,7 @@ class Handoff:
         gate = self.gate
         if not self.ready.is_set():
             method, path = request_line(request)
-            if method in (b'GET', b'HEAD') and path in self.paths and not self.ready.is_set():
+            if method in (b'GET', b'HEAD') and snapshot_key(path) in self.paths and not self.ready.is_set():
                 return self.snapshot(request, address, server)
             if method in (b'GET', b'HEAD') and path == '/health':
                 # The live health probe must see the actual writer, never standby success.

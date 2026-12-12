@@ -21,10 +21,10 @@ import uuid
 
 if __package__:
     from . import phase1_writer as writer
-    from .phase1_handoff import Handoff, public_scope
+    from .phase1_handoff import Handoff, public_scope, snapshot_key
 else:
     import phase1_writer as writer
-    from phase1_handoff import Handoff, public_scope
+    from phase1_handoff import Handoff, public_scope, snapshot_key
 
 OPS = Path(__file__).resolve().parent
 WEB = OPS.parent / 'deploy'
@@ -523,14 +523,15 @@ class Gate:
                 path = self.path.partition('?')[0]
                 if mode == 'three-db-handoff':
                     home = self.path in ('/', '/?lang=zh')
-                    if not read or not (home or self.path in responses) or not valid_snapshot():
+                    key = snapshot_key(self.path)
+                    if not read or not (home or key in responses) or not valid_snapshot():
                         self.respond(503, {'error': 'service_unavailable', 'retry_after': 5})
                     elif home:
                         host = self.headers.get('Host', '').partition(':')[0].lower().rstrip('.')
                         html = pages.get(host, pages['localhost']).decode()
                         self.respond(200, html.replace('本地只读', '只读浏览').encode(), 'text/html')
                     else:
-                        self.respond(200, responses[self.path])
+                        self.respond(200, responses[key])
                 elif mode == 'unavailable':
                     if read and path == '/health':
                         self.respond(503, dict(status='unavailable', environment=gate.env, site_revision=gate.sha,

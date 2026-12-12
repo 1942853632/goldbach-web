@@ -198,7 +198,8 @@ def validate_work(state, doc, root):
     if lifecycle._workspace != json.loads((work / 'workspace.json').read_bytes())['workspace_id']:
         raise ValueError('Working pair identity mismatch')
     for file in (lifecycle.core_path, lifecycle.activity_path):
-        with closing(_connect(file)) as db:
+        stage = 'core_validation' if file == lifecycle.core_path else 'activity_validation'
+        with timed(stage), closing(_connect(file)) as db:
             if hasattr(db, 'pg'):
                 invalid = db.pg.execute("""SELECT 1 FROM pg_constraint WHERE connamespace=to_regnamespace(%s)
                     AND NOT convalidated UNION ALL SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
