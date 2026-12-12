@@ -9,8 +9,23 @@ import re
 import stat
 import sqlite3
 import tempfile
+import sys
 import threading
 import time
+
+
+@contextmanager
+def timed(stage):
+    """Record each release phase without including paths, request data or credentials."""
+    started = time.monotonic()
+    ok = False
+    try:
+        yield
+        ok = True
+    finally:
+        print(json.dumps(dict(event='writer_handoff', stage=stage, ok=ok,
+                              elapsed_ms=round((time.monotonic() - started) * 1000, 1))),
+              file=sys.stderr, flush=True)
 
 
 def atomic_json(path, data):
@@ -196,12 +211,15 @@ def validate_work(state, doc, root):
             if (db.execute('PRAGMA quick_check').fetchone()[0] != 'ok'
                     or db.execute('PRAGMA foreign_key_check').fetchone() is not None):
                 raise ValueError('Writer database integrity failure')
-    validate_assets(doc['environment'], state, work, root / 'catalogue')
+    with timed('assets'):
+        validate_assets(doc['environment'], state, work, root / 'catalogue')
 
 
 def validate_writer(state, doc):
-    root, identity = verify_binding_files(state, doc)
-    validate_work(state, doc, root)
+    with timed('binding_files'):
+        root, identity = verify_binding_files(state, doc)
+    with timed('writer_validation'):
+        validate_work(state, doc, root)
     if file_identity(root, doc) != identity:
         raise ValueError('Working pair replaced during validation')
     return root, identity
@@ -235,14 +253,16 @@ class Writer:
         self._draining = False
         self.done = threading.Event()
         self._lock = writer_lock(path.parent, doc['environment'], wait=drain_timeout)
-        self._lock.__enter__()
+        with timed('writer_lock_wait'):
+            self._lock.__enter__()
         try:
             if not self.approved():
                 raise ValueError('Writer approval changed while draining')
             self.root, self.identity = validate_writer(path.parent, doc)
             if not self.valid():
                 raise ValueError('Writer approval revoked')
-            self.site, self.stop = factory(self.root)
+            with timed('application_start'):
+                self.site, self.stop = factory(self.root)
             threading.Thread(target=self._watch, name='phase1-writer', daemon=True).start()
         except BaseException:
             self._lock.__exit__(None, None, None)
@@ -263,10 +283,12 @@ class Writer:
         # Revocation must also stop background workers when HTTP is idle.
         while self.valid():
             time.sleep(0.2)
-        with self._condition:
-            self._draining = True
-            self._condition.wait_for(lambda: self._requests == 0)
-        self.stop()
+        with timed('requests_drain'):
+            with self._condition:
+                self._draining = True
+                self._condition.wait_for(lambda: self._requests == 0)
+        with timed('background_stop'):
+            self.stop()
         self._lock.__exit__(None, None, None)
         self.done.set()
 

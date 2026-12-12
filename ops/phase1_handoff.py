@@ -1,0 +1,126 @@
+"""Serve only approved public snapshots while the exclusive writer changes hands."""
+from contextlib import closing
+import json
+import socket
+import sqlite3
+import sys
+from threading import BoundedSemaphore, Event, Lock, Thread
+import time
+from urllib.parse import urlsplit
+
+
+def public_scope(work):
+    """Check the public desk/task set against live data, including moves and withdrawals."""
+    if __package__:
+        from deploy.web.core_postgres import connect
+    else:
+        from web.core_postgres import connect
+    path = work / 'goldbach.sqlite3'
+    pg = connect(path, read_only=True, pooled=True, timeout=2)
+    with closing(pg or sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+        return frozenset(tuple(row) for row in db.execute("""
+            SELECT d.slug,t.id,t.task_rev FROM desks d
+            LEFT JOIN tasks t ON t.desk=d.slug AND t.visibility='public'
+            WHERE d.visibility='public'"""))
+
+
+def public_responses(app):
+    """Freeze anonymous responses for an explicit set of cheap, common read routes."""
+    from web.handler_get import GetRoutesMixin
+
+    class Capture(GetRoutesMixin):
+        APP = app
+
+        def public_json(self, payload, **kwargs):
+            return json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()
+
+        def reply(self, *args, **kwargs):
+            return None
+
+    capture = Capture()
+    board = app.board_snapshot(app.DESK)
+    responses = {}
+    for lang in (None, 'zh', 'en'):
+        suffix = '?lang=' + lang if lang else ''
+        responses['/api/overview' + suffix] = capture.public_json(app.board_overview(app.DESK, board, lang))
+        query = {'lang': lang} if lang else {}
+        body = capture.public_json(app.task_page(app.DESK, board, query))
+        responses['/api/task-page' + suffix] = body
+        if lang:
+            responses['/api/task-page' + suffix + '&page=1&state=all'] = body
+    for path in ('/api/tasks', '/api/tasks?view=compact', '/api/tasks?limit=3', '/api/rankings'):
+        method = capture._get_api_rankings if path == '/api/rankings' else capture._get_api_tasks
+        body = method(app.DESK, urlsplit(path))
+        if body is not None:
+            responses[path] = body
+    return responses
+
+
+def request_line(request):
+    # The actual HTTP handler still parses and authorizes the original bytes.
+    # Never consume a write or forward it after dispatch.
+    try:
+        first = request.recv(2048, socket.MSG_PEEK).split(b'\r\n', 1)[0].split()
+        if len(first) == 3:
+            return first[0], first[1].decode('ascii')
+    except (OSError, UnicodeError):
+        pass
+    return b'', ''
+
+
+class Handoff:
+    """Exactly one activation per validated candidate. Never own the writer lock here."""
+    def __init__(self, gate, snapshot, paths):
+        self.gate = gate
+        self.snapshot = snapshot
+        self.paths = paths
+        self.started = False
+        self.lock = Lock()
+        self.ready = Event()
+        self.result = gate.unavailable
+        # Keep workers available for public reads and the publisher's health check.
+        self.waiters = BoundedSemaphore(24)
+        self.callbacks = BoundedSemaphore(8)
+
+    def start(self, guard):
+        with self.lock:
+            if not self.started:
+                self.started = True
+                Thread(target=self._promote, args=(guard,), name='writer-promotion', daemon=True).start()
+        return self
+
+    def _promote(self, guard):
+        started = time.monotonic()
+        try:
+            with guard:
+                self.result = self.gate.current()
+        finally:
+            self.ready.set()
+            if self.gate.handoff is self:
+                self.gate.handoff = None
+            print(json.dumps(dict(event='writer_handoff', stage='promotion',
+                                  ok=self.result is self.gate.writer,
+                                  elapsed_ms=round((time.monotonic() - started) * 1000, 1))),
+                  file=sys.stderr, flush=True)
+
+    def __call__(self, request, address, server):
+        gate = self.gate
+        if not self.ready.is_set():
+            method, path = request_line(request)
+            if method in (b'GET', b'HEAD') and path in self.paths and not self.ready.is_set():
+                return self.snapshot(request, address, server)
+            if method in (b'GET', b'HEAD') and path == '/health':
+                # The live health probe must see the actual writer, never standby success.
+                self.ready.wait(120)
+            else:
+                callback = method == b'POST' and path in ('/api/v1/ci-v4/events', '/api/v1/ci-v4/archived')
+                slots = self.callbacks if callback else self.waiters
+                if slots.acquire(blocking=False):
+                    try:
+                        self.ready.wait(25 if callback else 2)
+                    finally:
+                        slots.release()
+        if not self.ready.is_set() or self.result is not gate.writer:
+            return gate.refused_request(request, address, server)
+        # Writer.__call__ revalidates route, hold and grant under its normal drain protocol.
+        return self.result(request, address, server)
