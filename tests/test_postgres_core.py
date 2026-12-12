@@ -69,6 +69,33 @@ class TelemetrySchemaTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Unsupported Goldbach schema"):
                         read_schema(sl)
 
+    def test_standby_validation_rejects_unmigrated_postgres_telemetry(self):
+        from ops.phase1_writer import _validate_postgres_telemetry
+
+        schema = "core_" + "a" * 32
+        scope = "scope_" + "a" * 32
+        full = {"id", "reasoning_effort", "token_usage", "task_time_ms"}
+
+        class FakePG:
+            def __init__(self, columns_by_target):
+                self.columns_by_target = columns_by_target
+
+            def execute(self, _sql, params):
+                return [(col,) for col in self.columns_by_target.get(params, ())]
+
+        complete = {
+            (schema, "submissions"): full,
+            (schema, "goldbach_leases"): full,
+            (scope, "goldbach_leases"): full,
+        }
+        _validate_postgres_telemetry(FakePG(complete), schema)
+
+        for missing_target in complete:
+            with self.subTest(missing_target=missing_target):
+                broken = {k: ({"id", "reasoning_effort"} if k == missing_target else v) for k, v in complete.items()}
+                with self.assertRaisesRegex(ValueError, f"{missing_target[0]}\\.{missing_target[1]}.*telemetry migration"):
+                    _validate_postgres_telemetry(FakePG(broken), schema)
+
 
 @unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
 class PostgresTelemetryTests(unittest.TestCase):
@@ -116,11 +143,16 @@ class PostgresTelemetryTests(unittest.TestCase):
                 f"SELECT {TELEMETRY} FROM {schema}.submissions").fetchall(), [expected])
 
     def test_owner_migrates_legacy_core_and_preserves_web_grants_on_replay(self):
-        from ops.postgres_core.transfer import migrate_submission_telemetry, pg_columns
+        from ops.phase1_writer import _validate_postgres_telemetry
+        from ops.postgres_core.transfer import add_telemetry_columns, migrate_submission_telemetry, pg_columns
         import psycopg
 
         with patch("ops.postgres_core.transfer.add_telemetry_columns"):
             schema, scope = self.import_core(self.template)
+        with self.pg.transaction():
+            self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")
+            with self.assertRaisesRegex(ValueError, "telemetry migration"):
+                _validate_postgres_telemetry(self.pg, schema)
         with self.assertRaises(psycopg.errors.InsufficientPrivilege), self.pg.transaction():
             self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")
             migrate_submission_telemetry(self.pg, schema)
@@ -129,7 +161,15 @@ class PostgresTelemetryTests(unittest.TestCase):
         with closing(sqlite3.connect(legacy)) as sl:
             read_schema(sl)
             self.assertNotIn("token_usage", [r[1] for r in sl.execute("PRAGMA table_info(submissions)")])
+        with self.pg.transaction():
+            add_telemetry_columns(self.pg, schema)
+            with self.assertRaisesRegex(ValueError, f"{scope}\\.goldbach_leases.*telemetry migration"):
+                _validate_postgres_telemetry(self.pg, schema)
+            raise psycopg.Rollback()
         migrate_submission_telemetry(self.pg, schema)
+        with self.pg.transaction():
+            self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")
+            _validate_postgres_telemetry(self.pg, schema)
         self.web_telemetry(schema, scope, (None, None, None))
         expected = ("medium", 2**42, 0)
         self.write_telemetry(schema, expected)
