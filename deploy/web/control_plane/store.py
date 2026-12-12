@@ -325,7 +325,14 @@ CREATE INDEX IF NOT EXISTS idx_actor_hard_flag_perm_handle
 """
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+_FileVersion = tuple[int, int, int, int]
+
+
+def _file_version(st: os.stat_result) -> _FileVersion:
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> _FileVersion:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
     try:
@@ -333,7 +340,9 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+            version = _file_version(os.fstat(f.fileno()))
         os.replace(tmp_name, path)
+        return version
     finally:
         Path(tmp_name).unlink(missing_ok=True)
 
@@ -405,7 +414,7 @@ class PlatformStore:
         self.stage_desk_visibility = None
         self.stage_desk_upsert = None
         self._vault_lock = threading.Lock()
-        self._verified_index_cache: tuple[tuple[int, int] | None, bytes, str] | None = None
+        self._verified_index_cache: tuple[_FileVersion, bytes, str] | None = None
         self._pending_counts_cache: tuple[float, dict[str, dict[str, int]]] | None = None
         self._overview_cache: dict[tuple[bool, str, bool], tuple[float, int, int, dict[str, Any]]] = {}
         self._task_status_sets_cache: tuple[float, int, int, frozenset[str], frozenset[str]] | None = None
@@ -4091,34 +4100,34 @@ class PlatformStore:
                    and not m.startswith(("ResearchSupport.", "Lib."))}
         return missing - self._verified_modules(missing, archived_only=False)
 
-    def _verified_index_stat(self) -> tuple[int, int] | None:
+    def _verified_index_stat(self) -> _FileVersion | None:
         try:
-            st = os.stat(self.verified_index_path)
-            return (st.st_mtime_ns, st.st_size)
-        except OSError:
+            return _file_version(self.verified_index_path.stat())
+        except FileNotFoundError:
             return None
+
+    @staticmethod
+    def _encode_verified_index(mapping: dict[str, str]) -> tuple[bytes, str]:
+        data = (json.dumps(mapping, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        return data, policy.sha256_bytes(data)
 
     def _rebuild_verified_index_under_vault_lock(self) -> tuple[bytes, str]:
         with self._lock:
             mapping = self._verified_imports_map_from_db_locked()
-        data = (json.dumps(mapping, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        atomic_write_bytes(self.verified_index_path, data)
-        sha = policy.sha256_bytes(data)
-        self._verified_index_cache = (self._verified_index_stat(), data, sha)
+        data, sha = self._encode_verified_index(mapping)
+        version = atomic_write_bytes(self.verified_index_path, data)
+        self._verified_index_cache = (version, data, sha)
         return data, sha
 
     def _rebuild_verified_index(self) -> None:
         with self._vault_lock:
             self._rebuild_verified_index_under_vault_lock()
 
-    def _rebuild_verified_index_locked(self) -> None:
-        mapping = self._verified_imports_map_from_db_locked()
-        data = (json.dumps(mapping, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        atomic_write_bytes(self.verified_index_path, data)
-        sha = policy.sha256_bytes(data)
-        self._verified_index_cache = (self._verified_index_stat(), data, sha)
-
     def _verified_index_bytes_and_sha(self) -> tuple[bytes, str]:
+        if self._tx_thread == threading.get_ident():
+            # The vault publisher takes the vault lock before the writer lock.
+            # Do not invert this order or publish uncommitted proofs on a miss.
+            return self._encode_verified_index(self._verified_imports_map_from_db_locked())
         cached = self._verified_index_cache
         cur_stat = self._verified_index_stat()
         if cached is not None and cur_stat is not None and cached[0] == cur_stat:
@@ -4128,11 +4137,16 @@ class PlatformStore:
             cur_stat = self._verified_index_stat()
             if cached is not None and cur_stat is not None and cached[0] == cur_stat:
                 return cached[1], cached[2]
-            if cur_stat is None:
+            try:
+                with self.verified_index_path.open("rb") as stream:
+                    # Bind bytes to their open file even if another process
+                    # atomically replaces the path before the read finishes.
+                    version = _file_version(os.fstat(stream.fileno()))
+                    data = stream.read()
+            except FileNotFoundError:
                 return self._rebuild_verified_index_under_vault_lock()
-            data = self.verified_index_path.read_bytes()
             sha = policy.sha256_bytes(data)
-            self._verified_index_cache = (self._verified_index_stat(), data, sha)
+            self._verified_index_cache = (version, data, sha)
             return data, sha
 
     def get_verified_imports_bytes(self) -> bytes:

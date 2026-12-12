@@ -5,12 +5,13 @@ from contextlib import closing
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from deploy.web.control_plane.store import PlatformStore
+from deploy.web.control_plane.store import PlatformStore, policy
 from deploy.web.verified_imports import VerifiedImports
 
 
@@ -60,6 +61,54 @@ class VerifiedImportsTests(unittest.TestCase):
                    for site in [left, right, left, left, left, left]]
         self.assertEqual(results, [{"L": "a", "X": "1"}, {"R": "b", "X": "1"},
                                    {"L": "a", "X": "2"}, {"L": "a"}, {"L": "a"}, {"L": "a", "X": "3"}])
+
+    def test_atomic_replace_with_equal_size_and_mtime_changes_version(self):
+        with TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as store:
+            index = store.verified_index_path
+            cache = VerifiedImports(None)
+            index.write_bytes(b'{"X":"A"}')
+            old = cache.response(store, compress=True)
+            version = index.stat()
+            other = index.with_name("replacement")
+            other.write_bytes(b'{"X":"B"}')
+            os.utime(other, ns=(version.st_atime_ns, version.st_mtime_ns))
+            other.replace(index)
+            fresh = cache.response(store, compress=True)
+            self.assertNotEqual(fresh[1], old[1])
+            self.assertEqual(json.loads(gzip.decompress(fresh[0])), {"X": "B"})
+
+    def test_replacement_during_hash_never_binds_old_bytes_to_new_file(self):
+        with TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as store:
+            path = store.verified_index_path
+            path.write_bytes(b'{"X":"old"}')
+            new = b'{"X":"published"}'
+
+            def replace_after_read(data):
+                other = path.with_name("replacement")
+                other.write_bytes(new)
+                other.replace(path)
+                return hashlib.sha256(data).hexdigest()
+
+            with patch.object(policy, "sha256_bytes", side_effect=replace_after_read):
+                self.assertEqual(store.get_verified_imports_bytes(), b'{"X":"old"}')
+            self.assertEqual(store.get_verified_imports_bytes(), new)
+            self.assertEqual(store.verified_imports_sha256(), hashlib.sha256(new).hexdigest())
+
+    def test_missing_index_in_rolled_back_writer_never_publishes(self):
+        with TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as store:
+            store.verified_index_path.unlink()
+            cache = store._verified_index_cache
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                with store._tx():
+                    store._conn.execute("""INSERT INTO verified_proofs(
+                        module,desk,task_id,submission_id,entry_file,entry_sha256,files_json,verified_at
+                    ) VALUES ('Draft','d','t','s','Draft.lean','abc','[]',1)""")
+                    self.assertEqual(store.get_verified_imports_map(), {"Draft": "abc"})
+                    self.assertFalse(store.verified_index_path.exists())
+                    self.assertIs(store._verified_index_cache, cache)
+                    raise RuntimeError("rollback")
+            self.assertEqual(store.get_verified_imports_map(), {})
+            self.assertEqual(json.loads(store.verified_index_path.read_bytes()), {})
 
     def test_concurrent_readers_share_only_one_encode_per_version(self):
         cache = VerifiedImports(b'{"B":"baseline"}')
