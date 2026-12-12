@@ -149,6 +149,28 @@ def verify_binding_files(state, doc):
     return root, identity
 
 
+_TELEMETRY_COLUMNS = frozenset({'reasoning_effort', 'token_usage', 'task_time_ms'})
+
+
+def _validate_postgres_telemetry(pg, schema):
+    scope = 'scope_' + schema.removeprefix('core_')
+    for namespace, table in (
+        (schema, 'submissions'),
+        (schema, 'goldbach_leases'),
+        (scope, 'goldbach_leases'),
+    ):
+        cols = {
+            row[0]
+            for row in pg.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema=%s AND table_name=%s",
+                (namespace, table),
+            )
+        }
+        if not _TELEMETRY_COLUMNS <= cols:
+            raise ValueError(f'PostgreSQL {namespace}.{table} requires the submission telemetry migration')
+
+
 def validate_work(state, doc, root):
     if __package__:
         from deploy.web.desk.three_db_lifecycle import Lifecycle, _connect
@@ -169,6 +191,7 @@ def validate_work(state, doc, root):
                     (db.schema, db.schema)).fetchone()
                 if invalid or lifecycle._identity(db) != lifecycle._workspace:
                     raise ValueError('PostgreSQL core constraints, indexes or workspace failed validation')
+                _validate_postgres_telemetry(db.pg, db.schema)
                 continue
             if (db.execute('PRAGMA quick_check').fetchone()[0] != 'ok'
                     or db.execute('PRAGMA foreign_key_check').fetchone() is not None):

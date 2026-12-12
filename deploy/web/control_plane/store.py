@@ -432,6 +432,18 @@ class PlatformStore:
                     else:
                         ensure_submission_telemetry_columns(self._conn, "submissions")
                         ensure_submission_telemetry_columns(self._conn, "goldbach_leases")
+                        if hasattr(self._conn, "pg"):
+                            scope = "scope_" + self._conn.schema.removeprefix("core_")
+                            scope_cols = {
+                                row[0]
+                                for row in self._conn.pg.execute(
+                                    "SELECT column_name FROM information_schema.columns "
+                                    "WHERE table_schema=%s AND table_name='goldbach_leases'",
+                                    (scope,),
+                                )
+                            }
+                            if not {"reasoning_effort", "token_usage", "task_time_ms"} <= scope_cols:
+                                raise RuntimeError("PostgreSQL core requires the submission telemetry migration")
                     self._migrate_token_scopes_locked()
                 self._rebuild_verified_index()
             except BaseException:
