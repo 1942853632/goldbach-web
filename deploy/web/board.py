@@ -159,6 +159,17 @@ class BoardCache:
     def invalidate(self, desk, *, verdicts=False, desks=None, soft=False):
         with self.graph_lock:
             self.global_graph = None
+        self._invalidate_views(desk, verdicts=verdicts, desks=desks, soft=soft)
+
+    def invalidate_rejection(self, desk, desks):
+        """An additional rejection changes this desk's history, never its dependency graph."""
+        if desks.get(desk.slug) is not desk:
+            # Publication may have replaced the desk while the callback committed.
+            self.invalidate(desk, verdicts=True, desks=desks, soft=True)
+            return
+        self._invalidate_views(desk, verdicts=True, desks=None, soft=True)
+
+    def _invalidate_views(self, desk, *, verdicts, desks, soft):
         with self.refresh_lock:
             self.resolved_cache.pop(desk, None)
             self.refuted_cache.pop(desk, None)

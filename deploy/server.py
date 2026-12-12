@@ -509,6 +509,7 @@ research_status = lambda desk=DESK, *, compact=False, board=False, index=False: 
 invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False: BOARD_CACHE.invalidate(
     desk, verdicts=verdicts, desks=DESKS, soft=soft
 )
+invalidate_rejection = lambda desk: BOARD_CACHE.invalidate_rejection(desk, DESKS)
 desk_claim_counts = lambda desk: _board.desk_claim_counts(BOARD_CACHE, desk)
 board_snapshot_bundle = lambda desk: _board.board_snapshot_bundle(_APP, desk)
 board_snapshot = lambda desk: _board.board_snapshot(_APP, desk)

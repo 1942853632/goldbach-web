@@ -334,12 +334,16 @@ def _invalidate_desk_cache(
     verdicts: bool = False,
     soft: bool = False,
     trigger_refresh: bool = False,
+    rejection: bool = False,
 ) -> None:
     """Invalidate a desk's board cache, tolerating legacy test mocks without a `soft` kwarg."""
     snapshots = getattr(getattr(app, "BOARD_CACHE", None), "snapshots", None)
     warm = trigger_refresh and isinstance(snapshots, dict) and desk_obj in snapshots
     inv = getattr(app, "invalidate_desk_cache", None)
-    if callable(inv):
+    local = getattr(app, "invalidate_rejection", None) if rejection else None
+    if callable(local):
+        local(desk_obj)
+    elif callable(inv):
         if soft:
             try:
                 inv(desk_obj, verdicts=verdicts, soft=True)
@@ -1036,7 +1040,10 @@ def _apply_bound_job(app, store, job_id, outcome, result=None):
     # while evicting the verdict index for actual verdicts. Visibility changes still
     # call invalidate_desk_views and must evict the snapshot immediately.
     lease_only = outcome in ("cancelled", "error")
-    _invalidate_desk_cache(app, desk, verdicts=not lease_only, soft=True, trigger_refresh=True)
+    # Bound rejections only finish an undecided lease. They do not settle a
+    # task, revoke a prior acceptance, or alter any cross-desk prerequisites.
+    _invalidate_desk_cache(app, desk, verdicts=not lease_only, soft=True, trigger_refresh=True,
+                           rejection=outcome == "rejected")
     return True
 
 
@@ -1406,7 +1413,10 @@ def sync_rejected_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                 )
                 updated_lease = cur.rowcount > 0
         if inserted_verdict or updated_lease:
-            _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=True)
+            # Native three-database jobs have no Desk lease above. Leave legacy
+            # callbacks on the broad path because they can overwrite a verdict.
+            _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=True,
+                                   rejection=service is not None and inserted_verdict)
         if service is not None and verdict:
             _ack_job(store, job_id, "rejected")
         return inserted_verdict or updated_lease
