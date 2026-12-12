@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 from threading import Lock
+from types import MappingProxyType
 
 from .core_pool import SessionPool
 
@@ -80,26 +81,66 @@ def close_pools(*, expected=None):
 
 
 class Record(tuple):
+    """Tuple values with shared column metadata, also addressable by name."""
+
+    __slots__ = ()
+
     def __new__(cls, values, names):
-        row = super().__new__(cls, values)
-        row.names = names
-        return row
+        return tuple.__new__(_record_type(tuple(names)), values)
 
     def keys(self):
         return self.names
 
     def __getitem__(self, key):
         if isinstance(key, str):
+            try:
+                return tuple.__getitem__(self, self._indices[key])
+            except (KeyError, TypeError):
+                pass
+            # Preserve tuple.index's ValueError and support unhashable str subclasses.
             key = self.names.index(key)
-        return super().__getitem__(key)
+        return tuple.__getitem__(self, key)
+
+
+@lru_cache(maxsize=128)
+def _record_type(columns):
+    # Share just the ordered column names and lookup map. Keeping these on
+    # the type avoids a per-row __dict__ on large catalogue reads.
+    indices = {}
+    for i, name in enumerate(columns):
+        indices.setdefault(name, i)  # As with tuple.index, the first duplicate wins.
+
+    class Row(Record):
+        __slots__ = ()
+        __new__ = tuple.__new__
+        names = columns
+        _indices = MappingProxyType(indices)
+
+    return Row
 
 
 def records(cursor):
-    names = tuple(c.name for c in cursor.description) if cursor.description else ()
+    # Only names and type OIDs are needed. cursor.description also builds
+    # Column objects and resolves type metadata for every field.
+    result = cursor.pgresult
+    if result is None or not result.nfields:
+        return _record_type(())
+    encoding = cursor.connection.info.encoding
+    fields = range(result.nfields)
+    names = tuple(name.decode(encoding) if (name := result.fname(i)) else f"column_{i + 1}" for i in fields)
+    row = _record_type(names)
+    numeric_oid = cursor.adapters.types.get_oid("numeric")
+    numeric = tuple(i for i in fields if result.ftype(i) == numeric_oid)
+    if not numeric:
+        return row
 
     def make_row(values):
-        return Record(tuple((int(v) if v == v.to_integral_value() else float(v))
-                            if isinstance(v, Decimal) else v for v in values), names)
+        values = list(values)
+        for i in numeric:
+            v = values[i]
+            if isinstance(v, Decimal):
+                values[i] = int(v) if v == v.to_integral_value() else float(v)
+        return row(values)
     return make_row
 
 
