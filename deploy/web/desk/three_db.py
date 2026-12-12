@@ -388,7 +388,7 @@ def transaction(lifecycle, desk, *, write=False):
     path, _ = _paths(lifecycle.core_path.parent)
     from ..core_postgres import connect
     from .postgres_scope import PostgresDesk
-    pg = connect(path, read_only=not write)
+    pg = connect(path, read_only=not write, pooled=True)
     with closing(pg or sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)) as db:
         if lifecycle._identity(db) != lifecycle._workspace:
             raise LifecycleError('工作副本批次不匹配')

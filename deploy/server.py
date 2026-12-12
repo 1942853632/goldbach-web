@@ -49,6 +49,7 @@ def _gzip_task_listing(body):
 
 try:
     from .web import (
+        core_postgres as _core_postgres,
         analytics as _analytics,
         board as _board,
         community as _community,
@@ -67,6 +68,7 @@ try:
     )
 except ImportError:
     from web import (
+        core_postgres as _core_postgres,
         analytics as _analytics,
         board as _board,
         community as _community,
@@ -287,6 +289,8 @@ def stop_background_threads(timeout=2.0, *, close_analytics=True):
         CONTROL_PLANE.close()
     except Exception:
         pass
+    finally:
+        _core_postgres.close_pools()
 
 ASSET_VERSIONS = _storage.build_asset_versions(ROOT)
 asset_version = lambda name: _storage.asset_version(ROOT, name)
