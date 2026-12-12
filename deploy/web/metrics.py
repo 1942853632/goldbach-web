@@ -93,6 +93,7 @@ class Metrics:
         self._by_method = dict.fromkeys(self.METHODS + ("OTHER",), 0)
         self._by_endpoint = dict.fromkeys(self.ENDPOINTS + ("other",), 0)
         self._by_route_group = dict.fromkeys(self.ROUTE_GROUPS, 0)
+        self._route_errors = {g: dict.fromkeys(("4xx", "429", "5xx"), 0) for g in self.ROUTE_GROUPS}
         # Never index by URLs, query parameters, IDs or handles. Keep just one
         # histogram per fixed group and derive the global totals on scrape.
         self._labels = tuple(label for label, _ in self.LATENCY_BOUNDS) + (">1000",)
@@ -137,6 +138,10 @@ class Metrics:
                 self._by_method[name] += 1
                 self._by_endpoint[endpoint] += 1
                 self._by_route_group[group] += 1
+                if klass in ("4xx", "5xx"):
+                    self._route_errors[group][klass] += 1
+                    if status == "429":
+                        self._route_errors[group]["429"] += 1
                 if bucket is not None:
                     self._buckets[group][bucket] += 1
                     self._elapsed[group] += lat_val
@@ -156,6 +161,7 @@ class Metrics:
             by_method, by_endpoint = dict(self._by_method), dict(self._by_endpoint)
             by_route_group = dict(self._by_route_group)
             buckets = {g: row.copy() for g, row in self._buckets.items() if by_route_group[g]}
+            route_errors = {g: self._route_errors[g].copy() for g in buckets}
             elapsed = self._elapsed.copy()
         total_buckets = {k: sum(row[k] for row in buckets.values()) for k in self._labels}
         latency = _latency_summary(total_buckets, sum(elapsed.values()))
@@ -172,6 +178,7 @@ class Metrics:
                 "by_method": by_method,
                 "by_endpoint": by_endpoint,
                 "by_route_group": by_route_group,
+                "errors_by_route_group": route_errors,
             },
             "latency_ms": latency,
             "errors": {

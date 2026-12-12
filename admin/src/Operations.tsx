@@ -14,7 +14,7 @@ export type Health = {
 }
 type Metrics = {
   started_at: number; uptime_seconds: number
-  requests: {total: number; by_class: Counts; by_status: Counts; by_route_group: Counts}
+  requests: {total: number; by_class: Counts; by_status: Counts; by_route_group: Counts; errors_by_route_group?: Record<string, Counts>}
   latency_ms: Latency & {by_route_group?: Record<string, Latency>}
   errors: {client: number; server: number; total: number}
   db: {sqlite_errors: number; postgres_pool?: Counts}
@@ -47,20 +47,27 @@ const routeLabels:Record<string,string> = {
   console:'管理控制台', control_plane:'控制平面', ci_callback:'CI 回调', html:'网页', static:'静态文件',
   platform:'站点服务', graph:'依赖图', verdict:'裁决', ops:'运维', internal:'内部请求', other:'其他',
 }
-function RouteTimes({groups}: {groups: Record<string, Latency>}) {
-  const rows = Object.entries(groups).filter(([,v])=>v.count)
+function RouteTimes({groups,errors}: {groups: Record<string, Latency>; errors?: Record<string, Counts>}) {
+  const rows = Object.entries(groups).filter(([key,v])=>v.count || errors?.[key]?.['4xx'] || errors?.[key]?.['5xx'])
     .sort(([,a],[,b])=>b.sum_ms-a.sum_ms)
   if (!rows.length) return null
   return <section className="panel">
     <div className="panel-head"><h2>各类请求耗时</h2><small className="muted">进程启动以来，按累计耗时排序</small></div>
     <div className="table-wrap"><table aria-label="各类请求耗时">
-      <thead><tr><th>请求类型</th><th>采样数</th><th>平均耗时</th><th>超过 200 ms</th><th>超过 1 秒</th><th>累计耗时</th></tr></thead>
+      <thead><tr><th>请求类型</th><th>采样数</th><th>平均耗时</th><th>超过 200 ms</th><th>超过 1 秒</th><th>累计耗时</th>
+        {errors && <><th>4xx</th><th>其中 429</th><th>5xx</th></>}
+      </tr></thead>
       <tbody>{rows.map(([group, row])=>{
         const long = row.buckets['>1000'] || 0
+        const err = errors?.[group]
         return <tr key={group}>
-          <td>{routeLabels[group] || group}</td><td>{num(row.count)}</td><td>{num(row.avg_ms)} ms</td>
+          <td>{routeLabels[group] || group}</td><td>{num(row.count)}</td><td>{row.count ? num(row.avg_ms)+' ms' : '—'}</td>
           <td>{percent((row.buckets['<=1000'] || 0)+long,row.count)}</td>
-          <td>{num(long)} 次</td><td>{num(row.sum_ms/1000)} s</td>
+          <td>{row.count ? num(long)+' 次' : '—'}</td><td>{row.count ? num(row.sum_ms/1000)+' s' : '—'}</td>
+          {errors && <>
+            <td>{err ? num(err['4xx']) : '—'}</td><td>{err ? num(err['429']) : '—'}</td>
+            <td>{err ? err['5xx'] ? <Badge tone="red">{num(err['5xx'])}</Badge> : '0' : '—'}</td>
+          </>}
         </tr>
       })}</tbody>
     </table></div>
@@ -73,6 +80,29 @@ function Bars({title, data, total, unit='次'}: {title:string; data:Counts; tota
         <div><i className={'op-k'+key} style={{width: (total ? n*100/total : 0)+'%'}}/></div>
         <b>{num(n)}</b><span className="muted">{percent(n,total)}</span>
       </div>)}</div>
+  </section>
+}
+
+function SnapshotTimes({cache: c}: {cache: Counts}) {
+  if (c.snapshot_foreground_builds == null) return null
+  const fg = c.snapshot_foreground_builds
+  const rows = [
+    {name:'前台请求', n:fg, slot:c.snapshot_foreground_slot_ms, build:c.snapshot_foreground_build_ms},
+    {name:'后台预热', n:c.snapshot_builds-fg, slot:c.snapshot_slot_ms-c.snapshot_foreground_slot_ms,
+      build:c.snapshot_build_ms-c.snapshot_foreground_build_ms},
+  ]
+  return <section className="panel">
+    <div className="panel-head"><h2>研究桌快照</h2>
+      <small className="muted">命中 {num(c.snapshot_hits)} 次，其中 {num(c.snapshot_stale_hits)} 次使用待更新快照</small>
+    </div>
+    <div className="table-wrap"><table aria-label="研究桌快照">
+      <thead><tr><th>构建来源</th><th>构建次数</th><th>平均构建耗时</th><th>累计等待构建槽</th><th>累计构建耗时</th></tr></thead>
+      <tbody>{rows.map(r=><tr key={r.name}>
+        <td>{r.name}</td><td>{num(r.n)}</td><td>{r.n ? num(r.build/r.n)+' ms' : '—'}</td>
+        <td>{num(r.slot/1000)} s</td><td>{num(r.build/1000)} s</td>
+      </tr>)}</tbody>
+    </table></div>
+    <div className="padded muted">前台等待桌锁共 {num(c.snapshot_lock_ms/1000)} s，后台排队共 {num(c.snapshot_background_wait_ms/1000)} s，跳过重复构建 {num(c.snapshot_refresh_skips)} 次。</div>
   </section>
 }
 
@@ -109,6 +139,7 @@ export function Runtime({health}: {health: ReturnType<typeof useQuery<Health>>})
       {m && <Info title="数据与缓存" tag={<Database size={18}/>} items={[
         ['核心数据库',h?.core_database],['SQLite 异常',num(m.db.sqlite_errors)],
         ['PostgreSQL 连接池',pool ? num(pool.busy)+' 忙碌 / '+num(pool.limit)+' 上限' : '未报告'],
+        ['连接池等待',pool ? num(pool.wait_ms)+' ms · 超时 '+num(pool.timeouts)+' 次' : '—'],
         ['快照命中率',cache ? percent(cache.snapshot_hits,cache.snapshot_hits+cache.snapshot_misses) : '—'],
         ['快照构建',cache ? num(cache.snapshot_builds)+' 次' : '—'],
         ['限流模式',rate?.mode],['限流次数',rate ? num(rate.limited_total) : '—'],['认证失败',rate ? num(rate.auth_failures) : '—'],
@@ -117,7 +148,8 @@ export function Runtime({health}: {health: ReturnType<typeof useQuery<Health>>})
       {m && <><Bars title="HTTP 响应状态" data={m.requests.by_class} total={m.requests.total}/>
         <Bars title="响应时间分布" data={m.latency_ms.buckets} total={m.latency_ms.count}/></>}
     </div>
-    {m?.latency_ms.by_route_group && <RouteTimes groups={m.latency_ms.by_route_group}/>}
+    {m?.latency_ms.by_route_group && <RouteTimes groups={m.latency_ms.by_route_group} errors={m.requests.errors_by_route_group}/>}
+    {cache && <SnapshotTimes cache={cache}/>}
     {m && <section className="panel padded"><Details title="完整进程指标" value={m}/></section>}
     <Tools/>
   </div>

@@ -16,6 +16,26 @@ from web import logging_util, metrics as metrics_mod, storage
 
 
 class TelemetryAndLoggingV2Tests(unittest.TestCase):
+    def test_http_errors_use_fixed_route_labels_even_without_latency(self):
+        m = metrics_mod.Metrics()
+        m.record("POST", "/api/desk/heartbeat?token=private", 429, 11)
+        m.record("GET", "/api/desk/expired", "410", None)
+        m.record("POST", "/api/v1/ci-v4/events", 503, 22)
+        m.record("GET", "/api/metrics", 500, 1)
+        m.record("GET", "/api/tasks?desk=private", 200, 0)
+        m.record("GET", "/api/v1/submissions/private", 404, float("nan"))
+        snap = m.snapshot()
+        rows = snap["requests"]["errors_by_route_group"]
+        self.assertEqual(rows["desk_write"], {"4xx": 2, "429": 1, "5xx": 0})
+        self.assertEqual(rows["tasks"], {"4xx": 0, "429": 0, "5xx": 0})
+        self.assertEqual(rows["ci_callback"]["5xx"], 1)
+        self.assertEqual(rows["control_plane"]["4xx"], 1)
+        self.assertEqual(snap["errors"], {"client": 3, "server": 1, "total": 4})
+        self.assertNotIn("private", json.dumps(snap))
+        self.assertEqual(sum(r["429"] for r in rows.values()), snap["requests"]["by_status"]["429"])
+        rows["desk_write"].clear()
+        self.assertEqual(m.snapshot()["requests"]["errors_by_route_group"]["desk_write"]["4xx"], 2)
+
     def test_group_latency_has_bounded_keys_and_raw_bucket_counts(self):
         m = metrics_mod.Metrics()
         m.record("GET", "/api/metrics", 200, 900)

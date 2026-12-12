@@ -109,6 +109,11 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       const times = page.getByRole('table',{name:'各类请求耗时'})
       await times.getByRole('cell',{name:'管理控制台'}).waitFor()
       await times.getByRole('cell',{name:'控制平面'}).waitFor()
+      await times.getByRole('columnheader',{name:'其中 429'}).waitFor()
+      await times.getByRole('columnheader',{name:'5xx'}).waitFor()
+      const snapshots = page.getByRole('table',{name:'研究桌快照'})
+      await snapshots.getByRole('cell',{name:'前台请求'}).waitFor()
+      await snapshots.getByRole('cell',{name:'后台预热'}).waitFor()
       assert.equal(requests.slice(before).filter(p=>p==='/health').length,1)
       const refresh = requests.length
       await Promise.all([
