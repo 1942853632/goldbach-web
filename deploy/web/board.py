@@ -65,6 +65,9 @@ class BoardCache:
         # Single-process CPython shares one GIL; running two full-board builds concurrently
         # doubles wall-clock build time and starves light HTTP endpoints (/health, webhooks).
         self.status_build = BoundedSemaphore(1)
+        # Only one prewarm can queue for the shared build slot. Other background
+        # threads wait here without taking their desk lock away from a cold GET.
+        self.background_build = Lock()
         self.snapshots = {}
         self.locks = {}
         self.gen = {}
@@ -90,6 +93,7 @@ class BoardCache:
         self.global_graph = None
         self.graph_lock = Lock()
         self.snapshot_hits = 0
+        self.snapshot_stale_hits = 0
         self.snapshot_misses = 0
         self.snapshot_recheck_hits = 0
         self.snapshot_refresh_skips = 0
@@ -98,23 +102,33 @@ class BoardCache:
         self.snapshot_slot_ms = 0
         self.snapshot_build_ms = 0
         self.snapshot_builds = 0
+        self.snapshot_foreground_builds = 0
+        self.snapshot_foreground_slot_ms = 0
+        self.snapshot_foreground_build_ms = 0
+        self.snapshot_background_wait_ms = 0
         self.claim_counts_hits = 0
         self.claim_counts_misses = 0
 
     def cache_stats(self):
-        return {
-            "snapshot_hits": self.snapshot_hits,
-            "snapshot_misses": self.snapshot_misses,
-            "snapshot_recheck_hits": self.snapshot_recheck_hits,
-            "snapshot_refresh_skips": self.snapshot_refresh_skips,
-            "snapshot_refresh_coalesced": self.snapshot_refresh_coalesced,
-            "snapshot_lock_ms": self.snapshot_lock_ms,
-            "snapshot_slot_ms": self.snapshot_slot_ms,
-            "snapshot_build_ms": self.snapshot_build_ms,
-            "snapshot_builds": self.snapshot_builds,
-            "claim_counts_hits": self.claim_counts_hits,
-            "claim_counts_misses": self.claim_counts_misses,
-        }
+        with self.refresh_lock:
+            return {
+                "snapshot_hits": self.snapshot_hits,
+                "snapshot_stale_hits": self.snapshot_stale_hits,
+                "snapshot_misses": self.snapshot_misses,
+                "snapshot_recheck_hits": self.snapshot_recheck_hits,
+                "snapshot_refresh_skips": self.snapshot_refresh_skips,
+                "snapshot_refresh_coalesced": self.snapshot_refresh_coalesced,
+                "snapshot_lock_ms": self.snapshot_lock_ms,
+                "snapshot_slot_ms": self.snapshot_slot_ms,
+                "snapshot_build_ms": self.snapshot_build_ms,
+                "snapshot_builds": self.snapshot_builds,
+                "snapshot_foreground_builds": self.snapshot_foreground_builds,
+                "snapshot_foreground_slot_ms": self.snapshot_foreground_slot_ms,
+                "snapshot_foreground_build_ms": self.snapshot_foreground_build_ms,
+                "snapshot_background_wait_ms": self.snapshot_background_wait_ms,
+                "claim_counts_hits": self.claim_counts_hits,
+                "claim_counts_misses": self.claim_counts_misses,
+            }
 
     def _lock_for(self, locks, desk):
         with self.refresh_lock:
@@ -983,13 +997,13 @@ def _snapshot_view(meta, key, build, *args):
     return meta[key]
 
 
-def _build_snapshot(app, desk):
+def _build_snapshot(app, desk, *, background=False):
     """Build once under the desk lock, then publish against the generation actually read."""
     cache = app.BOARD_CACHE
     queued = time.monotonic()
     with cache.status_build:
         started = time.monotonic()
-        cache.snapshot_slot_ms += round((started - queued) * 1000)
+        slot_ms = round((started - queued) * 1000)
         # Events arriving while another desk owns the slot precede our read.
         # They must not force our complete, up-to-date build to be repeated.
         with cache.refresh_lock:
@@ -1001,9 +1015,15 @@ def _build_snapshot(app, desk):
         finally:
             finished = time.monotonic()
             duration = max(0.0, finished - started)
-            cache.snapshot_build_ms += round(duration * 1000)
-            cache.snapshot_builds += 1
+            build_ms = round(duration * 1000)
             with cache.refresh_lock:
+                cache.snapshot_slot_ms += slot_ms
+                cache.snapshot_build_ms += build_ms
+                cache.snapshot_builds += 1
+                if not background:
+                    cache.snapshot_foreground_slot_ms += slot_ms
+                    cache.snapshot_foreground_build_ms += build_ms
+                    cache.snapshot_foreground_builds += 1
                 cache.last_build_duration_s[desk] = duration
                 cache.last_refresh_finished[desk] = finished
 
@@ -1025,17 +1045,20 @@ def _build_snapshot(app, desk):
     return data, meta
 
 
-def rebuild_snapshot(app, desk, *, if_stale=False):
+def rebuild_snapshot(app, desk, *, if_stale=False, background=False):
     cache = app.BOARD_CACHE
+    queued = time.monotonic()
     with cache.desk_lock(desk):
-        if if_stale:
-            # A foreground reader may already have rebuilt while the worker waited.
-            with cache.refresh_lock:
+        with cache.refresh_lock:
+            if not background:
+                cache.snapshot_lock_ms += round((time.monotonic() - queued) * 1000)
+            if if_stale:
+                # A reader may already have rebuilt while another thread waited.
                 entry = cache.snapshots.get(desk)
                 if entry and entry[0] > time.monotonic():
                     cache.snapshot_refresh_skips += 1
                     return entry[1], entry[2]
-        return _build_snapshot(app, desk)
+        return _build_snapshot(app, desk, background=background)
 
 
 def _refresh_cooldown_delay(cache, desk):
@@ -1072,9 +1095,12 @@ def trigger_background_refresh(app, desk):
                     with cache.refresh_lock:
                         cache.snapshot_refresh_coalesced += 1
                     time.sleep(delay)
-                with cache.refresh_lock:
-                    start_gen = cache.gen.get(desk, 0)
-                rebuild_snapshot(app, desk, if_stale=True)
+                queued = time.monotonic()
+                with cache.background_build:
+                    with cache.refresh_lock:
+                        cache.snapshot_background_wait_ms += round((time.monotonic() - queued) * 1000)
+                        start_gen = cache.gen.get(desk, 0)
+                    rebuild_snapshot(app, desk, if_stale=True, background=True)
                 with cache.refresh_lock:
                     if cache.gen.get(desk, 0) == start_gen:
                         break
@@ -1093,13 +1119,22 @@ def trigger_background_refresh(app, desk):
             cache.refreshing.discard(desk)
 
 
-def _cached_snapshot(app, desk, now):
+def _cached_snapshot(app, desk, now, *, queued=None):
     cache = app.BOARD_CACHE
-    entry = cache.snapshots.get(desk)
-    if not entry or now - entry[0] > SNAPSHOT_STALE_MAX:
-        return None
-    expires, data, meta = entry
-    cache.snapshot_hits += 1
+    with cache.refresh_lock:
+        if queued is not None:
+            cache.snapshot_lock_ms += round((now - queued) * 1000)
+        entry = cache.snapshots.get(desk)
+        if not entry or now - entry[0] > SNAPSHOT_STALE_MAX:
+            if queued is not None:
+                cache.snapshot_misses += 1
+            return None
+        expires, data, meta = entry
+        cache.snapshot_hits += 1
+        if queued is not None:
+            cache.snapshot_recheck_hits += 1
+        if expires <= now:
+            cache.snapshot_stale_hits += 1
     if expires <= now:
         trigger_background_refresh(app, desk)
     return data, meta
@@ -1112,14 +1147,10 @@ def board_snapshot_bundle(app, desk):
         return cached
     queued = time.monotonic()
     with cache.desk_lock(desk):
-        now = time.monotonic()
-        cache.snapshot_lock_ms += round((now - queued) * 1000)
         # Reuse a soft-expired result too, so queued readers do not all rebuild.
-        cached = _cached_snapshot(app, desk, now)
+        cached = _cached_snapshot(app, desk, time.monotonic(), queued=queued)
         if cached:
-            cache.snapshot_recheck_hits += 1
             return cached
-        cache.snapshot_misses += 1
         return _build_snapshot(app, desk)
 
 

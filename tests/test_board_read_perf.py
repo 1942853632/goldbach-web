@@ -48,6 +48,54 @@ class BoardCacheTests(unittest.TestCase):
         self.cache = board.BoardCache()
         self.desk = ReadDesk()
 
+    def test_cold_get_can_beat_a_queued_prewarm_of_its_own_desk(self):
+        cache, desk = self.cache, self.desk
+        entered, resume = Event(), Event()
+        app = SimpleNamespace(BOARD_CACHE=cache, research_status=Mock(return_value=snapshot([])))
+
+        @contextmanager
+        def pending():
+            entered.set()
+            self.assertTrue(resume.wait(10))
+            yield
+
+        cache.background_build = pending()
+        with patch.object(board, "Thread") as thread:
+            board.trigger_background_refresh(app, desk)
+        with ThreadPoolExecutor(2) as pool:
+            refresh = pool.submit(thread.call_args.kwargs["target"])
+            try:
+                self.assertTrue(entered.wait(10))
+                self.assertFalse(cache.desk_lock(desk).locked())
+                data, _ = pool.submit(board.board_snapshot_bundle, app, desk).result(10)
+                self.assertIs(data, app.research_status.return_value)
+            finally:
+                resume.set()
+            refresh.result(10)
+        app.research_status.assert_called_once()
+        self.assertNotIn(desk, cache.refreshing)
+        stats = cache.cache_stats()
+        self.assertEqual(stats["snapshot_builds"], 1)
+        self.assertEqual(stats["snapshot_foreground_builds"], 1)
+        self.assertEqual(stats["snapshot_refresh_skips"], 1)
+
+    def test_stale_hit_charges_the_build_only_to_background_work(self):
+        cache, desk = self.cache, self.desk
+        old, fresh = snapshot([]), snapshot([gap("a")])
+        app = SimpleNamespace(BOARD_CACHE=cache, research_status=Mock(return_value=fresh))
+        cache.snapshots[desk] = (time.monotonic() - 1, old, {})
+        with patch.object(board, "Thread") as thread:
+            self.assertIs(board.board_snapshot(app, desk), old)
+        thread.call_args.kwargs["target"]()
+        self.assertIs(board.board_snapshot(app, desk), fresh)
+        stats = cache.cache_stats()
+        self.assertEqual(stats["snapshot_hits"], 2)
+        self.assertEqual(stats["snapshot_stale_hits"], 1)
+        self.assertEqual(stats["snapshot_builds"], 1)
+        self.assertEqual(stats["snapshot_foreground_builds"], 0)
+        self.assertEqual(stats["snapshot_foreground_build_ms"], 0)
+        self.assertEqual(stats["snapshot_foreground_slot_ms"], 0)
+
     def test_invalidated_while_waiting_for_build_slot_still_publishes_new_read(self):
         for read in (board.board_snapshot_bundle, board.rebuild_snapshot):
             cache, desk = board.BoardCache(), self.desk
