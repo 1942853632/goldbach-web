@@ -3,6 +3,7 @@ from functools import lru_cache
 import re
 import sqlite3
 from threading import Lock
+from time import monotonic
 
 from .three_db import DeskConnection, _TABLES, _VIEWS, _physical
 
@@ -37,15 +38,23 @@ class PostgresDesk(DeskConnection):
         with db.pg.cursor() as cursor:
             cursor.execute("SELECT set_config('goldbach.desk',%s,false)", (desk,))
             cursor.execute(f"SET search_path TO {scope}, {db.schema}, pg_catalog")
-            cursor.execute("""SELECT table_name,column_name FROM information_schema.columns
-                              WHERE table_schema=%s ORDER BY table_name,ordinal_position""", (scope,))
-            fields = {}
-            for table, column in cursor:
-                fields.setdefault(table, []).append(column)
-        if set(fields) != _TABLES | _VIEWS:
-            raise ValueError("Incomplete PostgreSQL desk projections")
-        self.model_fields = tuple((k,tuple(v)) for k,v in fields.items())
-        self._fields = {k:[c for c in v if c != "rowid"] for k,v in fields.items()}
+            # A checked-out session is exclusive and bound to a single schema.
+            # Only immutable column names are shared across desks, never query results.
+            cached = db.session.projection if db.session is not None else None
+            if cached is not None and cached[0] > monotonic():
+                self.model_fields = cached[1]
+            else:
+                cursor.execute("""SELECT table_name,column_name FROM information_schema.columns
+                                  WHERE table_schema=%s ORDER BY table_name,ordinal_position""", (scope,))
+                fields = {}
+                for table, column in cursor:
+                    fields.setdefault(table, []).append(column)
+                if set(fields) != _TABLES | _VIEWS:
+                    raise ValueError("Incomplete PostgreSQL desk projections")
+                self.model_fields = tuple((k,tuple(v)) for k,v in fields.items())
+                if db.session is not None:
+                    db.session.projection = (monotonic() + 60, self.model_fields)
+        self._fields = {k:[c for c in v if c != "rowid"] for k,v in self.model_fields}
 
     def _execute(self, cursor, sql, args):
         if sql.lstrip().split(None,1)[0].upper() in ("SELECT","WITH"):
