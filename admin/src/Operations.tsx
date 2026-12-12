@@ -7,7 +7,7 @@ import './operations.css'
 
 type Counts = Record<string, number>
 type Latency = {count: number; sum_ms: number; avg_ms: number; buckets: Counts}
-type Health = {
+export type Health = {
   status: string; environment?: string; active_slot?: string; site_revision?: string
   catalogue_revision?: string; proof_base_revision?: string; mode?: string; core_database?: string
   writes_enabled?: boolean; control_plane?: {ci_dispatch_mode: string}; ci_dispatch_mode?: string
@@ -38,6 +38,7 @@ function Info({title,items,tag}: {title:string; items:[string,ReactNode][]; tag?
 }
 
 const labels:Record<string,string> = {
+  v4_ready:'待派发', v4_retry:'等待重试', v4_dispatched:'已派发', v4_running:'运行中',
   '<=10':'≤ 10 ms', '<=50':'10–50 ms', '<=200':'50–200 ms', '<=1000':'200–1,000 ms', '>1000':'> 1,000 ms',
   '1xx':'1xx 信息', '2xx':'2xx 成功', '3xx':'3xx 重定向', '4xx':'4xx 客户端', '5xx':'5xx 服务端', other:'其他',
 }
@@ -65,8 +66,8 @@ function RouteTimes({groups}: {groups: Record<string, Latency>}) {
     </table></div>
   </section>
 }
-function Bars({title, data, total}: {title:string; data:Counts; total:number}) {
-  return <section className="panel"><div className="panel-head"><h2>{title}</h2><small className="muted">{num(total)} 次</small></div>
+function Bars({title, data, total, unit='次'}: {title:string; data:Counts; total:number; unit?:string}) {
+  return <section className="panel"><div className="panel-head"><h2>{title}</h2><small className="muted">{num(total)} {unit}</small></div>
     <div className="op-bars padded">{Object.entries(data).filter(([key,n])=>n || key!=='other').map(([key,n])=>
       <div className="op-bar" key={key}><span>{labels[key] || key}</span>
         <div><i className={'op-k'+key} style={{width: (total ? n*100/total : 0)+'%'}}/></div>
@@ -86,9 +87,8 @@ function Tools() {
   </section>
 }
 
-export function Runtime() {
+export function Runtime({health}: {health: ReturnType<typeof useQuery<Health>>}) {
   const {user} = useConsole()
-  const health = useQuery<Health>('/health')
   const metrics = useQuery<Metrics>('/api/metrics')
   const h = health.data, m = metrics.data, cache = m?.cache, pool = m?.db.postgres_pool
   const rate = m?.rate_limit, analytics = m?.analytics_v2
@@ -129,12 +129,12 @@ type Worker = {
 }
 type Dispatch = {
   ci_dispatch_mode:string; ci_v4_configured:boolean; ci_v4_inflight:number; ci_v3_inflight:number
-  jobs: Counts; verified_imports_count:number
+  jobs: Counts; ci_queue:Counts; public_only:boolean; workers:Worker[]
 }
 export function Workers() {
-  const query = useQuery<{workers: Worker[]}>('/api/v1/workers')
-  const overview = useQuery<Dispatch>('/api/v1/overview')
-  const all = query.data?.workers || []
+  const query = useQuery<Dispatch>('/api/v1/console/dispatch')
+  const d = query.data, queue = d?.ci_queue
+  const all = d?.workers || []
   const active = all.filter(w=>w.online)
   const slots = active.reduce((n,w)=>n+w.slots_total,0)
   const busy = active.reduce((n,w)=>n+w.slots_busy,0)
@@ -142,19 +142,26 @@ export function Workers() {
   const [status,setStatus] = useState('')
   const rows = all.filter(w=>(!status || w.online===(status==='online')) &&
     [w.worker_id,...w.capabilities].some(value=>String(value).toLowerCase().includes(search.trim().toLowerCase())))
-  const d = overview.data
+  if (!d || !queue) return <State {...query} retry={query.reload}/>
   return <div className="stack op">
-    {query.data && <div className="stats">
+    <div className="stats">
       <Stat icon={Server} label="在线节点" value={num(active.length)+' / '+num(all.length)} foot="最近 180 秒有心跳"/>
       <Stat icon={Cpu} color={2} label="在线节点槽位" value={num(slots)} foot={num(busy)+' 忙碌 · '+num(slots-busy)+' 空闲'}/>
       <Stat icon={Gauge} color={1} label="槽位利用率" value={percent(busy,slots)} foot="仅统计在线节点"/>
       <Stat icon={Network} color={3} label="心跳超时" value={num(all.length-active.length)} foot="超过 180 秒无心跳"/>
-    </div>}
-    {d ? <Info title="公开作业调度" tag={<a href="#submissions">查看提交</a>} items={[
-      ['调度模式',d.ci_dispatch_mode],['CI v4',d.ci_v4_configured ? '已配置' : '未配置'],
-      ['v3 处理中',num(d.ci_v3_inflight)],['v4 处理中',num(d.ci_v4_inflight)],
-      ['正在运行',num(d.jobs.running || 0)],['排队中',num(d.jobs.queued || 0)],
-    ]}/> : <State {...overview} retry={overview.reload}/>}
+    </div>
+    <div className="op-grid">
+      <Info title={d.public_only ? '公开作业调度' : '全部作业调度'} tag={<a href="#submissions">查看提交</a>} items={[
+        ['调度模式',d.ci_dispatch_mode],['CI v4',d.ci_v4_configured ? '已配置' : '未配置'],
+        ['排队中',num(d.jobs.queued || 0)],['正在运行',num(d.jobs.running || 0)],
+        ['v3 排队',num(queue.v3_queued)],['v3 运行',num(queue.v3_running)],
+      ]}/>
+      <Bars title="CI v4 作业阶段" unit="个作业" total={d.ci_v4_inflight} data={{
+        v4_ready:queue.v4_ready, v4_retry:queue.v4_retry,
+        v4_dispatched:queue.v4_dispatched, v4_running:queue.v4_running,
+      }}/>
+    </div>
+    <small className="muted">排队数包含等待重试和已派发的作业。已派发表示 CI 收到作业后，控制平面仍在等待运行状态回传。</small>
     <section className="panel">
       <div className="panel-head"><h2>已注册节点</h2><div className="toolbar">
         <input aria-label="搜索节点" placeholder="搜索节点或能力" type="search" value={search} onChange={e=>setSearch(e.target.value)}/>

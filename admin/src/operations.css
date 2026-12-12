@@ -24,6 +24,9 @@
 .op-bar .op-k2xx {background:#11ac90}
 .op-bar .op-k4xx {background:#f4a33d}
 .op-bar .op-k5xx {background:#dd5b6b}
+.op-bar .op-kv4_retry {background:#f4a33d}
+.op-bar .op-kv4_dispatched {background:#5093e8}
+.op-bar .op-kv4_running {background:#11ac90}
 @media(max-width:1060px) {
   .op-grid {grid-template-columns:minmax(0,1fr)}
 }

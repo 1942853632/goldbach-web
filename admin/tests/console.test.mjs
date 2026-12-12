@@ -25,12 +25,14 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   const page = await browser.newPage({viewport:{width:1440,height:980},locale:'zh-CN'})
   page.setDefaultTimeout(6500)
   const failures = []
+  const requests = []
   page.on('pageerror',e=>failures.push(e.message))
   page.on('response',res=>{
     if (res.status()>=400 && ![401,403].includes(res.status())) failures.push(res.status()+' '+new URL(res.url()).pathname)
   })
   page.on('request',req=>{
     const url = new URL(req.url())
+    requests.push(url.pathname)
     if (url.origin!==fixture.url || url.href.includes('gb_')) failures.push('Unexpected outgoing request')
     if (!url.pathname.startsWith('/api/v1/') && req.headers()['x-goldbach-token']) failures.push('Unexpected auth header')
   })
@@ -70,6 +72,9 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await page.getByText(/此令牌没有管理权限/).waitFor()
   await login(fixture.publish)
   await page.locator('.plot').waitFor()
+  await visit('workers')
+  await page.getByRole('heading',{name:'公开作业调度'}).waitFor()
+  assert.equal(await page.getByText('全部作业调度').count(),0)
   for(const id of ['tokens','audit','permissions','records']) assert.equal(await nav(id).count(),0)
   await page.evaluate(()=>{location.hash='tokens'})
   await page.getByText(/该页面不存在/).waitFor()
@@ -90,13 +95,30 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   }
   const pages = ['progress','rankings','desks','routes','tasks','flags','submissions','workers','runtime','policy','tokens','permissions','records','audit']
   for (const id of pages) {
+    const before = requests.length
     await visit(id)
+    if (id==='workers') {
+      await page.getByRole('heading',{name:'全部作业调度'}).waitFor()
+      await page.getByRole('heading',{name:'CI v4 作业阶段'}).waitFor()
+      for (const label of ['待派发','等待重试','已派发','运行中']) {
+        await page.locator('.op-bar').getByText(label,{exact:true}).waitFor()
+      }
+      assert.deepEqual(requests.slice(before).filter(p=>p.startsWith('/api/v1/')),['/api/v1/console/dispatch'])
+    }
     if (id==='runtime') {
       const times = page.getByRole('table',{name:'各类请求耗时'})
       await times.getByRole('cell',{name:'管理控制台'}).waitFor()
       await times.getByRole('cell',{name:'控制平面'}).waitFor()
+      assert.equal(requests.slice(before).filter(p=>p==='/health').length,1)
+      const refresh = requests.length
+      await Promise.all([
+        page.waitForResponse(fixture.url+'/health'), page.waitForResponse(fixture.url+'/api/metrics'),
+        button('刷新数据').click(),
+      ])
+      await page.waitForFunction(()=>!document.querySelector('.page .spin'))
+      assert.equal(requests.slice(refresh).filter(p=>p==='/health').length,1)
     }
-    if(['progress','desks','tasks','runtime','submissions','workers','policy'].includes(id)) await snap(id)
+    if(['progress','desks','tasks','runtime','submissions','workers','policy'].includes(id)) await snap(id,id==='runtime'||id==='workers')
   }
   await visit('routes')
   const pending = page.locator('tr').filter({hasText:'筛法与素数分布'})
