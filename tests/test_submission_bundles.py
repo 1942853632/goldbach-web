@@ -77,6 +77,31 @@ class BundleDecodingTests(unittest.TestCase):
                                       status=413, limits=replace(limits, **change))
                 self.assertEqual(bundles.parse_submission_payload(ct, raw, {})[1], dict(rows))
 
+    def test_stream_checks_all_members_even_after_declared_source_ends(self):
+        rows = [("证明.lean", b"a"*131072), ("B.lean", b"")]
+        body = gbdl2(rows)
+        limits = replace(policy.STANDARD_BUNDLE_LIMITS, max_decompressed_bytes=len(body))
+        parse = bundles.parse_submission_payload
+        for boundary in (1, 8, 11, 22, len(body)-1):
+            with self.subTest(boundary=boundary):
+                valid = gzip.compress(body[:boundary]) + gzip.compress(body[boundary:])
+                self.assertEqual(parse("application/gzip", valid, {}, limits=limits)[1], dict(rows))
+                self.assert_error("invalid_gzip", parse, "application/gzip", valid[:-1], {}, limits=limits)
+                self.assert_error("decompressed_payload_too_large", parse, "application/gzip",
+                                  valid + gzip.compress(b"x"), {}, limits=limits, status=413)
+        v1 = gzip.compress(b"GBDL\x01" + struct.pack("<I", 3) + b"abc")
+        ticket = {"source_sha256": hashlib.sha256(b"abc").hexdigest()}
+        self.assert_error("invalid_gzip", bundles.parse_ticket_files, v1 + gzip.compress(b"x")[:-1], ticket)
+
+    def test_stream_rejects_truncated_headers_and_bodies(self):
+        body = gbdl2([("A.lean", b"abc")])
+        for length in range(5, len(body)):
+            with self.subTest(length=length):
+                with self.assertRaises(StoreError):
+                    bundles.parse_submission_payload("application/gzip", gzip.compress(body[:length]), {})
+        raw = gzip.compress(b"GBDL\x01" + struct.pack("<I", 2) + b"a")
+        self.assert_error("invalid_bundle", bundles.parse_submission_payload, "application/gzip", raw, {}, status=413)
+
     def test_metadata_releases_raw_json_without_changing_options(self):
         meta, files = bundles.parse_submission_payload("application/json; charset=utf-8",
             b'{"task_id":"T","priority":0,"source":"abc","entry_file":"A.lean"}', {})

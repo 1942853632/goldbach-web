@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import gzip
 import hashlib
 import io
@@ -23,24 +25,44 @@ from .store import StoreError
 _GBDL1 = b"GBDL\x01"
 _GBDL2 = b"GBDL\x02"
 _U32 = struct.Struct("<I")
+_Read = Callable[[int], bytes]
+
+
+@contextmanager
+def _gzip_reader(raw: bytes, max_bytes: int) -> Iterator[_Read]:
+    """Only release a parsed result after validating the entire gzip stream."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be nonnegative")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+            def read(size: int) -> bytes:
+                # Never trust the file length in the envelope to size the allocation.
+                remaining = max_bytes - gz.tell()
+                chunk = gz.read(min(size, remaining + 1))
+                if len(chunk) > remaining:
+                    raise StoreError("decompressed_payload_too_large",
+                                     f"decompressed bundle exceeds {max_bytes} bytes", status=413)
+                return chunk
+
+            yield read
+            # Include every concatenated member, even bytes after the declared files.
+            while read(65536):
+                pass
+    except (OSError, EOFError, zlib.error) as exc:
+        raise StoreError("invalid_gzip", f"failed to decompress gzip body: {exc}") from exc
+
+
+def _read_all(read: _Read, prefix: bytes = b"") -> bytes:
+    out = io.BytesIO()
+    out.write(prefix)
+    while chunk := read(65536):
+        out.write(chunk)
+    return out.getvalue()
 
 
 def bounded_gzip_decompress(raw: bytes, max_bytes: int = policy.MAX_DECOMPRESSED_BYTES) -> bytes:
-    if max_bytes < 0:
-        raise ValueError("max_bytes must be nonnegative")
-    # Read through EOF, including the checksum and *all* concatenated members.
-    # BytesIO avoids a second full-size buffer when returning the result on CPython.
-    out = io.BytesIO()
-    try:
-        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
-            while chunk := gz.read(min(65536, max_bytes - out.tell() + 1)):
-                if out.tell() + len(chunk) > max_bytes:
-                    raise StoreError("decompressed_payload_too_large",
-                                     f"decompressed bundle exceeds {max_bytes} bytes", status=413)
-                out.write(chunk)
-    except (OSError, EOFError, zlib.error) as exc:
-        raise StoreError("invalid_gzip", f"failed to decompress gzip body: {exc}") from exc
-    return out.getvalue()
+    with _gzip_reader(raw, max_bytes) as read:
+        return _read_all(read)
 
 
 def _json_files(raw_body, limits):
@@ -87,18 +109,20 @@ def _json_files(raw_body, limits):
     return body, files
 
 
-def _gbdl_files(unpacked, limits, *, ticket=None):
+def _gbdl_files(header: bytes, read: _Read, limits: policy.BundleLimits, *, ticket=None) -> dict[str, bytes]:
     signed = ticket is not None
-    if not unpacked.startswith((_GBDL1, _GBDL2)):
+    if not header.startswith((_GBDL1, _GBDL2)):
         raise StoreError("invalid_bundle", "expected GBDL v1 or v2 gzipped bundle")
-    if len(unpacked) < 9:
-        raise StoreError("invalid_bundle", f"truncated GBDL v{unpacked[4]} header")
-    count = _U32.unpack_from(unpacked, 5)[0]
-    if unpacked.startswith(_GBDL1):
+    if len(header) < 9:
+        raise StoreError("invalid_bundle", f"truncated GBDL v{header[4]} header")
+    count = _U32.unpack_from(header, 5)[0]
+    if header.startswith(_GBDL1):
         # In v1 the header stores the sole file's length, not a file count.
-        if 9 + count > len(unpacked) or (limits.max_file_bytes is not None and count > limits.max_file_bytes):
+        if count > limits.max_source_bytes or (limits.max_file_bytes is not None and count > limits.max_file_bytes):
             raise StoreError("invalid_bundle", "invalid or oversized GBDL v1 payload", status=413)
-        content = unpacked[9:9 + count]
+        content = read(count)
+        if len(content) != count:
+            raise StoreError("invalid_bundle", "invalid or oversized GBDL v1 payload", status=413)
         name = "Proof.lean"
         if signed:
             if hashlib.sha256(content).hexdigest() != ticket.get("source_sha256"):
@@ -113,29 +137,31 @@ def _gbdl_files(unpacked, limits, *, ticket=None):
 
     files = {}
     manifest = []
-    offset, total = 9, 0
+    total = 0
     for _ in range(count):
-        if offset + 4 > len(unpacked):
+        length = read(4)
+        if len(length) < 4:
             raise StoreError("invalid_bundle", "truncated GBDL v2 path length")
-        plen = _U32.unpack_from(unpacked, offset)[0]
-        offset += 4
-        if not 0 < plen <= 512 or offset + plen + 36 > len(unpacked):
+        plen = _U32.unpack(length)[0]
+        if not 0 < plen <= 512:
+            raise StoreError("invalid_bundle", "invalid GBDL v2 entry header")
+        entry = read(plen + 36)
+        if len(entry) != plen + 36:
             raise StoreError("invalid_bundle", "invalid GBDL v2 entry header")
         try:
-            rel = unpacked[offset:offset + plen].decode("utf-8")
+            rel = entry[:plen].decode("utf-8")
         except UnicodeDecodeError as exc:
             raise StoreError("invalid_bundle", "invalid UTF-8 in GBDL v2 path") from exc
-        offset += plen
-        expected = unpacked[offset:offset + 32]
-        size = _U32.unpack_from(unpacked, offset + 32)[0]
-        offset += 36
-        if offset + size > len(unpacked) or (limits.max_file_bytes is not None and size > limits.max_file_bytes):
+        expected = entry[plen:plen + 32]
+        size = _U32.unpack_from(entry, plen + 32)[0]
+        if limits.max_file_bytes is not None and size > limits.max_file_bytes:
             raise StoreError("file_too_large", f"{rel} invalid/oversized entry", status=413)
         total += size
         if total > limits.max_source_bytes:
             raise StoreError("bundle_too_large", f"bundle exceeds {limits.max_source_bytes} bytes", status=413)
-        data = unpacked[offset:offset + size]
-        offset += size
+        data = read(size)
+        if len(data) != size:
+            raise StoreError("file_too_large", f"{rel} invalid/oversized entry", status=413)
         if hashlib.sha256(data).digest() != expected:
             # Existing clients distinguish these protocol-specific error codes.
             code = "sha256_mismatch" if signed else "digest_mismatch"
@@ -154,7 +180,9 @@ def parse_ticket_files(raw_body: bytes, ticket: dict[str, Any]) -> dict[str, byt
     """Called only after the desk has verified the signed, time-limited ticket."""
     if not isinstance(ticket, dict) or not ticket:
         raise StoreError("invalid_upload_ticket", "missing, invalid, or expired upload ticket", status=401)
-    return _gbdl_files(bounded_gzip_decompress(raw_body), policy.STANDARD_BUNDLE_LIMITS, ticket=ticket)
+    limits = policy.STANDARD_BUNDLE_LIMITS
+    with _gzip_reader(raw_body, limits.max_decompressed_bytes) as read:
+        return _gbdl_files(read(9), read, limits, ticket=ticket)
 
 
 def _tar_files(unpacked, limits):
@@ -205,7 +233,10 @@ def parse_submission_payload(
         "task_id", "model", "harness", "harness_version", "compile_profile", "no_priority", "priority"
     )}
     meta["kind"] = (qs.get("kind") or ["prove"])[0]
-    unpacked = bounded_gzip_decompress(raw_body, limits.max_decompressed_bytes)
-    if unpacked.startswith((_GBDL1, _GBDL2)):
-        return meta, _gbdl_files(unpacked, limits)
+    with _gzip_reader(raw_body, limits.max_decompressed_bytes) as read:
+        header = read(9)
+        if header.startswith((_GBDL1, _GBDL2)):
+            return meta, _gbdl_files(header, read, limits)
+        # tarfile needs a seekable buffer for PAX headers and member offsets.
+        unpacked = _read_all(read, header)
     return meta, _tar_files(unpacked, limits)
