@@ -12,9 +12,6 @@ from .store import PlatformStore
 
 class CallbackReader:
     """The trusted bridge reads here, then rechecks identities inside its own writer."""
-    three_db_lifecycle = None
-    _tx_thread = None
-    _read_core = PlatformStore._read_core
     pending_v3_only_counts = PlatformStore.pending_v3_only_counts
     rankings = PlatformStore.rankings
     list_submissions = PlatformStore.list_submissions

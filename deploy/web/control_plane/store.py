@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 
 from ..desk.models import submission_telemetry
 from ..desk.schema import ensure_submission_telemetry_columns
-from . import _queue_reads, _task_batch, ci_v4, policy
+from . import _queue_reads, _task_batch, _task_reads, ci_v4, policy
 from ._queue_reads import _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
 
 DEFAULT_DESKS = (
@@ -417,7 +417,6 @@ class PlatformStore:
         self._verified_index_cache: tuple[_FileVersion, bytes, str] | None = None
         self._pending_counts_cache: tuple[float, dict[str, dict[str, int]]] | None = None
         self._overview_cache: dict[tuple[bool, str, bool], tuple[float, int, int, dict[str, Any]]] = {}
-        self._task_status_sets_cache: tuple[float, int, int, frozenset[str], frozenset[str]] | None = None
         self._write_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
         if self.three_db_lifecycle is not None:
@@ -677,7 +676,6 @@ class PlatformStore:
         self._write_epoch += 1
         self._pending_counts_cache = None
         self._overview_cache = {}
-        self._task_status_sets_cache = None
 
     @contextmanager
     def _read_core(self, *, short: bool = False):
@@ -686,8 +684,8 @@ class PlatformStore:
         Nested reads in a write transaction must see that transaction's changes.
         A separate reader is always bound and checked by the active lifecycle.
         """
-        core = self.three_db_lifecycle
-        if short or core is None or self._tx_thread == threading.get_ident():
+        core = getattr(self, "three_db_lifecycle", None)
+        if short or core is None or getattr(self, "_tx_thread", None) == threading.get_ident():
             with self._lock:
                 yield self._conn
         else:
@@ -1915,7 +1913,7 @@ class PlatformStore:
             effective_now = int(updated_at or opened)
         else:
             effective_now = now
-        return max(1, base) + max(0, effective_now - opened) // 180
+        return max(1, base) + max(0, effective_now - opened) // _task_reads.POINT_STEP_SECONDS
 
     def _task_points(self, row: sqlite3.Row | dict[str, Any], now: int | None = None) -> int:
         now = now or int(time.time())
@@ -1924,45 +1922,21 @@ class PlatformStore:
         updated_at = row["updated_at"] if "updated_at" in keys else None
         return PlatformStore._calc_task_points(row["points_base"], row["opened_at"], status, updated_at, now)
 
-    def _task_status_sets_locked(self) -> tuple[frozenset[str], frozenset[str]]:
-        now_mono = time.monotonic()
-        epoch, changes = self._conn_change_token()
-        cached = self._task_status_sets_cache
-        if cached is not None and cached[0] > now_mono and cached[1] == epoch and cached[2] == changes:
-            return cached[3], cached[4]
-        proved_ids = frozenset(
-            r[0] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'proved'").fetchall()
-        )
-        refuted_ids = frozenset(
-            r[0] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'refuted'").fetchall()
-        )
-        self._task_status_sets_cache = (now_mono + 2.0, epoch, changes, proved_ids, refuted_ids)
-        return proved_ids, refuted_ids
-
     @staticmethod
-    def _task_readiness(
-        deps: list[str], proved_ids: set[str] | frozenset[str] | None, refuted_ids: set[str] | frozenset[str] | None,
-    ) -> str:
-        # A refuted prerequisite takes precedence over an unproved one.
-        if refuted_ids and any(d in refuted_ids for d in deps):
-            return "blocked_refuted"
-        if proved_ids is not None and not all(d in proved_ids for d in deps):
-            return "deps_incomplete"
-        return "ready"
+    def _task_readiness(rank: int) -> str:
+        return ("ready", "deps_incomplete", "blocked_refuted")[rank]
 
-    def _hydrate_task(
-        self,
-        row: sqlite3.Row | dict[str, Any],
-        *,
-        proved_ids: set[str] | frozenset[str] | None = None,
-        refuted_ids: set[str] | frozenset[str] | None = None,
-        hard_flags_map: dict[str, dict[str, Any]] | None = None,
-        now: int | None = None,
-    ) -> dict[str, Any]:
+    def _hydrate_task(self, row: dict[str, Any], *, now: int | None = None) -> dict[str, Any]:
         deps = json.loads(row["depends_on_json"] or "[]")
         imports = json.loads(row["imports_json"] or "[]")
         meta = json.loads(row["metadata_json"] or "{}")
-        readiness = self._task_readiness(deps, proved_ids, refuted_ids)
+        readiness = self._task_readiness(row["_readiness"])
+        hard_flag = None
+        if row.get("_flag_id") is not None:
+            hard_flag = self.format_hard_flag_public(
+                {key: row["_flag_" + key] for key in _task_reads.PUBLIC_FLAG_FIELDS},
+                resolved=row["status"] in ("proved", "refuted"),
+            )
         task_dict = {
             "id": row["id"],
             "desk": row["desk"],
@@ -1996,7 +1970,7 @@ class PlatformStore:
             "canonical_submission_id": row["canonical_submission_id"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
-            "hard_flag": (hard_flags_map.get(row["id"]) if hard_flags_map is not None else None),
+            "hard_flag": hard_flag,
         }
         return task_dict
 
@@ -2039,125 +2013,58 @@ class PlatformStore:
             q = f"%{query.strip()}%"
             clauses.append("(t.id LIKE ? OR t.statement LIKE ? OR t.metadata_json LIKE ?)")
             params.extend([q, q, q])
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        # Rank lightweight candidates first. Statements and metadata can be
-        # several MB per catalogue and are only needed for the selected page.
-        source = "FROM tasks t JOIN desks d ON d.slug = t.desk"
-
-        # Lock window 1: SQL read only — keep heavy JSON parsing & sorting outside self._lock
-        # so CI v4 callbacks and writes never stall behind catalogue scans.
-        with self._lock:
-            proved_ids, refuted_ids = self._task_status_sets_locked()
-            candidates = [
-                (r[0], r[1], r[2], r[3], r[4], r[5])
-                for r in self._conn.execute(
-                    "SELECT t.id, t.status, t.depends_on_json, t.points_base, t.opened_at, t.updated_at "
-                    f"{source} {where}",
-                    params,
-                ).fetchall()
-            ]
-
         now = int(time.time())
-        priority = {"ready": 0, "deps_incomplete": 1, "blocked_refuted": 2}
-        ranked = []
-        for tid, row_status, deps_json, points_base, opened_at, updated_at in candidates:
-            deps = json.loads(deps_json or "[]")
-            readiness = self._task_readiness(deps, proved_ids, refuted_ids)
-            if ready_only and readiness != "ready":
-                continue
-            pts = self._calc_task_points(points_base, opened_at, row_status, updated_at, now)
-            ranked.append((priority[readiness], -pts, tid))
-        ranked.sort()
-        page_ids = [entry[2] for entry in ranked[offset : offset + limit]]
-        result = {"total": len(ranked), "limit": limit, "offset": offset, "tasks": []}
+        total, page_ids = _task_reads.ranked_ids(
+            self, clauses, params, ready_only=ready_only, now=now, offset=offset, limit=limit,
+        )
+        result = {"total": total, "limit": limit, "offset": offset, "tasks": []}
         if not page_ids:
             return result
 
-        # Another writer may change task or desk visibility between reads.
-        # Reapply all filters and restore rank order independently of SQL IN.
-        placeholders = ",".join("?" for _ in page_ids)
-        page_where = " AND ".join([*clauses, f"t.id IN ({placeholders})"])
-        # Pollers need identity, readiness and version, not multi-MB source/metadata.
-        columns = (
-            "t.id, t.desk, t.status, t.statement_sha256, t.updated_at, "
-            "t.points_base, t.opened_at, t.depends_on_json"
-            if summary else "t.*"
-        )
-
-        # Lock window 2: fetch only the selected page rows + active hard flags.
-        with self._lock:
-            proved_ids, refuted_ids = self._task_status_sets_locked()
-            page = {
-                row["id"]: dict(row) for row in self._conn.execute(
-                    f"SELECT {columns} {source} WHERE {page_where}", [*params, *page_ids]
-                ).fetchall()
-            }
-            hard_flags_map = None if summary else self._active_hard_flags_map_locked(desk=desk)
-
-        if summary:
-            for task_id in page_ids:
-                row = page.get(task_id)
-                if row is None:
-                    continue
-                deps = json.loads(row["depends_on_json"] or "[]")
+        # Recheck visibility, desk, status and search after ranking. A fresh
+        # reader also sees external commits on SQLite's snapshot isolation.
+        with self._read_core() as db:
+            rows = _task_reads.task_rows(
+                db, clauses, params, page_ids=page_ids,
+                flags=not summary and _conn_has_hard_flag_tables(db), summary=summary, desk=desk,
+            )
+        page = {row["id"]: dict(row) for row in rows}
+        for task_id in page_ids:
+            row = page.get(task_id)
+            if row is None:
+                continue
+            if summary:
                 result["tasks"].append({
                     "id": row["id"], "desk": row["desk"], "status": row["status"],
                     "statement_sha256": row["statement_sha256"], "updated_at": row["updated_at"],
                     "points": self._task_points(row, now),
-                    "readiness": self._task_readiness(deps, proved_ids, refuted_ids),
+                    "readiness": self._task_readiness(row["_readiness"]),
                 })
-            return result
-        result["tasks"] = [
-            self._hydrate_task(
-                page[task_id],
-                proved_ids=proved_ids,
-                refuted_ids=refuted_ids,
-                hard_flags_map=hard_flags_map,
-                now=now,
-            )
-            for task_id in page_ids if task_id in page
-        ]
+            else:
+                result["tasks"].append(self._hydrate_task(row, now=now))
         return result
 
     def get_task(self, task_id: str, *, can_view_reserve: bool = True,
                  can_view_deleted: bool = True) -> dict[str, Any]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT t.*, d.visibility AS desk_visibility FROM tasks t JOIN desks d ON d.slug = t.desk WHERE t.id = ?",
-                (task_id,),
-            ).fetchone()
-            if not row:
+        clauses = ["t.id=?"]
+        if not can_view_reserve:
+            clauses.extend(["t.visibility='public'", "d.visibility='public'"])
+        elif not can_view_deleted:
+            clauses.append("d.visibility!='deleted'")
+        with self._read_core(short=True) as db:
+            rows = _task_reads.task_rows(
+                db, clauses, [task_id], flags=_conn_has_hard_flag_tables(db), detail=True,
+            )
+            if not rows:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
-            row_dict = dict(row)
-            if ((not can_view_reserve and (row_dict["visibility"] != "public" or row_dict["desk_visibility"] != "public"))
-                    or (not can_view_deleted and row_dict["desk_visibility"] == "deleted")):
-                raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
-            proved_ids, refuted_ids = self._task_status_sets_locked()
-            hard_flags_map = self._active_hard_flags_map_locked(task_id=task_id)
-            cuts = self._conn.execute(
-                "SELECT * FROM reductions WHERE parent_id = ? ORDER BY created_at DESC",
-                (task_id,),
-            ).fetchall()
-            cut_list = []
-            for c in cuts:
-                premises = [
-                    r["child_task_id"]
-                    for r in self._conn.execute(
-                        "SELECT child_task_id FROM reduction_premises WHERE reduction_id = ? ORDER BY position",
-                        (c["id"],),
-                    ).fetchall()
-                ]
-                cut_list.append({**dict(c), "premises": premises})
-            proof = None
-            if row_dict["resolved_module"]:
-                proof_row = self._conn.execute(
-                    "SELECT module, entry_file, entry_sha256, decl_name, verified_at, submission_id FROM verified_proofs WHERE module = ?",
-                    (row_dict["resolved_module"],),
-                ).fetchone()
-                proof = dict(proof_row) if proof_row else None
-        task = self._hydrate_task(row_dict, proved_ids=proved_ids, refuted_ids=refuted_ids, hard_flags_map=hard_flags_map)
-        task["reductions"] = cut_list
-        task["verified_proof"] = proof
+            cuts = _task_reads.reductions(db, task_id) if rows[0]["_has_cuts"] else []
+        row = dict(rows[0])
+        task = self._hydrate_task(row)
+        task["reductions"] = cuts
+        task["verified_proof"] = (
+            {key: row["_proof_" + key] for key in _task_reads.PROOF_FIELDS}
+            if row["_proof_module"] is not None else None
+        )
         return task
 
     def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]], *, allow_cross_desk: bool = False) -> None:
@@ -3145,7 +3052,7 @@ class PlatformStore:
 
     def pending_v3_only_counts(self, desk: str) -> dict[str, int]:
         """Count direct submissions once across desks, excluding Desk-linked receipts."""
-        in_tx = self._tx_thread == threading.get_ident()
+        in_tx = getattr(self, "_tx_thread", None) == threading.get_ident()
         cached = self._pending_counts_cache
         if not in_tx and cached is not None and cached[0] > time.monotonic():
             return dict(cached[1].get(desk, {}))
@@ -3192,7 +3099,8 @@ class PlatformStore:
             clauses.append("task_id = ?")
             params.append(task_id)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        with self._read_core(short=bool(task_id)) as db:
+        # The bridge also invokes this method with just a connection and lock.
+        with PlatformStore._read_core(self, short=bool(task_id)) as db:
             rows = db.execute(
                 f"""
                 SELECT id, desk, task_id, kind, module, handle, model, harness,
@@ -4685,14 +4593,12 @@ class PlatformStore:
         )
         return base
 
-    def _active_hard_flags_map_locked(
+    def _active_hard_flags_map(
         self,
         *,
         desk: str | None = None,
         task_id: str | None = None,
     ) -> dict[str, dict[str, Any]]:
-        if not self._has_hard_flag_tables_locked():
-            return {}
         clauses = ["f.status IN ('pending_review', 'approved')"]
         params: list[Any] = []
         if desk:
@@ -4701,15 +4607,18 @@ class PlatformStore:
         if task_id:
             clauses.append("f.task_id = ?")
             params.append(task_id)
-        rows = self._conn.execute(
-            f"""
-            SELECT f.*, t.status AS task_status
-            FROM task_hard_flags f
-            LEFT JOIN tasks t ON t.id = f.task_id
-            WHERE {' AND '.join(clauses)}
-            """,
-            params,
-        ).fetchall()
+        with self._read_core(short=bool(task_id)) as db:
+            if not _conn_has_hard_flag_tables(db):
+                return {}
+            rows = db.execute(
+                f"""
+                SELECT {', '.join('f.' + key for key in _task_reads.PUBLIC_FLAG_FIELDS)}, t.status AS task_status
+                FROM task_hard_flags f
+                LEFT JOIN tasks t ON t.id = f.task_id
+                WHERE {' AND '.join(clauses)}
+                """,
+                params,
+            ).fetchall()
         out: dict[str, dict[str, Any]] = {}
         for row in rows:
             resolved = row["task_status"] in ("proved", "refuted")
@@ -4717,14 +4626,12 @@ class PlatformStore:
         return out
 
     def active_hard_flags_for_desk(self, desk: str) -> dict[str, dict[str, Any]]:
-        with self._lock:
-            return self._active_hard_flags_map_locked(desk=desk)
+        return self._active_hard_flags_map(desk=desk)
 
     def active_hard_flag_for_task(self, task_id: str) -> dict[str, Any] | None:
         if not task_id:
             return None
-        with self._lock:
-            return self._active_hard_flags_map_locked(task_id=task_id).get(task_id)
+        return self._active_hard_flags_map(task_id=task_id).get(task_id)
 
     def _supersede_pending_hard_flags_locked(self, task_id: str, now: int) -> int:
         if not self._has_hard_flag_tables_locked():
