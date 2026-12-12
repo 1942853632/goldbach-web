@@ -147,6 +147,22 @@ class ClaimMixin:
             )
         return (handle, ip_key, requested_gap, shortlist, supplied_token, kind, github_uid), None
 
+    def _single_claim_context(self, conn, selected, external_state, *, refs=None, protected=False):
+        """An explicit choice needs eligibility for one task, not a ranking of all tasks."""
+        resolved, refuted = self.resolution_sets(conn, refs)
+        if protected or selected not in self.gaps or selected in resolved:
+            return resolved, False
+        if external_state is None:
+            external_state = self.prefetch_external_state()
+        ext_resolved, ext_refuted, (gaps, dependents) = external_state
+        retired = reductions.is_static_task_superseded(
+            selected, self.gaps,
+            lambda gid: gid in resolved or gid in ext_resolved,
+            lambda gid: gid in refuted or gid in ext_refuted,
+            global_gaps=gaps, global_dependents=dependents,
+        )
+        return resolved, retired
+
     def _resume_existing_claim(
         self, conn, gaps, supplied_token, handle, requested_gap, shortlist, kind, now, *, external_state=None
     ):
@@ -171,27 +187,16 @@ class ClaimMixin:
         if getattr(conn, "desk_slug", None) and not conn.current_lease(existing["token_hash"]):
             return error(409, "task_version_changed")
         gap = gaps.get(selected)
-        if external_state is not None:
-            ext_resolved, ext_refuted, ggraph = external_state
-            all_resolved = self.resolved_gaps(conn) | ext_resolved
-            all_refuted = set(reductions.refutations(conn).keys()) | ext_refuted
-        else:
-            ggraph = None
-            all_resolved = self.all_resolved_gaps(conn)
-            all_refuted = self.all_refuted_gaps(conn)
-        retired = (
-            selected in reductions.inactive_tasks(conn, self.gaps)
-            or (
-                existing["reward_pool_id"] is None
-                and selected in self.superseded_static_gaps(all_resolved, all_refuted, global_graph=ggraph)
-            )
+        resolved, superseded = self._single_claim_context(
+            conn, selected, external_state, protected=existing["reward_pool_id"] is not None,
         )
         if (
             existing["released_at"] is not None
             or gap is None
             or reductions.digest(gap["statement"]) != existing["statement_sha256"]
-            or selected in self.resolved_gaps(conn)
-            or retired
+            or selected in resolved
+            or superseded
+            or selected in reductions.inactive_tasks(conn, self.gaps)
         ):
             if existing["released_at"] is None:
                 conn.execute(
@@ -236,17 +241,18 @@ class ClaimMixin:
             )
         if fleet is None and owned:
             candidates = (gap for gap in candidates if gap != owned[0]["gap"])
-        program_load = Counter(
-            gaps[row["gap"]].get("program", "foundation") for row in active if row["gap"] in gaps
-        )
         available = (
             g for g in candidates
             if g not in proved and (not load[g] or gaps[g].get("parallel") is True)
         )
-        # Prefer bottom-up DAG-ready frontiers and near-assembly premises before blocked parents.
-        selected = min(
-            available,
-            key=lambda g: (
+        if requested_gap is not None:
+            selected = next(available, None)
+        else:
+            program_load = Counter(
+                gaps[row["gap"]].get("program", "foundation") for row in active if row["gap"] in gaps
+            )
+            # Prefer DAG-ready frontiers and near-assembly premises before blocked parents.
+            selected = min(available, default=None, key=lambda g: (
                 metrics[g]["awaiting_premises"] if kind == "prove" else False,
                 load[g],
                 metrics[g]["tier"] if kind == "prove" else 0,
@@ -256,9 +262,7 @@ class ClaimMixin:
                 program_load[gaps[g].get("program", "foundation")],
                 -(self.points(g, now, conn) or 0) if shortlist else 0,
                 secrets.randbits(32) if shortlist else 0,
-            ),
-            default=None,
-        )
+            ))
         if selected is not None:
             return selected, None
         inspected = (requested_gap,) if requested_gap is not None else tuple(shortlist or ())
@@ -322,13 +326,21 @@ class ClaimMixin:
                 if resumed is not None:
                     return resumed
 
+            if requested_gap is not None and requested_gap not in gaps:
+                return error(404, "unknown_gap")
             refuted = reductions.refutations(conn)
-            live = dict(conn.execute("SELECT parent,count(*) FROM reductions WHERE state='live' GROUP BY parent"))
-            proved, superseded, metrics = self.dispatch_context(
-                conn, gaps, refuted, external_state=external_state
-            )
+            if requested_gap is None:
+                proved, superseded, metrics = self.dispatch_context(
+                    conn, gaps, refuted, external_state=external_state
+                )
+            else:
+                proved, retired = self._single_claim_context(conn, requested_gap, external_state, refs=refuted)
+                superseded = {requested_gap} if retired else set()
+                metrics = {}
             inactive = reductions.inactive_tasks(conn, self.gaps)
-            cut_depths = reductions.live_depths(conn)[0] if kind == "cut" else {}
+            if kind == "cut":
+                live = dict(conn.execute("SELECT parent,count(*) FROM reductions WHERE state='live' GROUP BY parent"))
+                cut_depths = reductions.live_depths(conn)[0]
 
             bound = conn.open_tasks(requested_gap) if getattr(conn, "desk_slug", None) else None
 
@@ -350,8 +362,6 @@ class ClaimMixin:
                 return None
 
             if requested_gap is not None:
-                if requested_gap not in gaps:
-                    return error(404, "unknown_gap")
                 if (reason := unavailable(requested_gap)):
                     return error(409, reason)
 
