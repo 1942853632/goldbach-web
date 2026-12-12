@@ -1,14 +1,18 @@
 """PostgreSQL connections for a business core named in the signed workspace receipt."""
 from decimal import Decimal
 from functools import lru_cache
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock
+
+from .core_pool import SessionPool
 
 
-def binding(path):
+def _receipt(path):
     path = Path(path)
     if path.name != "goldbach.sqlite3":
         return None
@@ -21,7 +25,37 @@ def binding(path):
         return None
     if not isinstance(schema, str) or not re.fullmatch(r"core_[0-9a-f]{32}", schema):
         raise ValueError("Invalid core PostgreSQL binding")
-    return schema, doc["workspace_id"]
+    return (schema, doc["workspace_id"]), bool(doc.get("postgres_preview"))
+
+
+def binding(path):
+    receipt = _receipt(path)
+    return receipt[0] if receipt else None
+
+
+_pool_lock = Lock()
+_pool = None
+
+
+def _session_pool():
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            size = int(os.getenv("GOLDBACH_PG_POOL_SIZE", "12"))
+            if size <= 0:
+                return None
+            _pool = SessionPool(size, wait=float(os.getenv("GOLDBACH_PG_POOL_WAIT", "3")),
+                                idle=float(os.getenv("GOLDBACH_PG_POOL_IDLE", "60")),
+                                lifetime=float(os.getenv("GOLDBACH_PG_POOL_LIFETIME", "600")))
+        return _pool
+
+
+def close_pools():
+    global _pool
+    with _pool_lock:
+        if _pool is not None:
+            _pool.close()
+            _pool = None
 
 
 class Record(tuple):
@@ -48,12 +82,18 @@ def records(cursor):
     return make_row
 
 
-def raw_connection(path, target, *, read_only=False, platform=False, timeout=10):
+def _validate(pg, target, read_only):
+    row = pg.execute("SELECT current_schema(), workspace_id FROM lifecycle_workspace WHERE protocol=%s",
+                     ("desk.lifecycle.v1",)).fetchone()
+    if row != target:
+        raise ValueError("Core database and workspace receipt disagree")
+    if not read_only and not pg.execute("SELECT writable FROM core_authority WHERE singleton").fetchone()[0]:
+        raise ValueError("PostgreSQL core writer has been retired")
+
+
+def _open(dsn, target, read_only, platform, timeout):
     import psycopg
-    schema, workspace = target
-    if json.loads((Path(path).parent / "workspace.json").read_bytes()).get("postgres_preview"):
-        read_only = True
-    dsn = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "core-postgres").read_text().strip()
+    schema, _ = target
     pg = psycopg.connect(dsn, autocommit=True, connect_timeout=timeout, prepare_threshold=None,
                          options=f"-c search_path={schema},pg_catalog -c synchronous_commit=on "
                                  f"-c lock_timeout={int(timeout * 1000)} -c TimeZone=UTC "
@@ -61,12 +101,7 @@ def raw_connection(path, target, *, read_only=False, platform=False, timeout=10)
     from psycopg.types.json import set_json_loads
     set_json_loads(lambda data: bytes(data).decode("utf-8"), pg)
     try:
-        row = pg.execute("SELECT current_schema(), workspace_id FROM lifecycle_workspace WHERE protocol=%s",
-                         ("desk.lifecycle.v1",)).fetchone()
-        if row != (schema, workspace):
-            raise ValueError("Core database and workspace receipt disagree")
-        if not read_only and not pg.execute("SELECT writable FROM core_authority WHERE singleton").fetchone()[0]:
-            raise ValueError("PostgreSQL core writer has been retired")
+        _validate(pg, target, read_only)
         if platform:
             pg.execute("SET goldbach.platform_writer = 'on'")
         return pg
@@ -75,12 +110,47 @@ def raw_connection(path, target, *, read_only=False, platform=False, timeout=10)
         raise
 
 
-def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10):
-    target = binding(path)
-    if target is None:
+def _dsn():
+    return (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "core-postgres").read_text().strip()
+
+
+def raw_connection(path, target, *, read_only=False, platform=False, timeout=10):
+    current = _receipt(path)
+    if not current or current[0] != target:
+        raise ValueError("Core database and workspace receipt disagree")
+    return _open(_dsn(), target, read_only or current[1], platform, timeout)
+
+
+def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10, pooled=False):
+    receipt = _receipt(path)
+    if receipt is None:
         return None
-    pg = raw_connection(path, target, read_only=read_only, platform=platform, timeout=timeout)
-    return Connection(pg, path, target, implicit)
+    target, preview = receipt
+    read_only = read_only or preview
+    # PlatformStore owns a persistent connection. Operator and implicit sessions
+    # also retain their original ownership and never enter the transaction pool.
+    pool = _session_pool() if pooled and not (platform or implicit or preview) else None
+    dsn = _dsn()
+    if pool is None:
+        return Connection(_open(dsn, target, read_only, platform, timeout), path, target, implicit)
+
+    def check(pg):
+        import psycopg
+        try:
+            _validate(pg, target, read_only)
+            return True
+        except (psycopg.OperationalError, psycopg.InterfaceError):
+            return False  # Only reconnect before handing the session to any business SQL.
+
+    key = (sha256(dsn.encode()).digest(), target, read_only, timeout)
+    session = pool.checkout(key, lambda: _open(dsn, target, read_only, False, timeout), check)
+    try:
+        if _receipt(path) != receipt:
+            raise ValueError("Workspace changed while waiting for a PostgreSQL connection")
+        return Connection(session.pg, path, target, implicit, pool, session)
+    except BaseException:
+        pool.release(session)
+        raise
 
 
 _ORDER_TOKENS = re.compile(r"""'(?:[^']|'')*'|"(?:""|[^"])*"|\border\s+by\b|[\w]+|[^\s]""", re.I)
@@ -186,6 +256,8 @@ class Cursor:
         return self.cur.rowcount
 
     def execute(self, sql, args=()):
+        if self.db.pg is None:
+            raise sqlite3.ProgrammingError("Closed PostgreSQL connection")
         import psycopg
         sql = sql.strip().rstrip(";")
         cmd = " ".join(sql.upper().split())
@@ -253,8 +325,9 @@ class Cursor:
 
 
 class Connection:
-    def __init__(self, pg, path, target, implicit):
+    def __init__(self, pg, path, target, implicit, pool=None, session=None):
         self.pg, self.path, self.implicit = pg, Path(path).resolve(), implicit
+        self._pool, self.session = pool, session
         self.schema, self.workspace = target
         self.read_schema = self.schema
         self.row_factory = sqlite3.Row
@@ -285,7 +358,14 @@ class Connection:
         self.pg.execute("ROLLBACK")
 
     def close(self):
-        self.pg.close()
+        if self.pg is None:
+            return
+        pg, self.pg = self.pg, None
+        if self._pool is None:
+            pg.close()
+        else:
+            session, self.session = self.session, None
+            self._pool.release(session)
 
     def execute(self, sql, args=()):
         return self.cursor().execute(sql,args)

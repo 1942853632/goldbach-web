@@ -87,7 +87,7 @@ def _connect(path, write=False):
     # mode=ro before the first -shm exists. rw never creates a missing database.
     # Only working copies pass _paths. Readers still forbid every SQL write.
     from ..core_postgres import connect
-    pg = connect(path, read_only=not write)
+    pg = connect(path, read_only=not write, pooled=True)
     if pg is not None:
         return pg
     db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=10)
