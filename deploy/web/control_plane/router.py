@@ -16,7 +16,7 @@ import re
 import time
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import bridge, ci_v4, console, policy
@@ -367,6 +367,32 @@ class ControlPlane:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         handler.reply(status, raw, "application/json")
 
+    def _console_view(
+        self, path: str, require_auth: Callable[[str], dict[str, Any]], query: console.Query,
+    ) -> dict[str, Any]:
+        """Resolve a read-only view and enforce the scope for this request."""
+        match path.removeprefix("/api/v1/console/"):
+            case "session":
+                return console.session(self.store, require_auth("publish"))
+            case "overview":
+                return console.overview(self.store, require_auth("publish"), query("range", "24h"))
+            case "dispatch":
+                return console.dispatch(self.store, require_auth("publish"))
+            case "submissions":
+                return console.submissions(self.store, require_auth("publish"), query)
+            case "jobs":
+                return console.jobs(self.store, require_auth("publish"), query)
+            case "records":
+                require_auth("admin")
+                return console.records(self.app_view, query)
+            case "services":
+                require_auth("admin")
+                return console.services(self.app_view)
+            case "audit":
+                require_auth("admin")
+                return console.audit(self.store, query)
+        raise StoreError("not_found", f"unknown GET {path}", status=404)
+
     def handle_request(self, handler: Any, method: str) -> None:
         parsed = urlparse(handler.path)
         path = unquote(parsed.path).rstrip("/") or "/"
@@ -405,32 +431,8 @@ class ControlPlane:
                 if path == "/api/v1/whoami":
                     self._send_json(handler, 200, require_auth())
                     return
-                if path == "/api/v1/console/session":
-                    self._send_json(handler, 200, console.session(self.store, require_auth("publish")))
-                    return
-                if path == "/api/v1/console/overview":
-                    actor = require_auth("publish")
-                    self._send_json(handler, 200, console.overview(self.store, actor, q1("range", "24h")))
-                    return
-                if path == "/api/v1/console/submissions":
-                    actor = require_auth("publish")
-                    self._send_json(handler, 200, console.submissions(self.store, actor, q1))
-                    return
-                if path == "/api/v1/console/jobs":
-                    actor = require_auth("publish")
-                    self._send_json(handler, 200, console.jobs(self.store, actor, q1))
-                    return
-                if path == "/api/v1/console/records":
-                    require_auth("admin")
-                    self._send_json(handler, 200, console.records(self.app_view, q1))
-                    return
-                if path == "/api/v1/console/services":
-                    require_auth("admin")
-                    self._send_json(handler, 200, console.services(self.app_view))
-                    return
-                if path == "/api/v1/console/audit":
-                    require_auth("admin")
-                    self._send_json(handler, 200, console.audit(self.store, q1))
+                if path.startswith("/api/v1/console/"):
+                    self._send_json(handler, 200, self._console_view(path, require_auth, q1))
                     return
                 if path == "/api/v1/desks":
                     viewer = optional_auth()

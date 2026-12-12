@@ -21,6 +21,7 @@ except ImportError:
 from . import community_showcase, core_postgres, static_release
 from .board import accepts_gzip, desk_has_task, public_verdicts, verdict_summary
 from .community import QR_CODES, qr_asset
+from .desk.workbench import online_counts
 from .logging_util import emit_event
 from .pages import (
     TWIN_PRIMES_SLUG,
@@ -120,11 +121,7 @@ class GetRoutesMixin:
             if not app.ZHIHU.is_site_admin(self.headers):
                 return self.reply(403, b'{"error":"admin_required"}')
             now = int(time.time())
-            workers = {
-                (handle, instance)
-                for desk in app.DESKS.values()
-                for handle, instance in desk.online_workers(now)
-            }
+            instances, handles = online_counts(app.DESKS, now)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"workbench_unavailable"}')
         return self.reply(
@@ -132,8 +129,8 @@ class GetRoutesMixin:
             json.dumps({
                 "observed_at": now,
                 "window_seconds": WORKBENCH_WINDOW,
-                "online_instances": len(workers),
-                "online_handles": len({h for h, _ in workers}),
+                "online_instances": instances,
+                "online_handles": handles,
             }).encode(),
         )
 

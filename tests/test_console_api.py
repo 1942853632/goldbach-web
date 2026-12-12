@@ -11,8 +11,10 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from deploy.web.control_plane import console
 from deploy.web.control_plane.router import ControlPlane
 from deploy.web.control_plane.store import PlatformStore
+from deploy.web.desk.workbench import online_counts
 
 if __package__:
     from . import test_postgres_core as pg
@@ -44,7 +46,7 @@ class ConsoleTests(unittest.TestCase):
     def test_all_reads_enforce_live_management_scopes(self):
         worker = self.store.issue_token("worker", ["submit", "worker", "priority_queue"])["token"]
         expired = self.store.issue_token("expired", ["admin"], ttl_seconds=-5)["token"]
-        for path in ("session", "overview", "submissions", "audit", "jobs", "records?kind=bans", "services"):
+        for path in ("session", "overview", "dispatch", "submissions", "audit", "jobs", "records?kind=bans", "services"):
             with self.subTest(path=path):
                 request(self.router, path, status=401)
                 request(self.router, path, worker, 403)
@@ -56,6 +58,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(actor["can_manage_tokens"])
         self.store.update_token_scopes(actor["token_id"], ["submit"])
         request(self.router, "overview", self.member, 403)
+        request(self.router, "dispatch", self.member, 403)
         self.store.revoke_token(actor["token_id"])
         request(self.router, "session", self.member, 401)
 
@@ -124,6 +127,31 @@ class ConsoleTests(unittest.TestCase):
                 VALUES(?,?,?,?,'verify','{}','v4','do not expose')
             """, [("old", "b", "goldbach", 0), ("latest", "b", "goldbach", 1), ("private", "f", "erdos", 2)])
 
+    def test_dispatch_returns_scoped_queue_and_worker_roster(self):
+        now = 1_800_123_456
+        self.seed(now)
+        with self.store._tx():
+            db = self.store._conn
+            db.execute("INSERT INTO workers(worker_id,actor_id,last_seen_at) VALUES('node-a',1,?)", (now,))
+            db.execute("UPDATE jobs SET ci_v4_next_retry_at=? WHERE id='old'", (now + 60,))
+            db.execute("UPDATE jobs SET ci_v4_dispatched_at=? WHERE id='private'", (now,))
+        # Alternate scopes to exercise both cached views and their isolation.
+        with patch("time.time", return_value=now):
+            for token in (self.member, self.admin, self.member):
+                with self.subTest(public_only=token == self.member):
+                    data = request(self.router, "dispatch", token)
+                    public = token == self.member
+                    self.assertIs(data["public_only"], public)
+                    self.assertEqual(data["workers"], self.store.list_workers())
+                    self.assertEqual(data["workers_online"], 1)
+                    self.assertEqual(data["jobs"], {"queued": 2 if public else 3})
+                    self.assertEqual(data["ci_v4_inflight"], 2 if public else 3)
+                    self.assertEqual(data["ci_queue"], {
+                        "v3_queued": 0, "v3_running": 0, "v4_ready": 1,
+                        "v4_retry": 1, "v4_dispatched": 0 if public else 1, "v4_running": 0,
+                    })
+                    self.assertNotIn("do not expose", json.dumps(data))
+
     def test_scope_aware_counts_and_dense_trends(self):
         now = 1_800_123_456
         self.seed(now)
@@ -151,6 +179,56 @@ class ConsoleTests(unittest.TestCase):
         # Global public overview must not pick up the console's reserve counts.
         self.assertEqual(self.store.overview(public_only=True)["tasks"]["open"], 2)
 
+    def test_progress_uses_global_prerequisites_but_counts_only_visible_tasks(self):
+        self.seed(1_800_123_456)
+        with self.store._tx():
+            db = self.store._conn
+            db.execute("UPDATE tasks SET status='proved' WHERE id='removed'")
+            db.executemany("""
+                INSERT INTO tasks(id,desk,status,depends_on_json,visibility,module,file,statement,statement_sha256,
+                                  opened_at,created_at,updated_at)
+                VALUES (?,'goldbach',?,?,?,?,?,'statement','digest',0,0,0)
+            """, [
+                (key, state, json.dumps(deps), vis, key, key)
+                for key, state, deps, vis in (
+                    ("dep-refuted", "refuted", [], "public"),
+                    ("ref-blocked", "open", ["proof", "dep-refuted"], "public"),
+                    ("missing", "open", ["undefined"], "public"),
+                    ("ready1", "open", ["proof", "removed"], "public"),
+                    ("ready2", "open", ["proof", "removed"], "reserve"),
+                    ("invisible", "open", [], "deleted"),
+                )
+            ])
+        page = request(self.router, "overview", self.member)
+        desks = {desk["slug"]: desk for desk in page["desks"]}
+        self.assertEqual(desks["goldbach"]["ready"], 4)
+        self.assertEqual(desks["goldbach"]["open"], 7)
+        self.assertEqual(desks["goldbach"]["refuted"], 1)
+        self.assertNotIn("legendre", desks)
+        with self.store._tx():
+            db.execute("UPDATE tasks SET status='refuted' WHERE id='removed'")
+        changed = request(self.router, "overview", self.member)
+        self.assertEqual(next(d for d in changed["desks"] if d["slug"] == "goldbach")["ready"], 2)
+
+    def test_pages_count_and_select_in_one_statement_with_exact_empty_totals(self):
+        self.seed(1_800_123_456)
+        for api, total in ((console.submissions, 3), (console.jobs, 2)):
+            with self.subTest(api=api.__name__):
+                actor = {"scopes": ["publish"]}
+                statements = []
+                self.store._conn.set_trace_callback(statements.append)
+                try:
+                    page = api(self.store, actor, {"limit": "1"}.get)
+                finally:
+                    self.store._conn.set_trace_callback(None)
+                self.assertEqual(len(statements), 1)
+                self.assertEqual(page["total"], total)
+                self.assertNotIn("match_count", page[api.__name__][0])
+                empty = api(self.store, actor, {"offset": str(total)}.get)
+                self.assertEqual(empty["total"], total)
+                self.assertEqual(empty[api.__name__], [])
+                self.assertEqual(api(self.store, actor, {"desk": "unknown"}.get)["total"], 0)
+
     def test_paginated_submissions_respect_original_and_current_desk(self):
         self.seed(1_800_123_456)
         rows = request(self.router, "submissions?limit=1&offset=1", self.member)
@@ -174,6 +252,31 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(request(self.router, "jobs?desk=erdos", self.member)["total"], 0)
         self.assertEqual(request(self.router, "jobs?desk=erdos", self.admin)["total"], 1)
 
+    def test_job_point_and_scan_visibility_match_and_recheck_after_moves(self):
+        self.seed(1_800_123_456)
+        with self.store._tx():
+            self.store._conn.executemany("""
+                INSERT INTO jobs(id,target_id,kind,desk,created_at,payload_json) VALUES(?,?,?,?,10,'{}')
+            """, [
+                ("hidden-desk", "b", "verify", "erdos"),
+                ("hidden-source", "f", "verify", "goldbach"),
+                ("missing-target", "missing", "verify", "goldbach"),
+                ("assembly", "missing", "assembly", "goldbach"),
+            ])
+        def visible(filters=""):
+            return [row["id"] for row in request(self.router, "jobs?" + filters, self.member)["jobs"]]
+        self.assertEqual(visible(), ["assembly", "latest", "old"])
+        self.assertEqual(visible("state=active"), visible())
+        self.assertEqual(visible("id=hidden-desk"), [])
+        self.assertEqual(visible("id=hidden-source"), [])
+        submission = request(self.router, "submissions?state=running", self.member)["submissions"][0]
+        self.assertEqual(submission["job_id"], "latest")
+        with self.store._tx():
+            self.store._conn.execute("UPDATE tasks SET desk='erdos' WHERE id='open'")
+        self.assertEqual(visible(), ["assembly"])
+        self.assertEqual(visible("id=latest"), [])
+        self.assertEqual(request(self.router, "submissions?task_id=open", self.member)["total"], 0)
+
     def test_audit_has_bounded_filters_and_no_detail_payloads(self):
         with self.store._tx():
             self.store._audit_locked("task.close", "Alice", "L-1", {"secret": self.admin})
@@ -189,6 +292,19 @@ class ConsoleTests(unittest.TestCase):
         for q in ("%", "private note", "' OR 1=1 --"):
             self.assertEqual(request(self.router, "audit?" + urlencode({"q": q}), self.admin)["total"], 0)
 
+    def test_audit_totals_cover_actions_beyond_the_selector_limit(self):
+        with self.store._tx():
+            for n in range(210):
+                self.store._audit_locked(f"test.{n:03d}", "Alice", f"L-{n}")
+            self.store._audit_locked("test.209", "Bob", "L-extra")
+        page = request(self.router, "audit?action=test.209&q=alice", self.admin)
+        self.assertEqual(len(page["actions"]), 200)
+        self.assertNotIn("test.209", page["actions"])
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["events"][0]["target"], "L-209")
+        empty = request(self.router, "audit?action=test.209&offset=2", self.admin)
+        self.assertEqual((empty["total"], empty["events"]), (2, []))
+
     def test_invalid_inputs(self):
         for query in ("overview?range=12h", "audit?limit=101", "audit?offset=-1", "audit?q=%00",
                       "submissions?state=bogus", "submissions?offset=cat", "submissions?limit=0"):
@@ -196,6 +312,44 @@ class ConsoleTests(unittest.TestCase):
 
 
 class ThreeDatabaseConsoleTests(unittest.TestCase):
+    def test_workbench_uses_one_read_and_only_counts_mounted_active_pairs(self):
+        from deploy.desk import Desk, WORKBENCH_WINDOW
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        now = 4000
+        raw_copy(work)
+        with closing(sqlite3.connect(work / "goldbach.sqlite3")) as db, db:
+            # "old" is a real lease on both desks. A session must use the
+            # handle from its own desk, and stale/expired sessions must not count.
+            db.execute("UPDATE goldbach_leases SET handle='Bob' WHERE desk='erdos'")
+            db.executemany("""
+                INSERT INTO goldbach_leases(desk,lease_seq,token_hash,gap,statement_sha256,handle,ip_key,
+                                            claimed_at,expires_at,absolute_expires_at,submitted_at,finished_at,released_at)
+                VALUES('goldbach',?,?,'g','sha-g','A','ip',0,?,8000,?,?,?)
+            """, [(21, "second", 8000, None, None, None), (22, "expired", now, None, None, None),
+                  (23, "stale", 8000, None, None, None), (24, "submitted", 8000, 1, None, None),
+                  (25, "finished", 8000, None, 1, None), (26, "released", 8000, None, None, 1)])
+            db.executemany("INSERT INTO workbench_sessions VALUES(?,?,?,?)", [
+                ("goldbach", "old", "one", now),
+                ("goldbach", "second", "two", now - WORKBENCH_WINDOW + 1),
+                ("erdos", "old", "three", now),
+                ("goldbach", "stale", "stale", now - WORKBENCH_WINDOW),
+                *(("goldbach", k, k, now) for k in ("expired", "submitted", "finished", "released")),
+            ])
+        bootstrap(work)
+        desks = {k: Desk.from_three_db(work, [], b"test", slug=k) for k in ("goldbach", "erdos")}
+        core = desks["goldbach"].three_db_lifecycle
+        with patch.object(core, "_db", wraps=core._db) as opened:
+            self.assertEqual(online_counts(desks, now), (3, 2))
+            opened.assert_called_once_with(core.core_path)
+        self.assertEqual(online_counts({"goldbach": desks["goldbach"]}, now), (2, 1))
+        with closing(sqlite3.connect(work / "goldbach.sqlite3")) as db, db:
+            db.execute("UPDATE goldbach_leases SET handle='a' WHERE desk='erdos'")
+            db.execute("UPDATE workbench_sessions SET instance='one' WHERE desk='erdos'")
+        self.assertEqual(online_counts(desks, now), (2, 1))
+        custom = SimpleNamespace(online_workers=lambda ts: [("a", "one"), ("b", "other")])
+        self.assertEqual(online_counts({**desks, "custom": custom}, now), (3, 2))
+        self.assertEqual(online_counts({}, now), (0, 0))
+
     def test_active_sqlite_core_without_optional_flag_tables(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         work = root / "work"
@@ -250,6 +404,14 @@ class PostgresConsoleTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture)
         rows = get("submissions?handle=console-publish")
         self.assertEqual(rows["total"], 1)
         self.assertEqual(rows["submissions"][0]["job_id"], created["job_id"])
+        dispatch = get("dispatch")
+        self.assertTrue(dispatch["public_only"])
+        self.assertIn("v4_ready", dispatch["ci_queue"])
+        self.assertIsInstance(dispatch["workers"], list)
+        self.assertFalse(get("dispatch", "admin")["public_only"])
+        self.assertEqual(get("submissions?offset=1")["total"], 1)
+        self.assertEqual(get("submissions?offset=1")["submissions"], [])
+        self.assertEqual(get("jobs?id=" + created["job_id"])["total"], 1)
         self.assertEqual(sum(t["total"] for t in get("overview")["trend"]), 1)
         self.assertEqual(get("audit?q=token.issue", "admin")["total"], 2)
         self.assertGreaterEqual(get("jobs")["total"], 1)
