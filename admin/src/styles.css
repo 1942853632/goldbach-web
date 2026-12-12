@@ -10,7 +10,6 @@
 * {box-sizing:border-box}
 body {margin:0;background:var(--page);font-variant-numeric:tabular-nums}
 body > footer {display:none}
-body:has(> aside[role=status]) {--banner:40px}
 body > aside[role=status] {min-height:40px;position:sticky;top:0;z-index:5}
 body:has(dialog[open]) {overflow:hidden}
 ::selection {background:#dbd9ff}
