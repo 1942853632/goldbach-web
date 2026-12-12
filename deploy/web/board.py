@@ -371,10 +371,7 @@ def global_graph_snapshot(cache, desks):
         global_gaps = {}
         for desk in desks.values():
             global_gaps.update(desk.gaps)
-        global_dependents = {}
-        for gid, gap in global_gaps.items():
-            for dep in gap.get("depends_on") or ():
-                _add_dependent(global_dependents, dep, gid)
+        global_dependents = reductions.DependencyIndex(global_gaps)
         cache.global_graph = (time.monotonic() + GLOBAL_GRAPH_TTL, global_gaps, global_dependents)
     return global_gaps, global_dependents
 

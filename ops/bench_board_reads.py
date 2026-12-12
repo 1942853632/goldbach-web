@@ -114,6 +114,14 @@ def benchmark(root, tasks, verdicts, desks, rounds):
         desk, desk, data, {"route": "algebra", "state": "chain", "focus": f"L-goldbach-{tasks // 2}"}))
     fanout = [{"id": str(i), "resolved": False, "depends_on": ["base"]} for i in range(tasks)]
     ms["shared_dependency"] = measure(lambda: board.snapshot_meta({"gaps": fanout, "counts": data["counts"]}))
+    # Cap the synthetic chain so testing revisions that repeatedly scan the
+    # entire graph remains practical. Include the cost of preparing the index.
+    length = result["static_lemmas"] = min(tasks, 480)
+    chain = {i: {"role": "lemma", "depends_on": [i-1] if i else []} for i in range(length)}
+    chain[length] = {"role": "target", "depends_on": [length-1]}
+    retire = lambda: board.reductions.superseded_static_tasks(chain, {length})
+    assert retire() == set(range(length))
+    ms["settled_chain"] = measure(retire)
     now = int(time())
     with closing(sqlite3.connect(desk.display_db)) as db, db:
         db.executemany("""INSERT INTO task_display_leases(
