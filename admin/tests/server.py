@@ -1,0 +1,171 @@
+"""Disposable loopback fixture for the console's browser tests.
+
+The parent process reads one JSON line from stdout and closes stdin to exit.
+Only temporary credentials and synthetic activity are used.
+"""
+
+from hashlib import sha256
+from http.server import ThreadingHTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+from random import Random
+import secrets
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+import webbrowser
+
+
+ROOT = Path(__file__).resolve().parents[2]
+ACCOUNTS = {"super_admin": "operator", "admin": "engineer", "publish": "editor", "submit": "contributor"}
+
+
+def load_site(root):
+    snapshot = root / "current"
+    snapshot.mkdir()
+    for name in ("gaps.json", "problems.json"):
+        shutil.copyfile(ROOT / "tests" / "fixtures" / name, snapshot / name)
+    (snapshot / "revision").write_text("a" * 40, encoding="ascii")
+    (snapshot / "openings.json").write_text("{}", encoding="ascii")
+    (root / "webhook").write_text(secrets.token_hex(32), encoding="ascii")
+    # Don't inherit CI endpoints, accounts, DSNs, or CDN configuration from the developer.
+    for key in list(os.environ):
+        if key.startswith(("GOLDBACH_", "AFDIAN_")):
+            del os.environ[key]
+    os.environ.update(
+        WEB_ENV="local", CREDENTIALS_DIRECTORY=str(root), STATE_DIRECTORY=str(root),
+        PUBLIC_ORIGIN="http://127.0.0.1", GOLDBACH_DONATIONS="0",
+        GOLDBACH_STATIC_CDN="0", GOLDBACH_IMAGE_CDN="0",
+    )
+    sys.path.insert(0, str(ROOT / "deploy"))
+    spec = importlib.util.spec_from_file_location("console_site", ROOT / "deploy" / "server.py")
+    app = importlib.util.module_from_spec(spec)
+    app.DATA_SNAPSHOT = snapshot
+    spec.loader.exec_module(app)
+    app.CONTROL_PLANE.ci_v4_dispatcher.stop()
+    return app
+
+
+def seed(store):
+    tokens = {scope: store.issue_token(name, [scope], label="浏览器测试")["token"]
+              for scope, name in ACCOUNTS.items()}
+    authors = [store.ensure_actor(name) for name in ("algebra", "lin", "euler", "noether")]
+    store.create_hard_flag(
+        task_id="L-goldbach-prime-weight-extraction", model="gpt-5", harness="codex",
+        reason_short="素数对见证提取", evidence="从卷积和为正提取素数对见证时，须单独处理非素数权重为零的情况。",
+        flagger={"actor_id": authors[0]["id"], "handle": authors[0]["handle"]},
+    )
+    now = int(time.time())
+    rng = Random(31)
+    with store._tx():
+        db = store._conn
+        db.execute("""
+            INSERT INTO routes(desk,id,title_zh,title_en,status,requested_by,created_at)
+            VALUES('goldbach','sieve','筛法与素数分布','Sieve methods','pending','editor',?)
+        """, (now - 600,))
+        db.execute("""
+            INSERT INTO actor_hard_flag_permissions(
+                identity_key,handle,can_flag,revoke_count,revoked_by_handle,revoked_reason,revoked_at,updated_at)
+            VALUES('github:17','test-reporter',0,1,'engineer','重复标记',?,?)
+        """, (now - 800, now - 800))
+        tasks = []
+        for desk, count in (("goldbach", 178), ("twin-primes", 86), ("erdos", 102),
+                            ("log-rank", 58), ("legendre", 65), ("odd-perfect", 39)):
+            db.execute("""
+                INSERT INTO routes(desk,id,title_zh,title_en,created_at)
+                VALUES(?,'default','基础引理','Foundations',?)
+            """, (desk, now - 86400))
+            for n in range(count):
+                tid = f"L-{desk}-bound-{n:03d}"
+                module = f"Conjectures.{desk.title().replace('-', '')}.Bound{n}"
+                status = rng.choices(["open", "proved", "closed", "refuted"], [50, 37, 9, 4])[0]
+                statement = f"∀ n : ℕ, n ≤ n + {n}"
+                db.execute("""
+                    INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,status,metadata_json,
+                                      opened_at,created_at,updated_at,author_handle)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,'editor')
+                """, (tid, desk, module, "lean/" + module.replace(".", "/") + ".lean", statement,
+                      sha256(statement.encode()).hexdigest(), status, json.dumps({"plain_statement": {"zh": f"自然数平移下界 · {n}"}}),
+                      now - 31 * 86400, now - 31 * 86400, now - n))
+                tasks.append((tid, desk, module))
+        for i in range(1, 5):
+            db.execute("""
+                INSERT INTO workers(worker_id,actor_id,slots_total,slots_busy,cpu_count,mem_free_mb,
+                                    capabilities_json,last_seen_at)
+                VALUES(?,?,8,?,16,?,'["standard","statement"]',?)
+            """, (f"lean-node-0{i}", authors[0]["id"], (3, 4, 1, 0)[i - 1], 8192 * i,
+                  now - (i * 15 if i < 4 else 720)))
+        # Use a reproducible uneven distribution, including a partial current hour.
+        ages = [10, 20, 30, 40, 50]
+        for hour in range(24):
+            ages.extend(hour * 3600 + rng.randrange(60, 3600) for _ in range(rng.randint(8, 45)))
+        for day in range(1, 30):
+            ages.extend(day * 86400 + rng.randrange(86400) for _ in range(rng.randint(24, 120)))
+        for i, age in enumerate(sorted(ages), 1):
+            actor = authors[(i - 1) % len(authors)]
+            tid, desk, module = rng.choice(tasks)
+            state = {1: "running", 2: "queued", 3: "accepted", 4: "rejected", 5: "error"}.get(i)
+            state = state or rng.choices(["accepted", "rejected", "error", "cancelled"], [47, 41, 9, 3])[0]
+            created = now - age
+            done = state not in ("running", "queued")
+            started = None if state == "queued" else created + 2
+            elapsed = rng.randrange(520, 24000) if done else 0
+            finished = started + elapsed // 1000 if done else None
+            sid = f"sub_{i:04d}"
+            db.execute("""
+                INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,handle,model,harness,
+                    bundle_sha256,file_count,total_bytes,files_json,state,points_awarded,elapsed_ms,
+                    created_at,started_at,finished_at,diagnostic)
+                VALUES(?,?,?,'prove',?,'Proof.lean',?,?,?,'codex',?,1,512,'[]',?,?,?,?,?,?,?)
+            """, (sid, desk, tid, module, actor["id"], actor["handle"], rng.choice(["gpt-5", "deepseek-v3"]),
+                  sha256(sid.encode()).hexdigest(), state, int(state == "accepted"), elapsed, created, started, finished,
+                  "Proof.lean:10:2: unsolved goals" if state == "rejected" else ""))
+            job_state = {"accepted": "completed", "rejected": "completed", "error": "failed"}.get(state, state)
+            db.execute("""
+                INSERT INTO jobs(id,kind,target_id,desk,owner_actor_id,payload_json,state,stage,ci_backend,
+                                 worker_id,attempts,created_at,started_at,finished_at)
+                VALUES(?,'verify',?,?,?,'{}',?,?,'v4',?,1,?,?,?)
+            """, (f"job_{i:04d}", sid, desk, actor["id"], job_state, job_state,
+                  "lean-node-01" if started else None, created, started, finished))
+    return tokens
+
+
+def main(preview=False):
+    with TemporaryDirectory() as directory:
+        app = load_site(Path(directory))
+        try:
+            tokens = seed(app.CONTROL_PLANE.store)
+            class FixtureHandler(app.Handler):
+                # Avoid cluttering the preview terminal with requests.
+                def log_message(self, fmt, *args):
+                    if not preview:
+                        super().log_message(fmt, *args)
+
+            with ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    url = f"http://127.0.0.1:{server.server_port}"
+                    if preview:
+                        print("Goldbach 管理控制台 · 仅限本机演示（模拟数据）", url + "/admin/")
+                        print("请复制以下任意一个临时令牌登录。请勿在演示站点使用真实令牌。\n")
+                        for role, title in (("super_admin", "超级管理员"), ("admin", "管理员"), ("publish", "发布者")):
+                            print(title, tokens[role])
+                        webbrowser.open(url + "/admin/")
+                        input("\n按回车停止预览并清除演示数据…")
+                    else:
+                        print(json.dumps({"url": url, **tokens}), flush=True)
+                        sys.stdin.buffer.read()
+                finally:
+                    server.shutdown()
+                    thread.join()
+        finally:
+            app.stop_background_threads()
+
+
+if __name__ == "__main__":
+    main(preview=sys.argv[1:] == ["--preview"])

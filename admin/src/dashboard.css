@@ -1,0 +1,110 @@
+.overview.stack {gap:19px}
+.stats {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:17px}
+.stat.panel {position:relative;display:block;padding:19px 21px 17px;color:var(--ink);transition:box-shadow .2s,border-color .2s}
+a.stat.panel:hover {box-shadow:0 4px 16px #26276b0c;border-color:#cecbff}
+.stat-name {display:flex;align-items:center;color:#596279;font-weight:500;font-size:14px;line-height:24px}
+.stat-icon {display:inline-grid;place-items:center;width:36px;height:36px;border-radius:10px;flex:none}
+.stat-name .stat-icon {position:absolute;right:19px;top:17px}
+.stat-icon svg.lucide {width:19px;height:19px;stroke-width:1.9}
+.stat-icon.c0 {color:#6353e8;background:#efedff}
+.stat-icon.c1 {color:#049f7c;background:#e6f8f3}
+.stat-icon.c2 {color:#3377e7;background:#e9f2ff}
+.stat-icon.c3 {color:#e18a1c;background:#fff4e1}
+.stat-value {font-size:32px;font-weight:650;letter-spacing:-.9px;margin:6px 0 8px;line-height:1.23}
+.stat-foot {font-size:12.5px;color:var(--muted);line-height:1.6}
+.overview-row {display:grid;grid-template-columns:minmax(0,1.78fr) minmax(335px,1fr);gap:19px}
+.overview-row .panel-head {border-bottom:0;padding:18px 22px 12px;min-height:54px}
+.overview .more,a.more {display:inline-flex;gap:3px;align-items:center;font-size:13px;color:var(--accent);font-weight:500}
+.overview .more svg,.more svg.lucide {width:14px;height:14px}
+.segmented {display:flex;gap:1px;border-radius:8px;background:#f3f4f9;padding:3px}
+.segmented button {min-height:26px;padding:3px 11px;border:0;font-weight:500;font-size:12px;color:var(--muted);background:transparent;box-shadow:none;border-radius:6px}
+.segmented button[aria-pressed=true] {background:white;color:var(--accent);box-shadow:0 1px 4px #3438641a}
+.chart-area {padding:0 22px 42px;user-select:none}
+.legend {display:flex;align-items:center;gap:18px;color:var(--muted);font-size:12px;margin:1px 0 23px}
+.legend span,.ring-labels a {display:flex;align-items:center;gap:7px}
+.legend i,.ring-labels i {border-radius:3px;display:block;width:9px;height:9px;background:#6156ed}
+.legend span + span i {background:#12b497}
+.plot {margin-left:37px;margin-right:16px;position:relative;height:clamp(176px,21vh,238px);cursor:crosshair}
+.plot > svg {position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.tick,.xtick {position:absolute;font-size:11px;color:#828ba0}
+.tick {width:100%;border-bottom:1px dashed var(--line);text-indent:-37px;height:0;line-height:0}
+.xtick {top:calc(100% + 11px);transform:translateX(-50%);white-space:nowrap}
+.guide {position:absolute;inset:0 auto 0 0;border-left:1px dashed #a8adc5;pointer-events:none}
+.guide b {position:absolute;border:2px solid white;border-radius:50%;width:10px;height:10px;left:-1px;transform:translate(-50%,-50%);box-shadow:0 1px 3px #11132d33}
+.tooltip {position:absolute;top:5%;left:12px;border-radius:8px;min-width:140px;white-space:nowrap;line-height:1.8;
+  padding:9px 12px;background:#191f35ed;color:white;font-size:12px;box-shadow:0 4px 10px #2123451a;z-index:1}
+.tooltip.flip {left:auto;right:12px}
+.distribution {display:flex;flex-direction:column}
+.ring-wrap {padding:10px 6% 20px;display:flex;align-items:center;justify-content:space-around;flex:1;gap:6%}
+.ring {width:51%;max-width:195px;aspect-ratio:1;display:grid;place-items:center;position:relative}
+.ring svg {width:100%;height:100%;position:absolute}
+.ring>div {text-align:center}
+.ring b {font-size:clamp(19px,1.7vw,28px);font-weight:650;letter-spacing:-.6px}
+.ring small {display:block;color:var(--muted);font-size:12px;margin-top:2px}
+.ring-labels {display:grid;gap:17px;min-width:113px;flex:1;max-width:165px}
+.ring-labels a {gap:8px;font-size:13px;white-space:nowrap;color:#626b80}
+.ring-labels a:hover {color:var(--accent)}
+.ring-labels b {margin-left:auto;font-weight:600;font-size:14px;color:var(--ink)}
+.recent table td {padding-block:12px}
+button.task-ref {max-width:clamp(145px,17vw,350px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;font-weight:500}
+.recent button.task-ref {color:#36405a}
+.recent button.task-ref:hover {color:var(--accent)}
+.shortcuts > a {display:flex;gap:12px;align-items:center;margin:0 22px;padding:13px 0;color:#39415a;font-size:14px}
+.shortcuts > a + a {border-top:1px solid #edf0f6}
+.shortcuts > a:last-child {margin-bottom:6px}
+.shortcuts > a:hover {color:var(--accent)}
+.shortcuts > a b {margin-left:auto;color:var(--ink);font-size:16px;font-weight:600}
+.shortcuts > a > svg,.shortcuts .panel-head > svg {color:#949db4}
+.shortcuts .stat-icon {width:32px;height:32px}
+.shortcuts .stat-icon svg {width:17px;height:17px}
+@media (max-width:1270px) {
+  .stats {gap:12px}
+  .stat.panel {padding:16px}
+  .stat-name .stat-icon {right:14px;top:14px;width:31px;height:31px}
+  .stat-icon svg.lucide {width:17px;height:17px}
+  .stat-foot {font-size:12px}
+  .overview-row {grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:14px}
+  .overview.stack {gap:14px}
+  .ring-wrap {padding:10px 5% 20px;gap:4%}
+  .ring-labels {min-width:102px}
+  .ring-labels a {font-size:12px}
+  .recent th,.recent td {padding-inline:10px}
+  .recent th:first-child,.recent td:first-child {padding-left:16px}
+  .recent button.task-ref {max-width:14vw}
+}
+@media (max-width:1090px) {
+  .ring-wrap {flex-direction:column;gap:14px}
+  .ring {width:139px}
+  .ring-labels {width:100%;grid-template-columns:repeat(2,1fr);gap:6px 17px;max-width:265px}
+  .overview-row {grid-template-columns:minmax(0,1fr) 278px}
+  .stat-value {font-size:28px}
+}
+@media (max-width:785px) {
+  .overview-row {grid-template-columns:minmax(0,1fr)}
+  .stats {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ring-wrap {flex-direction:row;gap:7%;padding:4px 7% 21px}
+  .ring-labels {width:auto;grid-template-columns:1fr;max-width:180px;gap:12px}
+  .ring {width:46%;max-width:160px}
+  .recent button.task-ref {max-width:31vw}
+  .plot {height:156px}
+  .overview-row .panel-head {padding:14px}
+  .overview-row .segmented button {padding-inline:7px}
+  .chart-area {padding-inline:13px}
+}
+@media (max-width:520px) {
+  .overview.stack,.stats,.overview-row {gap:10px}
+  .stat.panel {padding:13px}
+  .stat-name {font-size:13px;line-height:21px}
+  .stat-name .stat-icon {width:24px;height:24px;top:12px;right:12px;border-radius:7px}
+  .stat-name .stat-icon svg {width:15px;height:15px}
+  .stat-foot {font-size:11px}
+  .stat-value {font-size:26px;margin:6px 0 4px}
+  .legend {margin-bottom:20px}
+  .plot {margin-left:31px}
+  .tick {text-indent:-32px}
+  .tick,.xtick {font-size:10px}
+  .tooltip {font-size:10px;min-width:110px;padding:6px}
+  .recent th,.recent td {padding-inline:7px}
+  .recent th:last-child,.recent td:last-child {display:none}
+  .recent button.task-ref {max-width:34vw}
+}
