@@ -11,7 +11,7 @@ export function bootDirectoryLatex() {
   const main = document.querySelector('main');
   if (!main) return;
   for (const el of main.querySelectorAll('.problem-formula, .topic-formula')) {
-    renderMathIn(el);
+    renderMathIn(el, { wholeFormula: true });
   }
   for (const el of main.querySelectorAll('h1, h2, p')) {
     renderMathIn(el, { inlineOnly: true });
