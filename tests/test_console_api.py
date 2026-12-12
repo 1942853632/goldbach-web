@@ -27,7 +27,9 @@ else:
 
 
 def request(router, path, token="", status=200):
-    handler = _FakeHandler("GET", "/api/v1/console/" + path, token=token)
+    if not path.startswith("/"):
+        path = "/api/v1/console/" + path
+    handler = _FakeHandler("GET", path, token=token)
     router.handle_request(handler, "GET")
     if handler.status != status:
         raise AssertionError((handler.status, handler.json()))
@@ -47,7 +49,8 @@ class ConsoleTests(unittest.TestCase):
         worker = self.store.issue_token("worker", ["submit", "worker", "priority_queue"])["token"]
         expired = self.store.issue_token("expired", ["admin"], ttl_seconds=-5)["token"]
         for path in ("session", "overview", "overview?view=dashboard", "overview?view=progress",
-                     "dispatch", "submissions", "audit", "jobs", "records?kind=bans", "services"):
+                     "dispatch", "submissions", "audit", "jobs", "records?kind=bans", "services",
+                     "/api/v1/routes?view=console", "/api/v1/tasks?view=console"):
             with self.subTest(path=path):
                 request(self.router, path, status=401)
                 request(self.router, path, worker, 403)
@@ -241,6 +244,57 @@ class ConsoleTests(unittest.TestCase):
         self.store.revoke_token(actor["token_id"])
         request(self.router, path, self.admin, 401)
         request(self.router, "overview?view=progress", self.admin, 401)
+
+    def test_research_views_match_visible_desk_options_and_existing_filters(self):
+        self.seed(1_800_123_456)
+        with self.store._tx():
+            self.store._conn.executemany("""
+                INSERT INTO routes(desk,id,title_zh,title_en,status,created_at)
+                VALUES(?,'other','zh','en','pending',1)
+            """, [("erdos",), ("legendre",)])
+        paths = {
+            "routes": "/api/v1/routes?status=all",
+            "tasks": "/api/v1/tasks?visibility=all&status=all&limit=20",
+        }
+        fields = ("slug", "title_zh", "title_en", "visibility")
+        owner = self.store.issue_token("owner", ["super_admin"])["token"]
+        for token in (self.admin, self.member, owner):
+            rows = request(self.router, "/api/v1/desks?include_hidden=1", token)["desks"]
+            options = [{k: row[k] for k in fields} for row in rows]
+            slugs = {d["slug"] for d in options}
+            self.assertIn("erdos", slugs)
+            self.assertEqual("legendre" in slugs, token != self.member)
+            for key, path in paths.items():
+                with self.subTest(key=key, public=token == self.member):
+                    full = request(self.router, path, token)
+                    self.assertNotIn("desks", full)
+                    with patch.object(self.store, "list_desks", side_effect=AssertionError):
+                        data = request(self.router, path + "&view=console", token)
+                    allowed = [r for r in full[key] if r["desk"] in slugs]
+                    self.assertEqual(data, {**full, key: allowed, "desks": options})
+                    self.assertIn("erdos", {r["desk"] for r in data[key]})
+                    self.assertEqual(any(r["desk"] == "legendre" for r in data[key]), token != self.member)
+        path = paths["tasks"] + "&desk=goldbach&q=open&ready_only=1&summary=1"
+        filtered = request(self.router, path + "&view=console", self.member)
+        self.assertEqual([t["id"] for t in filtered["tasks"]], ["open"])
+        self.assertEqual(filtered["tasks"], request(self.router, path, self.member)["tasks"])
+        self.assertTrue(filtered["desks"])
+        empty = request(self.router, path + "&view=console&offset=20", self.member)
+        self.assertEqual(empty["tasks"], [])
+        self.assertEqual(empty["desks"], filtered["desks"])
+
+    def test_research_views_recheck_roles_on_every_read(self):
+        self.seed(1_800_123_456)
+        actor = request(self.router, "session", self.admin)
+        paths = ("/api/v1/tasks?view=console&visibility=all", "/api/v1/routes?status=all&view=console")
+        for path in paths:
+            self.assertIn("legendre", {d["slug"] for d in request(self.router, path, self.admin)["desks"]})
+        self.store.update_token_scopes(actor["token_id"], ["publish"])
+        for path in paths:
+            self.assertNotIn("legendre", {d["slug"] for d in request(self.router, path, self.admin)["desks"]})
+        self.store.revoke_token(actor["token_id"])
+        for path in paths:
+            request(self.router, path, self.admin, 401)
 
     def test_progress_uses_global_prerequisites_but_counts_only_visible_tasks(self):
         self.seed(1_800_123_456)
@@ -454,8 +508,9 @@ class PostgresConsoleTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture)
         tokens = {role: store.issue_token("console-" + role, [role])["token"] for role in ("admin", "publish")}
 
         def get(path, role="publish"):
-            status, headers, raw = self._req("GET", "/api/v1/console/" + path,
-                                             headers={"X-Goldbach-Token": tokens[role]})
+            if not path.startswith("/"):
+                path = "/api/v1/console/" + path
+            status, headers, raw = self._req("GET", path, headers={"X-Goldbach-Token": tokens[role]})
             self.assertEqual(status, 200, raw)
             self.assertEqual(headers["Cache-Control"], "no-store")
             return json.loads(raw)
@@ -465,6 +520,11 @@ class PostgresConsoleTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture)
         self.assertEqual(get("overview?view=progress")["tasks"]["open"], 1)
         self.assertEqual(get("overview?view=dashboard")["recent"], [])
         task = store.list_tasks(desk="goldbach", limit=1)["tasks"][0]
+        tasks = get("/api/v1/tasks?view=console&desk=goldbach&limit=1")
+        routes = get("/api/v1/routes?view=console&status=all")
+        self.assertEqual(tasks["tasks"][0]["id"], task["id"])
+        self.assertEqual(tasks["desks"], routes["desks"])
+        self.assertIn("goldbach", {d["slug"] for d in routes["desks"]})
         created = store.create_submission(
             task_id=task["id"], kind="prove", actor=store.authenticate_token(tokens["publish"]),
             files={task["file"]: f"theorem demo : {task['statement']} := by sorry_free_proof\n".encode()},

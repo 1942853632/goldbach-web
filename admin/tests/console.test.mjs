@@ -115,6 +115,11 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       assert.equal(overviewViews.at(-1),'progress')
       assert.deepEqual(requests.slice(before).filter(p=>p.startsWith('/api/v1/')),['/api/v1/console/overview'])
     }
+    if (id==='tasks' || id==='routes') {
+      const picker = page.getByRole('combobox',{name:id==='tasks'?'研究桌':'所属研究桌',exact:true})
+      await picker.locator('option[value="goldbach"]').waitFor({state:'attached'})
+      assert.deepEqual(requests.slice(before).filter(p=>p.startsWith('/api/v1/')),['/api/v1/'+id])
+    }
     if (id==='workers') {
       await page.getByRole('heading',{name:'全部作业调度'}).waitFor()
       await page.getByRole('heading',{name:'CI v4 作业阶段'}).waitFor()
@@ -143,8 +148,30 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
     }
     if(['progress','desks','tasks','runtime','submissions','workers','policy'].includes(id)) await snap(id,id==='runtime'||id==='workers')
   }
+  const linked = requests.length
+  await page.evaluate(()=>{ location.hash='tasks?desk=goldbach&status=open&ready_only=1' })
+  await page.locator('.rs-task').first().waitFor()
+  const desk = page.getByRole('combobox',{name:'研究桌',exact:true})
+  assert.equal(await desk.inputValue(),'goldbach')
+  assert.equal(await page.getByLabel('任务状态').inputValue(),'open')
+  assert.ok(await page.getByLabel('仅就绪').isChecked())
+  await button('下一页').click()
+  await page.getByText(/^2 \/ \d+$/).waitFor()
+  assert.equal(await desk.inputValue(),'goldbach')
+  assert.deepEqual(requests.slice(linked).filter(p=>p.startsWith('/api/v1/')),['/api/v1/tasks','/api/v1/tasks'])
+  // An older service ignores view=console, so the picker still needs its original lookup.
+  const oldRoutes = url=>url.pathname==='/api/v1/routes' && url.searchParams.get('view')==='console'
+  await page.route(oldRoutes, async route=>{
+    const url = new URL(route.request().url())
+    url.searchParams.delete('view')
+    await route.fulfill({response:await route.fetch({url:url.href})})
+  })
+  const fallback = requests.length
   await visit('routes')
   const pending = page.locator('tr').filter({hasText:'筛法与素数分布'})
+  await pending.waitFor()
+  assert.deepEqual(requests.slice(fallback).filter(p=>p.startsWith('/api/v1/')),['/api/v1/routes','/api/v1/desks'])
+  await page.unroute(oldRoutes)
   await pending.getByText('通过',{exact:true}).click()
   await button('通过路线').click()
   await pending.getByText('已通过').waitFor()

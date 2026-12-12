@@ -40,6 +40,20 @@ def dispatch(store: PlatformStore, actor: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def research_list(store: PlatformStore, key: str, result: dict[str, Any], *, include_deleted: bool) -> dict[str, Any]:
+    # Task and route filters need only the desk labels and visibility. Keep
+    # profiles and catalogue-wide task counts on the dedicated desks page.
+    where = "" if include_deleted else "WHERE visibility IN ('public','reserve')"
+    with store._read_core(short=True) as db:
+        rows = db.execute(f"SELECT slug, title_zh, title_en, visibility FROM desks {where} ORDER BY slug").fetchall()
+    desks = [dict(row) for row in rows]
+    # A route can outlive its desk. Apply the desk picker boundaries on the
+    # server too, including a desk hidden since the list was read.
+    visible = {d["slug"] for d in desks}
+    items = [item for item in result[key] if item["desk"] in visible]
+    return {**result, key: items, "desks": desks}
+
+
 def _progress(db) -> dict[str, Any]:
     # A task is ready iff every prerequisite is proved. Like _task_readiness,
     # resolve prerequisites globally, including ones on a now-hidden desk.

@@ -413,8 +413,9 @@ class ControlPlane:
         def optional_auth() -> dict[str, Any] | None:
             return self.store.try_authenticate_token(self._bearer_token(handler))
 
-        def task_access() -> dict[str, bool]:
-            scopes = set((optional_auth() or {}).get("scopes", ()))
+        def task_access(*, for_console: bool = False) -> dict[str, bool]:
+            viewer = require_auth("publish") if for_console else optional_auth()
+            scopes = set((viewer or {}).get("scopes", ()))
             return {"can_view_reserve": bool(scopes & {"admin", "publish"}), "can_view_deleted": "admin" in scopes}
 
         try:
@@ -465,10 +466,9 @@ class ControlPlane:
                     self._send_json(handler, 200, self.store.get_desk(m.group(1), **task_access()))
                     return
                 if path == "/api/v1/routes":
-                    viewer = optional_auth()
-                    scopes = set(viewer.get("scopes", ())) if viewer else set()
-                    is_admin = "admin" in scopes
-                    can_see_non_approved = is_admin or ("publish" in scopes)
+                    for_console = q1("view") == "console"
+                    access = task_access(for_console=for_console)
+                    can_see_non_approved = access["can_view_reserve"]
                     req_status = (q1("status", "approved") or "approved").strip().lower()
                     if req_status != "approved" and not can_see_non_approved:
                         raise StoreError("forbidden", "viewing non-approved routes requires publish or admin scope", status=403)
@@ -477,10 +477,14 @@ class ControlPlane:
                         status=req_status,
                         include_all=can_see_non_approved and req_status != "approved",
                     )
-                    self._send_json(handler, 200, {"routes": routes})
+                    res = {"routes": routes}
+                    if for_console:
+                        res = console.research_list(self.store, "routes", res, include_deleted=access["can_view_deleted"])
+                    self._send_json(handler, 200, res)
                     return
                 if path == "/api/v1/tasks":
-                    access = task_access()
+                    for_console = q1("view") == "console"
+                    access = task_access(for_console=for_console)
                     can_view_reserve = access["can_view_reserve"]
                     req_vis = (q1("visibility", "public") or "public").strip().lower()
                     if req_vis != "public" and not can_view_reserve:
@@ -496,6 +500,8 @@ class ControlPlane:
                         limit=int(q1("limit", "50")),
                         offset=int(q1("offset", "0")),
                     )
+                    if for_console:
+                        res = console.research_list(self.store, "tasks", res, include_deleted=access["can_view_deleted"])
                     self._send_json(handler, 200, res)
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
