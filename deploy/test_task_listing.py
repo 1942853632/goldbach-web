@@ -9,10 +9,30 @@ from urllib.parse import urlsplit
 from deploy import _legacy_cli_fixture as goldbach
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from web.handler_get import GetRoutesMixin
+from web.handler_get import GetRoutesMixin, LEGACY_TASK_PAGE_MAX_BYTES, TASK_CLI_UPGRADE, json_bytes
 
 
 class TaskListingTests(unittest.TestCase):
+    def test_legacy_response_reuses_utf8_bytes_at_exact_limit(self):
+        task = {"id": "L-example", "plain_statement": "证明"}
+        payload = {"problem": "goldbach", "available": 1, "tasks": [task]}
+        base_size = len(json_bytes({**payload, "cli_upgrade": TASK_CLI_UPGRADE}))
+        task["plain_statement"] += "x" * (LEGACY_TASK_PAGE_MAX_BYTES - base_size)
+        handler = MagicMock()
+        handler.APP.available_tasks_cached.side_effect = lambda *a, **kw: payload.copy()
+        with patch("web.handler_get.json_bytes", wraps=json_bytes) as encode:
+            GetRoutesMixin._get_api_tasks(handler, object(), urlsplit("/api/tasks"))
+            self.assertEqual(encode.call_count, 1)
+        handler.public_json.assert_not_called()
+        raw = handler.public_json_body.call_args.args[0]
+        self.assertEqual(len(raw), LEGACY_TASK_PAGE_MAX_BYTES)
+        self.assertEqual(json.loads(raw), {**payload, "cli_upgrade": TASK_CLI_UPGRADE})
+        self.assertTrue(handler.public_json_body.call_args.kwargs["reuse_encoding"])
+        task["plain_statement"] += "x"
+        GetRoutesMixin._get_api_tasks(handler, object(), urlsplit("/api/tasks"))
+        self.assertTrue(handler.public_json.call_args.args[0]["upgrade_required"])
+        handler.public_json_body.assert_called_once()
+
     def test_large_legacy_page_returns_notice_and_new_views_select_payload(self):
         task = {"id": "L-example", "plain_statement": "x" * (256 * 1024), "statement_preview": "summary"}
         handler = MagicMock()

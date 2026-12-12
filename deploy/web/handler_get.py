@@ -43,6 +43,10 @@ TASK_CLI_UPGRADE = (
 LEGACY_TASK_PAGE_MAX_BYTES = 256 * 1024
 
 
+def json_bytes(payload):
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def disclosure(app, lang, prefix=""):
     """Community donation disclosure: one shared section under every desk's public leaderboard."""
     return donations.board(app.ZHIHU.db, lang, prefix=prefix)
@@ -215,13 +219,15 @@ class GetRoutesMixin:
                 ]
             elif view == ["legacy"]:
                 payload["cli_upgrade"] = TASK_CLI_UPGRADE
-                if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) > LEGACY_TASK_PAGE_MAX_BYTES:
-                    payload = {
-                        "problem": payload["problem"],
-                        "tasks": [],
-                        "upgrade_required": True,
-                        "cli_upgrade": TASK_CLI_UPGRADE,
-                    }
+                body = json_bytes(payload)
+                if len(body) <= LEGACY_TASK_PAGE_MAX_BYTES:
+                    return self.public_json_body(body, reuse_encoding=True)
+                payload = {
+                    "problem": payload["problem"],
+                    "tasks": [],
+                    "upgrade_required": True,
+                    "cli_upgrade": TASK_CLI_UPGRADE,
+                }
             return self.public_json(payload, reuse_encoding=True)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"tasks unavailable"}')

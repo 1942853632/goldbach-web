@@ -709,12 +709,15 @@ class Handler(
         return self.reply(200, body, content_type, encoding=encoding, cache=cache, etag=etag, vary=vary)
 
     def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
+        return self.public_json_body(_handler_get.json_bytes(payload), cache,
+                                     catalogue=catalogue, reuse_encoding=reuse_encoding)
+
+    def public_json_body(self, body, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
         # Keep ETag revalidation without allowing a cached public page to outlive a hide.
         if THREE_DB_DIR and self.path.partition("?")[0].rsplit("/", 1)[-1] in {
             "overview", "task", "tasks", "task-page", "task-search", "catalogue-status", "record-manifest",
         }:
             cache = "public, no-cache"
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
         if compress:
             if catalogue:
