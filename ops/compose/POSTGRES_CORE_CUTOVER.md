@@ -8,7 +8,7 @@ Web 进程按需为 Desk 和 Lifecycle 短事务开连接。所有桌和读写�
 
 | 环境变量 | 默认值 | 用途 |
 | --- | ---: | --- |
-| `GOLDBACH_PG_POOL_SIZE` | 12 | 每进程最多保留或借出的物理连接总数。设为 0 恢复短连接 |
+| `GOLDBACH_PG_POOL_SIZE` | 32 | 每进程最多保留或借出的物理连接总数。设为 0 恢复短连接 |
 | `GOLDBACH_PG_POOL_WAIT` | 3 | 等待可用名额的秒数，建连和 SQL 耗时另计 |
 | `GOLDBACH_PG_POOL_IDLE` | 60 | 空闲回收秒数 |
 | `GOLDBACH_PG_POOL_LIFETIME` | 600 | 最长复用秒数，已借出连接归还时回收 |

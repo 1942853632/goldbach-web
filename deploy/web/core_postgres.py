@@ -55,7 +55,7 @@ def _session_pool():
     global _pool
     with _pool_lock:
         if _pool is None:
-            size = int(os.getenv("GOLDBACH_PG_POOL_SIZE", "12"))
+            size = int(os.getenv("GOLDBACH_PG_POOL_SIZE", "32"))
             if size <= 0:
                 return None
             _pool = SessionPool(size, wait=float(os.getenv("GOLDBACH_PG_POOL_WAIT", "3")),
