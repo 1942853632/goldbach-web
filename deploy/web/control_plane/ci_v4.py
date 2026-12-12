@@ -141,9 +141,11 @@ def submission_tar_size(files: dict[str, bytes]) -> int:
 def build_tar_gz(files: dict[str, bytes]) -> tuple[bytes, str]:
     """Pack relative .lean paths into a deterministic .tar.gz and return (bytes, sha256_hex)."""
     buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+    # Packing runs on the single dispatch thread. Pin the level across
+    # Python versions so retries are reproducible (ops/bench_ci_dispatch.py).
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0, compresslevel=4) as gz:
         with tarfile.open(fileobj=gz, mode="w:") as tf:
-            for relpath in sorted(files.keys()):
+            for relpath in sorted(files):
                 data = files[relpath]
                 tf.addfile(_tar_info(relpath, len(data)), io.BytesIO(data))
     raw = buf.getvalue()
@@ -423,15 +425,18 @@ class CiV4Dispatcher:
 
     def _run_loop(self) -> None:
         while not self._stop.is_set():
+            # A wake before the scan is covered by it. Leave any wakes that
+            # arrive during a scan or a slow HTTP request for the next pass.
+            self._wake.clear()
             try:
                 self.dispatch_pending_once()
             except Exception:
                 LOG.exception("CI v4 dispatcher loop error")
-            self._wake.wait(timeout=self.poll_interval_s)
-            self._wake.clear()
+            if not self._stop.is_set():
+                self._wake.wait(timeout=self.poll_interval_s)
 
     def dispatch_pending_once(self, *, limit: int = 16) -> int:
-        if not self.client.token:
+        if self._stop.is_set() or not self.client.token:
             return 0
         pending = self.store.list_pending_ci_v4_jobs(limit=limit)
         dispatched = 0
@@ -440,128 +445,104 @@ class CiV4Dispatcher:
                 break
             if self._dispatch_one(item):
                 dispatched += 1
+        # Drain backlogs without a poll interval between successful batches.
+        # Keep the ordinary idle delay if the whole batch failed.
+        if dispatched and len(pending) == limit:
+            self.wake()
         return dispatched
+
+    def _reject(self, job_id: str, reason: str) -> bool:
+        outcome = self.store.reject_ci_v4_dispatch(job_id, reason)
+        if outcome and self.on_job_rejected:
+            self.on_job_rejected(job_id, outcome)
+        return False
+
+    def _submit_proof(self, item: dict[str, Any], meta: dict[str, Any]) -> bool:
+        payload = item["payload"]
+        if item["kind"] == "assembly":
+            files = {str(k): str(v).encode("utf-8") for k, v in (payload.get("sources") or {}).items()}
+            imports = payload.get("statement_imports")
+            meta.update(kind="verify_proof", priority=5, submitter="goldbach-assembly",
+                        harness="control-plane-assembly",
+                        task_id=str(payload.get("task_id") or payload.get("parent_id") or ""))
+        else:
+            sub_kind = str(payload.get("kind") or "prove")
+            if sub_kind not in ("prove", "refute"):
+                return self._reject(item["id"], f"unsupported submission kind {sub_kind!r} on CI v4")
+            files = self.store.read_submission_files(item["target_id"])
+            imports = payload.get("imports")
+            priority = max(0, min(10, int(payload.get("priority") or 0)))
+            if priority:
+                meta["priority"] = priority
+            if payload.get("bundle_profile"):
+                meta["bundle_profile"] = payload["bundle_profile"]
+            if payload.get("compile_profile"):
+                meta["compile_profile"] = str(payload["compile_profile"])
+            meta.update(kind="verify_proof" if sub_kind == "prove" else "refute",
+                        task_id=str(payload.get("task_id") or ""),
+                        submitter=str(item.get("submitter") or "contributor"),
+                        model=str(item.get("model") or ""), harness=str(item.get("harness") or ""),
+                        harness_version=str(item.get("harness_version") or ""))
+
+        statement_imports = [str(x).strip() for x in (imports or []) if str(x).strip()]
+        if statement_imports:
+            meta["statement_imports"] = statement_imports
+        archive, digest = build_tar_gz(files)
+        meta.update(module=str(payload["module"]), entry_file=str(payload["entry_file"]),
+                    frozen_statement=str(payload["statement"]), statement_sha256=str(payload["statement_sha256"]),
+                    bundle_sha256=digest)
+        self.client.submit_job(meta, archive)
+        return True
+
+    def _submit_statements(self, item: dict[str, Any], meta: dict[str, Any]) -> bool:
+        job_id = item["id"]
+        payload = item["payload"]
+        statements = payload.get("statements") or []
+        if not statements:
+            return self._reject(job_id, "check_statement job has no statements")
+        modules = item.get("draft_modules") or {}
+        priority = payload.get("priority")
+        priority = 10 if priority is None else max(0, min(10, int(priority)))
+        if priority:
+            meta["priority"] = priority
+        meta.update(kind="check_statement", entry_file=None, harness="control-plane-publish",
+                    submitter=str(item.get("submitter") or "publisher"))
+        for idx, st in enumerate(statements):
+            # CI accepts a repeated job_id idempotently. Never mark a parent
+            # dispatched until every part is accepted, including after restart.
+            if self._stop.is_set():
+                return False
+            st_id = str(st.get("id") or f"stmt-{idx}")
+            text = str(st.get("statement") or "")
+            self.client.submit_job({
+                **meta,
+                "job_id": job_id if len(statements) == 1 else f"{job_id}__s{idx}",
+                "task_id": st_id,
+                "module": modules.get(st_id) or f"Conjectures.Cuts.Check{idx}",
+                "frozen_statement": text,
+                "statement_sha256": policy.sha256_text(text),
+                "statement_imports": [str(x) for x in (st.get("imports") or []) if str(x).strip()],
+            }, None)
+        return True
 
     def _dispatch_one(self, item: dict[str, Any]) -> bool:
         job_id = item["id"]
         kind = item["kind"]
-        payload = item["payload"]
-        callback_base = get_ci_v4_callback_base(self.public_origin) or None
-
         try:
-            if kind == "verify":
-                sub_kind = str(payload.get("kind") or "prove")
-                if sub_kind == "prove":
-                    v4_kind = "verify_proof"
-                elif sub_kind == "refute":
-                    v4_kind = "refute"
-                else:
-                    outcome = self.store.reject_ci_v4_dispatch(
-                        job_id, f"unsupported submission kind {sub_kind!r} on CI v4"
-                    )
-                    if outcome and self.on_job_rejected:
-                        self.on_job_rejected(job_id, outcome)
-                    return False
-
-                files = self.store.read_submission_files(item["target_id"])
-                archive_bytes, archive_sha = build_tar_gz(files)
-                stmt_imports = [str(x).strip() for x in (payload.get("imports") or []) if str(x).strip()]
-                job_priority = max(0, min(10, int(payload.get("priority") or 0)))
-                meta = {
-                    "job_id": job_id,
-                    "task_id": str(payload.get("task_id") or ""),
-                    "kind": v4_kind,
-                    "tier": "grh",
-                    **({"priority": job_priority} if job_priority > 0 else {}),
-                    "module": str(payload["module"]),
-                    "entry_file": str(payload["entry_file"]),
-                    "frozen_statement": str(payload["statement"]),
-                    "statement_sha256": str(payload["statement_sha256"]),
-                    **({"statement_imports": stmt_imports} if stmt_imports else {}),
-                    "bundle_sha256": archive_sha,
-                    **({"bundle_profile": payload["bundle_profile"]} if payload.get("bundle_profile") else {}),
-                    "submitter": str(item.get("submitter") or "contributor"),
-                    "submitted_at": _iso_utc(item["created_at"]),
-                    "model": str(item.get("model") or ""),
-                    "harness": str(item.get("harness") or ""),
-                    "harness_version": str(item.get("harness_version") or ""),
-                    **({"compile_profile": str(payload["compile_profile"])} if payload.get("compile_profile") else {}),
-                    **({"callback_url": callback_base} if callback_base else {}),
-                }
-                self.client.submit_job(meta, archive_bytes)
+            meta = {"job_id": job_id, "tier": "grh", "submitted_at": _iso_utc(item["created_at"])}
+            callback = get_ci_v4_callback_base(self.public_origin)
+            if callback:
+                meta["callback_url"] = callback
+            if kind in ("verify", "assembly"):
+                sent = self._submit_proof(item, meta)
+            elif kind == "check_statement":
+                sent = self._submit_statements(item, meta)
+            else:
+                LOG.warning("Unknown job kind %r for CI v4 dispatch (%s)", kind, job_id)
+                return False
+            if sent:
                 self.store.mark_ci_v4_dispatched(job_id)
-                return True
-
-            if kind == "assembly":
-                sources = payload.get("sources") or {}
-                files = {str(k): str(v).encode("utf-8") for k, v in sources.items()}
-                archive_bytes, archive_sha = build_tar_gz(files)
-                asm_stmt_imports = [str(x).strip() for x in (payload.get("statement_imports") or []) if str(x).strip()]
-                meta = {
-                    "job_id": job_id,
-                    "task_id": str(payload.get("task_id") or payload.get("parent_id") or ""),
-                    "kind": "verify_proof",
-                    "tier": "grh",
-                    "priority": 5,
-                    "module": str(payload["module"]),
-                    "entry_file": str(payload["entry_file"]),
-                    "frozen_statement": str(payload["statement"]),
-                    "statement_sha256": str(payload["statement_sha256"]),
-                    **({"statement_imports": asm_stmt_imports} if asm_stmt_imports else {}),
-                    "bundle_sha256": archive_sha,
-                    "submitter": "goldbach-assembly",
-                    "submitted_at": _iso_utc(item["created_at"]),
-                    "harness": "control-plane-assembly",
-                    **({"callback_url": callback_base} if callback_base else {}),
-                }
-                self.client.submit_job(meta, archive_bytes)
-                self.store.mark_ci_v4_dispatched(job_id)
-                return True
-
-            if kind == "check_statement":
-                statements = payload.get("statements") or []
-                if not statements:
-                    outcome = self.store.reject_ci_v4_dispatch(job_id, "check_statement job has no statements")
-                    if outcome and self.on_job_rejected:
-                        self.on_job_rejected(job_id, outcome)
-                    return False
-                draft_modules: dict[str, str] = item.get("draft_modules") or {}
-                submitter = str(item.get("submitter") or "publisher")
-                for idx, st in enumerate(statements):
-                    st_id = str(st.get("id") or f"stmt-{idx}")
-                    st_text = str(st.get("statement") or "")
-                    st_imports = [str(x) for x in (st.get("imports") or []) if str(x).strip()]
-                    sub_job_id = job_id if len(statements) == 1 else f"{job_id}__s{idx}"
-                    mod = draft_modules.get(st_id) or f"Conjectures.Cuts.Check{idx}"
-                    uses_grh = any(
-                        imp == pref or imp.startswith(pref + ".")
-                        for imp in st_imports
-                        for pref in ("Main", "Statements", "Lib", "New", "ResearchSupport.GRH")
-                    )
-                    stmt_priority = max(0, min(10, int(payload.get("priority") if payload.get("priority") is not None else 10)))
-                    meta = {
-                        "job_id": sub_job_id,
-                        "task_id": st_id,
-                        "kind": "check_statement",
-                        "tier": "grh",
-                        **({"priority": stmt_priority} if stmt_priority > 0 else {}),
-                        "module": mod,
-                        "entry_file": None,
-                        "frozen_statement": st_text,
-                        "statement_sha256": policy.sha256_text(st_text),
-                        "statement_imports": st_imports,
-                        "submitter": submitter,
-                        "submitted_at": _iso_utc(item["created_at"]),
-                        "harness": "control-plane-publish",
-                        **({"callback_url": callback_base} if callback_base else {}),
-                    }
-                    self.client.submit_job(meta, None)
-                self.store.mark_ci_v4_dispatched(job_id)
-                return True
-
-            LOG.warning("Unknown job kind %r for CI v4 dispatch (%s)", kind, job_id)
-            return False
-
+            return sent
         except CiV4HttpError as exc:
             if exc.status in (400, 413, 422):
                 diag = _format_ci_v4_rejection(exc.body)
@@ -582,10 +563,7 @@ class CiV4Dispatcher:
                     self.store.record_ci_v4_dispatch_error(job_id, diag)
                     return False
                 LOG.warning("CI v4 permanently rejected job %s (HTTP %d): %s", job_id, exc.status, diag)
-                outcome = self.store.reject_ci_v4_dispatch(job_id, diag)
-                if outcome and self.on_job_rejected:
-                    self.on_job_rejected(job_id, outcome)
-                return False
+                return self._reject(job_id, diag)
             LOG.warning("CI v4 transient HTTP %d for job %s; will retry", exc.status, job_id)
             self.store.record_ci_v4_dispatch_error(job_id, f"HTTP {exc.status}: {str(exc.body)[:400]}")
             return False
