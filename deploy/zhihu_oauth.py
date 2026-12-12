@@ -245,7 +245,7 @@ class ZhihuOAuth:
         sid = self.session_id(headers)
         if not sid:
             return False
-        with closing(self._connect(timeout=15)) as db:
+        with closing(connect_service(self.db, timeout=15, pooled_read=True)) as db:
             return db.execute("""
                 SELECT 1 FROM sessions s JOIN site_admins a ON s.subject=a.subject
                 WHERE s.sid=? AND s.expires>?

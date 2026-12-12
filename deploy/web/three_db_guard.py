@@ -3,7 +3,7 @@ from pathlib import Path
 import sqlite3
 
 
-def connect_service(path, *, timeout=10, read_only=False):
+def connect_service(path, *, timeout=10, read_only=False, pooled_read=False):
     """Open a shared service DB without recreating missing managed files."""
     file = Path(path)
     if file.name not in ('goldbach.sqlite3', 'activity.sqlite3'):
@@ -18,7 +18,12 @@ def connect_service(path, *, timeout=10, read_only=False):
             or file.is_symlink() or file.stat().st_nlink != 1):
         raise ValueError('需要已验证的三库工作副本')
     from . import core_postgres
-    pg = core_postgres.connect(file, read_only=read_only, implicit=not read_only, timeout=timeout)
+    if pooled_read:
+        # Use the same PostgreSQL reader (including its timeout) as Lifecycle.
+        # Preserve the caller's authority check and the existing SQLite mode.
+        pg = core_postgres.connect(file, read_only=True, pooled=True, require_active=not read_only)
+    else:
+        pg = core_postgres.connect(file, read_only=read_only, implicit=not read_only, timeout=timeout)
     if pg is not None:
         return pg
     mode = 'ro' if read_only else 'rw'

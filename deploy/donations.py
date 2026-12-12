@@ -362,8 +362,8 @@ def set_sync(db, key, value):
                (key, str(value)))
 
 
-def sync_state(path):
-    with closing(connect_service(path, timeout=30, read_only=True)) as db:
+def sync_state(path, *, pooled=False):
+    with closing(connect_service(path, timeout=30, read_only=True, pooled_read=pooled)) as db:
         db.row_factory = sqlite3.Row
         orders = db.execute("SELECT COUNT(*) AS orders, "
                             "COALESCE(SUM(CASE WHEN confirmed=1 AND status=2 THEN total_cents ELSE 0 END),0) AS cents, "

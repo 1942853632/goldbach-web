@@ -81,7 +81,7 @@ def measure(store, work, runs, workers, views=console):
     app = SimpleNamespace(
         DESKS={k: Desk.from_three_db(work, [], b"test", slug=k) for k in DESKS},
         WORKBENCH_WINDOW=WORKBENCH_WINDOW, ZHIHU=SimpleNamespace(db=None),
-        donations=SimpleNamespace(sync_state=lambda _: dict(orders=0, sponsors=0, pending=0, last_sync_at=0)),
+        donations=SimpleNamespace(sync_state=lambda _, *, pooled: dict(orders=0, sponsors=0, pending=0, last_sync_at=0)),
     )
     admin, member = {"scopes": ["admin"]}, {"scopes": ["publish"]}
 

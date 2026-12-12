@@ -144,16 +144,19 @@ def records(cursor):
     return make_row
 
 
-def _validate(pg, target, read_only):
-    row = pg.execute("SELECT current_schema(), workspace_id FROM lifecycle_workspace WHERE protocol=%s",
+def _validate(pg, target, check_authority):
+    # Read the workspace and its authority in the same statement. Some service
+    # reads (site-admin checks) require the live writer even on a read-only socket.
+    active = ", (SELECT writable FROM core_authority WHERE singleton)" if check_authority else ""
+    row = pg.execute(f"SELECT current_schema(), workspace_id{active} FROM lifecycle_workspace WHERE protocol=%s",
                      ("desk.lifecycle.v1",)).fetchone()
-    if row != target:
+    if not row or row[:2] != target:
         raise ValueError("Core database and workspace receipt disagree")
-    if not read_only and not pg.execute("SELECT writable FROM core_authority WHERE singleton").fetchone()[0]:
+    if check_authority and not row[2]:
         raise ValueError("PostgreSQL core writer has been retired")
 
 
-def _open(dsn, target, read_only, platform, timeout):
+def _open(dsn, target, read_only, platform, timeout, *, check_authority):
     import psycopg
     schema, _ = target
     pg = psycopg.connect(dsn, autocommit=True, connect_timeout=timeout, prepare_threshold=None,
@@ -163,7 +166,7 @@ def _open(dsn, target, read_only, platform, timeout):
     from psycopg.types.json import set_json_loads
     set_json_loads(lambda data: bytes(data).decode("utf-8"), pg)
     try:
-        _validate(pg, target, read_only)
+        _validate(pg, target, check_authority)
         if platform:
             pg.execute("SET goldbach.platform_writer = 'on'")
         return pg
@@ -189,33 +192,40 @@ def raw_connection(path, target, *, read_only=False, platform=False, timeout=10)
     current = _receipt(path)
     if not current or current[0] != target:
         raise ValueError("Core database and workspace receipt disagree")
-    return _open(_dsn(), target, read_only or current[1], platform, timeout)
+    read_only = read_only or current[1]
+    return _open(_dsn(), target, read_only, platform, timeout, check_authority=not read_only)
 
 
-def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10, pooled=False):
+def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10, pooled=False,
+            require_active=False):
     receipt = _receipt(path)
     if receipt is None:
         return None
     target, preview = receipt
+    check_authority = not preview and (require_active or not read_only)
     read_only = read_only or preview
     # PlatformStore owns a persistent connection. Operator and implicit sessions
     # also retain their original ownership and never enter the transaction pool.
     pool = _session_pool() if pooled and not (platform or implicit or preview) else None
     dsn = _dsn()
+
+    def create():
+        return _open(dsn, target, read_only, platform, timeout, check_authority=check_authority)
+
     if pool is None:
-        return Connection(_open(dsn, target, read_only, platform, timeout), path, target, implicit)
+        return Connection(create(), path, target, implicit)
 
     def check(pg):
         import psycopg
         try:
-            _validate(pg, target, read_only)
+            _validate(pg, target, check_authority)
             return True
         except (psycopg.OperationalError, psycopg.InterfaceError):
             return False  # Only reconnect before handing the session to any business SQL.
 
     key = (sha256(dsn.encode()).digest(), target, read_only, timeout)
     try:
-        session = pool.checkout(key, lambda: _open(dsn, target, read_only, False, timeout), check)
+        session = pool.checkout(key, create, check)
     except ValueError:
         # A retired authority or mismatched workspace invalidates the entire generation.
         close_pools(expected=pool)

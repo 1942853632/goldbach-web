@@ -296,7 +296,7 @@ def services(app: Any) -> dict[str, Any]:
     now = int(time.time())
     desks = dict(app.DESKS)
     instances, handles = online_counts(desks, now)
-    status = app.donations.sync_state(app.ZHIHU.db)
+    status = app.donations.sync_state(app.ZHIHU.db, pooled=True)
     return {
         "desks": sorted(desks), "observed_at": now, "window_seconds": app.WORKBENCH_WINDOW,
         "online_instances": instances, "online_handles": handles,
