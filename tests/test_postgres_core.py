@@ -231,7 +231,7 @@ class PostgresFixture:
         core = self.work / "goldbach.sqlite3"
         template = self.parent / "staging-layout.sqlite3"
         with closing(sqlite3.connect(template)) as target, closing(sqlite3.connect(core)) as source:
-            target.executescript((Path(__file__).parent / "fixtures/core-staging-schema.sql").read_text())
+            target.executescript("BEGIN;\n" + (Path(__file__).parent / "fixtures/core-staging-schema.sql").read_text())
             objects,tables = read_schema(target)
             # Test fixtures model several older app snapshots. Put their seed records in the deployed layout.
             for name in objects["trigger"]:

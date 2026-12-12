@@ -1,6 +1,7 @@
 """Two actual SQLite files, synthetic rows only. No service, production or fixture credentials."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from functools import cache
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
 import unittest
 from unittest.mock import patch
 
@@ -34,7 +36,7 @@ def database(path):
         yield db
 
 
-def raw_copy(root):
+def _build_raw(root):
     with database(root / CORE) as db:
         schema.create_empty(db, "platform")
         schema.create_empty(db, "actor-moderation")
@@ -65,6 +67,27 @@ def raw_copy(root):
                             (12,3,'erdos','g','sha-g',0,3540,3720,'c')""")
         db.execute("""INSERT INTO display_heartbeat_credits(desk,lease_id,hour_index,github_uid,
                       handle,gap,points,credited_at) VALUES('goldbach',5,1,1,'a','old',1,0)""")
+
+
+_raw_init = Lock()
+
+
+@cache
+def _raw_images():
+    # Stop before bootstrap so each test creates its own workspace identity,
+    # WAL files, lifecycle guards and migration history.
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        _build_raw(root)
+        return tuple((name, (root / name).read_bytes()) for name in (CORE, ACTIVITY))
+
+
+def raw_copy(root):
+    with _raw_init:
+        images = _raw_images()
+    for name, image in images:
+        with (root / name).open("xb") as output:
+            output.write(image)
 
 
 def bootstrap(root):
@@ -100,6 +123,17 @@ class LifecycleTests(unittest.TestCase):
     def start(self):
         self.summary = bootstrap(self.root)
         return Lifecycle(self.root)
+
+    def test_raw_copies_bootstrap_independently(self):
+        peer = self.root.parent / "other"
+        peer.mkdir()
+        raw_copy(peer)
+        for name in (CORE, ACTIVITY):
+            self.assertFalse((self.root / name).samefile(peer / name))
+            self.assertEqual((self.root / name).read_bytes(), (peer / name).read_bytes())
+        first = bootstrap(self.root)
+        second = bootstrap(peer)
+        self.assertNotEqual(first["workspace_id"], second["workspace_id"])
 
     def test_explicit_initialization_and_pair_identity(self):
         with self.assertRaises(LifecycleError):
