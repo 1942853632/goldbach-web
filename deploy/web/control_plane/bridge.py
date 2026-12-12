@@ -4,8 +4,6 @@ Responsibilities:
 - Seed existing catalogue tasks from `deploy/server.py` DESKS into PlatformStore (idempotent, <100ms).
 - Mirror accepted v3 pull-worker proofs back into the original Desk `verdicts` table and invalidate
   BOARD_CACHE so the untouched original frontend immediately displays newly verified lemmas.
-- Merge control-plane verified proofs on top of the snapshot `verified-imports.json` so existing
-  verified proofs are never lost or emptied on startup.
 """
 
 from __future__ import annotations
@@ -2328,16 +2326,3 @@ def sync_dynamic_tasks_to_desks(
                 except Exception:
                     pass
     return synced
-
-
-def merge_verified_imports_bytes(snapshot_map: dict[str, str] | None, store: PlatformStore | None) -> bytes:
-    """Merge snapshot verified-imports.json with newly verified control-plane proofs (never losing snapshot entries)."""
-    merged: dict[str, str] = dict(snapshot_map or {})
-    if store is not None:
-        try:
-            cp_map = json.loads(store.get_verified_imports_bytes())
-            if isinstance(cp_map, dict):
-                merged.update(cp_map)
-        except (ValueError, OSError):
-            pass
-    return (json.dumps(merged, sort_keys=True, indent=2) + "\n").encode("utf-8")

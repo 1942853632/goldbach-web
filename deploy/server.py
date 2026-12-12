@@ -700,8 +700,9 @@ class Handler(
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def public_conditional(self, body, content_type="application/json", encoding=None, cache="public, max-age=10", vary=False):
-        etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+    def public_conditional(self, body, content_type="application/json", encoding=None, cache="public, max-age=10", vary=False, *, etag=None):
+        if etag is None:
+            etag = '"' + hashlib.sha256(body).hexdigest() + '"'
         validators = {item.strip().removeprefix("W/") for item in self.headers.get("If-None-Match", "").split(",")}
         if etag in validators or "*" in validators:
             return self.reply(304, b"", content_type, cache=cache, etag=etag, vary=vary)

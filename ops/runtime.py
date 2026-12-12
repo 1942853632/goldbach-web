@@ -28,6 +28,7 @@ import re
 WEB = Path(__file__).resolve().parents[1] / "deploy"
 sys.path.insert(0,str(WEB))
 from web import static_release
+from web.verified_imports import VerifiedImports
 from web.dep_overlay import OVERLAY_VERSION, build_dependency_overlay, load_dependency_overlay
 from web.graph import (
     build_fact_graph_db,
@@ -182,8 +183,8 @@ def _load_site(snapshot, work):
         old_app = current_app
         verified_imports_path=snapshot/"verified-imports.json"
         verified_imports_raw=verified_imports_path.read_bytes() if verified_imports_path.exists() else None
-        verified_imports_map=json.loads(verified_imports_raw) if verified_imports_raw else {}
-        verified_imports_gz=gzip.compress(verified_imports_raw,compresslevel=6,mtime=0) if verified_imports_raw is not None else None
+        verified_imports = VerifiedImports(verified_imports_raw)
+        verified_imports_map = verified_imports.baseline
         catalogue_rev=(snapshot/"revision").read_text(encoding="ascii").strip() if (snapshot/"revision").exists() else snapshot.name
         if work is None:
             runtime_overlay, overlay_from_fallback = _resolve_runtime_overlay(snapshot, catalogue_rev)
@@ -483,18 +484,11 @@ def _load_site(snapshot, work):
                     return self.reply(200, cli_bytes, "text/plain")
                 if url.path=="/versions": return self.reply(200,(WEB/"versions.html").read_bytes(),"text/html")
                 if url.path=="/verified-imports.json":
-                    cp=getattr(app,"CONTROL_PLANE",None)
-                    cp_has_overlay=cp is not None and cp.store.overview().get("verified_imports_count",0)>0
-                    if cp_has_overlay:
-                        from web.control_plane.bridge import merge_verified_imports_bytes
-                        raw=merge_verified_imports_bytes(verified_imports_map,cp.store)
-                        compress=app.accepts_gzip(self.headers.get("Accept-Encoding",""))
-                        body=gzip.compress(raw,compresslevel=6,mtime=0) if compress else raw
-                    else:
-                        raw = verified_imports_raw if verified_imports_raw is not None else b"{}"
-                        compress=app.accepts_gzip(self.headers.get("Accept-Encoding",""))
-                        body=(verified_imports_gz if verified_imports_gz is not None else gzip.compress(raw,compresslevel=6,mtime=0)) if compress else raw
-                    return self.public_conditional(body,encoding="gzip" if compress else None,cache="public, max-age=60",vary=True)
+                    cp = getattr(app, "CONTROL_PLANE", None)
+                    compress = app.accepts_gzip(self.headers.get("Accept-Encoding", ""))
+                    body, etag = verified_imports.response(cp.store if cp is not None else None, compress=compress)
+                    return self.public_conditional(body, encoding="gzip" if compress else None,
+                                                   cache="public, max-age=60", vary=True, etag=etag)
                 if url.path=="/release-status":
                     statusfile=STATE/"status.json"
                     current=json.loads(statusfile.read_bytes()) if statusfile.exists() else {}
