@@ -103,8 +103,14 @@ class VerdictsMixin:
                 return True
         return False
 
+    def resolution_sets(self, conn, refs=None):
+        """Read both dependency sets in one transaction, reusing any scoped refutation query."""
+        proved = self.proved_gaps(conn)
+        refuted = set(reductions.refutations(conn) if refs is None else refs)
+        return self.resolution_group(proved | refuted), refuted
+
     def resolved_gaps(self, conn):
-        return self.resolution_group(self.proved_gaps(conn) | reductions.refutations(conn).keys())
+        return self.resolution_sets(conn)[0]
 
     def settle(self, conn, gap, kind, now, *, external_state=None):
         settled_ids = set(self.resolution_group({gap}))
@@ -469,7 +475,7 @@ class VerdictsMixin:
                 return None
             return {"kind": row["kind"], "gap": reductions.target(gap, module)}
 
-    def research_gaps(self, conn, gap_id=None):
+    def research_gaps(self, conn, gap_id=None, *, external_state=None):
         query = "SELECT gap,certificate FROM assembled_proofs"
         params = ()
         if gap_id is None:
@@ -489,7 +495,8 @@ class VerdictsMixin:
         assemblies = dict(conn.execute(query, params))
         inactive = reductions.inactive_tasks(conn, self.gaps)
         _, superseded, dmetrics = self.dispatch_context(
-            conn, reductions.catalogue(conn, self.gaps) if gap_id is not None else gaps, refs
+            conn, reductions.catalogue(conn, self.gaps) if gap_id is not None else gaps, refs,
+            external_state=external_state,
         )
         cut_depths, _ = reductions.live_depths(conn)
         for key, gap in gaps.items():

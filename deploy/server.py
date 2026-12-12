@@ -117,7 +117,6 @@ BOARD_TASK_FIELDS = _board.BOARD_TASK_FIELDS
 accepts_gzip = _board.accepts_gzip
 available_tasks = lambda desk, limit, offset=0, **kw: _board.available_tasks_cached(_APP, desk, limit, offset, **kw)
 catalogue_gzip = _board.catalogue_gzip
-catalogue_status = _board.catalogue_status
 claimable = _board.claimable
 program_key = _board.program_key
 search_task_details = _board.search_task_details
@@ -517,8 +516,9 @@ available_tasks_cached = lambda desk, limit, offset=0, **kw: _board.available_ta
 task_detail_cached = lambda desk, gap_id: _board.task_detail_cached(_APP, desk, gap_id)
 map_route = lambda desk, gap: _board.map_route(DESK, desk, gap)
 board_overview = lambda desk, data, lang=None, known_tracks=None: _board.board_overview(
-    DESK, desk, data, lang=lang, known_tracks=known_tracks
+    DESK, desk, data, lang=lang, known_tracks=known_tracks, cache=BOARD_CACHE
 )
+catalogue_status = lambda desk, data, query: _board.catalogue_status(desk, data, query, cache=BOARD_CACHE)
 board_task = lambda desk, data, gap, counts=None: _board.board_task(DESK, desk, data, gap, counts)
 task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query)
 desk_routes = lambda slug, lang: _board.desk_routes(

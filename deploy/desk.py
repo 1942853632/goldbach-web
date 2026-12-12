@@ -227,7 +227,7 @@ class Desk(
         )
 
     def dispatch_context(self, conn, gaps, refs, *, external_state=None):
-        proved = self.resolved_gaps(conn)
+        proved, refuted = self.resolution_sets(conn, refs)
         if external_state is not None:
             ext_resolved, ext_refuted, (gg, gd) = external_state
         else:
@@ -235,7 +235,7 @@ class Desk(
             ext_refuted = self.external_refuted_fn() if self.external_refuted_fn is not None else set()
             gg, gd = self.global_graph()
         all_resolved = proved | ext_resolved
-        all_refuted = set(refs) | ext_refuted
+        all_refuted = refuted | ext_refuted
         superseded = reductions.superseded_static_tasks(
             self.gaps, all_resolved, global_gaps=gg, global_dependents=gd, refuted_ids=all_refuted,
         )
