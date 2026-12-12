@@ -312,12 +312,22 @@ class PostgresVisibilityTests(PostgresFixture, http.DeskVisibilityTests):
                 db.execute("INSERT INTO verdicts VALUES(?,?,?)", (7, attempt, json.dumps(body).encode()))
             hidden = dict(lemma_id=self.tid, verdict="ACCEPTED", check_id="456")
             db.execute("INSERT INTO verdicts VALUES(?,1,?)", (8, json.dumps(hidden).encode()))
+            for run, kind, verdict in ((9, "cut", "ACCEPTED"), (11, "prove", "REJECTED"),
+                                       (10, "refute", "ACCEPTED")):
+                body = dict(lemma_id="L-cut", kind=kind, verdict=verdict, manifest={"note": "x" * 8192})
+                db.execute("INSERT INTO verdicts VALUES(?,1,?)", (run, json.dumps(body).encode()))
         with desk.transaction() as db:
-            rows = list(db.indexed_verdicts((self.tid,)))
+            rows = list(db.indexed_verdicts((self.tid, "L-cut")))
             self.assertEqual(len(rows), 1)
             lemma, payload, proved, attempts = rows[0]
             self.assertEqual((lemma, proved, attempts), ("L-old", True, 2))
             self.assertEqual(json.loads(payload), dict(lemma_id="L-old", verdict="REJECTED",
                              kind="prove", run_id=7, run_attempt=2, check_id=123, head_sha="abc"))
-            checks = {key: json.loads(value)["check_id"] for key, value, *_ in db.indexed_verdicts(())}
-            self.assertEqual(checks, {"L-old": 123, self.tid: "456"})
+            all_rows = {key: (json.loads(value), proved, count)
+                        for key, value, proved, count in db.indexed_verdicts(())}
+            checks = {key: value["check_id"] for key, (value, _, _) in all_rows.items()}
+            self.assertEqual(checks, {"L-old": 123, self.tid: "456", "L-cut": None})
+            summary, proved, attempts = all_rows["L-cut"]
+            self.assertEqual((summary["run_id"], summary["verdict"], proved, attempts),
+                             (11, "REJECTED", False, 3))
+            self.assertNotIn("manifest", summary)

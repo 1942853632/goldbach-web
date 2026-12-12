@@ -67,22 +67,27 @@ class PostgresDesk(DeskConnection):
         if hidden:
             marks = ",".join("?" for _ in hidden)
             where = f"WHERE coalesce(lemma NOT IN ({marks}), 1)"
-        # Only carry small fields through the window sort. -> preserves numeric check IDs.
+        # PostgreSQL's unbounded LIMIT NULL OFFSET 0 keeps the planner from
+        # flattening these projections. Decode once per row, then discard the
+        # manifest before sorting, without spooling all decoded documents.
+        # The full window includes earlier proofs even when the newest run failed.
         return self.execute(f"""
-            WITH parsed AS MATERIALIZED (
+            WITH parsed AS (
                 SELECT run_id, attempt, json(CAST(body AS TEXT)) AS doc FROM verdicts
+                LIMIT NULL OFFSET 0
             ), runs AS (
                 SELECT run_id, attempt, doc ->> 'lemma_id' AS lemma,
                        coalesce(doc ->> 'kind', 'prove') AS kind, doc ->> 'verdict' AS verdict,
                        doc -> 'check_id' AS check_id, doc ->> 'head_sha' AS head_sha
                 FROM parsed
+                LIMIT NULL OFFSET 0
             ), ranked AS (
-                SELECT *, ROW_NUMBER() OVER (
-                           PARTITION BY lemma ORDER BY run_id DESC, attempt DESC
-                       ) AS position,
-                       MAX(verdict = 'ACCEPTED' AND kind = 'prove') OVER (PARTITION BY lemma) AS proved,
-                       COUNT(*) OVER (PARTITION BY lemma) AS attempts
+                SELECT *, ROW_NUMBER() OVER history AS position,
+                       MAX(verdict = 'ACCEPTED' AND kind = 'prove') OVER history AS proved,
+                       COUNT(*) OVER history AS attempts
                 FROM runs {where}
+                WINDOW history AS (PARTITION BY lemma ORDER BY run_id DESC, attempt DESC
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
             )
             SELECT lemma, json_object(
                        'lemma_id', lemma, 'kind', kind, 'verdict', verdict, 'run_id', run_id,

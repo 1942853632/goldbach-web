@@ -282,7 +282,7 @@ def translate(sql, schema):
     sql = sql.strip().removesuffix(";").replace("main.", schema + ".")
     sql = re.sub(r'\bsqlite_(?:master|schema)\b', "core_catalog", sql, flags=re.I)
     sql = re.sub(r"CAST\(([\w.]*body) AS TEXT\)", r"convert_from(\1,'UTF8')", sql, flags=re.I)
-    # The scoped verdict index materializes the decoded document before field extraction.
+    # The scoped verdict index extracts fields from one decoded document per row.
     sql = sql.replace("json(convert_from(body,'UTF8'))", "convert_from(body,'UTF8')::jsonb")
     sql = re.sub(r"CAST\((json_set\(.*?\)) AS BLOB\)", r"convert_to(\1,'UTF8')", sql, flags=re.I | re.S)
     sql = re.sub(r"\bjson_object\(", "json_build_object(", sql, flags=re.I)
