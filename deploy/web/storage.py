@@ -71,12 +71,20 @@ ASSETS = {
     "/join-zh.txt": "text/plain",
 }
 
+# These files use the site's versioned asset handler, but stay on the API
+# origin. ASSETS alone is the allowlist for the public CDN release.
+ADMIN_ASSETS = {
+    "/admin/console.css": "text/css",
+    "/admin/console.js": "text/javascript",
+}
+
 COMMUNITY_TEMPLATES = {"zh": "community-zh.html", "en": "community-en.html"}
 
 VERSIONED_ASSETS = (
     "site.css", "site.js", "theme.js", "agent-icons.svg", "presence.js",
     "discussion.js", "goldbach-icon.svg", "wechat.svg", "stage-results.png", "share-card.css", "share-card.js",
     "participation-github-star.jpg", "katex.css", "katex.js", "latex-boot.js",
+    *(path[1:] for path in ADMIN_ASSETS),
 )
 
 

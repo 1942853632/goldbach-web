@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createInterface } from 'node:readline'
+import { mkdir } from 'node:fs/promises'
+import { resolve } from 'node:path'
+import { test } from 'node:test'
+import { chromium } from 'playwright-core'
+
+const screenshots = process.env.CONSOLE_SCREENSHOTS
+test('Goldbach console against a temporary Python site', {timeout: 110000}, async t => {
+  const server = spawn(process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3'), ['-B', 'tests/server.py'])
+  const log = []
+  server.stderr.on('data', chunk => log.push(chunk.toString()))
+  const exited = once(server,'exit')
+  t.after(async () => {
+    server.stdin.end()
+    if ((await exited)[0]) assert.fail(log.join('').slice(-1200))
+  })
+  const input = createInterface({input:server.stdout})
+  const [line] = await Promise.race([once(input,'line'), exited.then(()=>{throw Error('Fixture stopped')})])
+  const fixture = JSON.parse(line)
+  const browser = await chromium.launch(process.env.CHROME_PATH ? {executablePath:process.env.CHROME_PATH} : {channel:'chrome'})
+  t.after(async ()=>browser.close())
+  const page = await browser.newPage({viewport:{width:1440,height:980},locale:'zh-CN'})
+  page.setDefaultTimeout(6500)
+  const failures = []
+  page.on('pageerror',e=>failures.push(e.message))
+  page.on('response',res=>{
+    if (res.status()>=400 && ![401,403].includes(res.status())) failures.push(res.status()+' '+new URL(res.url()).pathname)
+  })
+  page.on('request',req=>{
+    const url = new URL(req.url())
+    if (url.origin!==fixture.url || url.href.includes('gb_')) failures.push('Unexpected outgoing request')
+    if (!url.pathname.startsWith('/api/v1/') && req.headers()['x-goldbach-token']) failures.push('Unexpected auth header')
+  })
+  const snap = async (name, fullPage=false)=>{
+    if (!screenshots) return
+    await mkdir(screenshots,{recursive:true})
+    await page.screenshot({path:resolve(screenshots,name+'.png'), fullPage,animations:'disabled'})
+  }
+  const button = name=>page.getByRole('button',{name,exact:true})
+  const modal = page.getByRole('dialog')
+  const nav = id=>page.locator('nav a[href="#'+id+'"]')
+  async function visit(id) {
+    if (page.viewportSize().width<=950) await button('展开导航').click()
+    await nav(id).click()
+    await page.locator('nav a[aria-current=page][href="#'+id+'"]').waitFor({state:'attached'})
+    await page.waitForFunction(()=>!document.querySelector('.page .spin'))
+    assert.equal(await page.locator('.page .error').count(),0,'Error on '+id)
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Horizontal overflow on '+id)
+  }
+  async function login(token) {
+    await page.locator('#access').fill(token)
+    await button('进入控制台').click()
+  }
+  const shell = await page.goto(fixture.url+'/admin/')
+  assert.equal(shell.headers()['cache-control'],'no-store')
+  for (const selector of ['script[type=module]', 'link[rel=stylesheet]']) {
+    const url = await page.locator(selector).evaluate(el => el.src || el.href)
+    assert.match(url, /\/admin\/console\.(css|js)\?v=[a-f0-9]{8}$/)
+    assert.equal((await page.request.get(url)).headers()['cache-control'], 'public, max-age=604800')
+  }
+  assert.equal((await page.request.head(fixture.url+'/admin')).status(),200)
+  assert.equal((await page.request.get(fixture.url+'/admin/src/main.tsx')).status(),404)
+  assert.equal((await page.request.get(fixture.url+'/admin/console.js.map')).status(),404)
+  await button('进入控制台').waitFor()
+  await snap('login')
+  await login(fixture.submit)
+  await page.getByText(/此令牌没有管理权限/).waitFor()
+  await login(fixture.publish)
+  await page.locator('.plot').waitFor()
+  for(const id of ['tokens','audit','permissions','records']) assert.equal(await nav(id).count(),0)
+  await page.evaluate(()=>{location.hash='tokens'})
+  await page.getByText(/该页面不存在/).waitFor()
+  await button('退出登录').click()
+  await login(fixture.admin)
+  await nav('audit').waitFor()
+  assert.equal(await nav('tokens').count(),0)
+  await button('退出登录').click()
+  await login(fixture.super_admin)
+  await page.locator('.recent tbody tr').first().waitFor()
+  await page.mouse.move(1,1)
+  await snap('overview',true)
+  for (const name of ['7 天','30 天','24 小时']) {
+    await button(name).click()
+    await page.locator('.plot').waitFor()
+    await page.locator('.plot').press('ArrowRight')
+    await page.locator('.tooltip').waitFor()
+  }
+  const pages = ['progress','rankings','desks','routes','tasks','flags','submissions','workers','runtime','policy','tokens','permissions','records','audit']
+  for (const id of pages) {
+    await visit(id)
+    if(['progress','desks','tasks','runtime','submissions','workers','policy'].includes(id)) await snap(id)
+  }
+  await visit('routes')
+  const pending = page.locator('tr').filter({hasText:'筛法与素数分布'})
+  await pending.getByText('通过',{exact:true}).click()
+  await button('通过路线').click()
+  await pending.getByText('已通过').waitFor()
+  await visit('tasks')
+  await page.locator('.rs-task').first().click()
+  await modal.getByText('提交记录').waitFor()
+  await modal.getByText('提交记录').click()
+  await page.getByRole('heading',{name:'全部提交'}).waitFor()
+  await button('重置').click()
+  await page.locator('tbody tr').first().getByText('验证中').waitFor()
+  await page.locator('.task-ref').first().click()
+  await modal.getByText('job_0001').waitFor()
+  await button('取消提交').click()
+  await button('确认取消').click()
+  await page.locator('tbody tr').first().getByText('已取消').waitFor()
+  await button('CI 作业队列').click()
+  await page.getByLabel('作业状态').selectOption('active')
+  await page.locator('tbody tr').first().getByText('job_0002').click()
+  await modal.getByText('验证证明').waitFor()
+  await page.keyboard.press('Escape')
+  await visit('flags')
+  await button('审核').click()
+  await button('通过').waitFor()
+  await snap('flags')
+  await button('通过').click()
+  await button('确认通过').click()
+  await modal.waitFor({state:'hidden'})
+  await visit('records')
+  await page.getByText('爱发电订单').waitFor()
+  for (const section of ['追加证明','生效中封禁','违规计数','治理事件','积分调整']) {
+    await button(section).click()
+    await page.waitForFunction(()=>!document.querySelector('.page .spin'))
+  }
+  await visit('permissions')
+  await button('恢复').click()
+  await button('确认恢复').click()
+  await modal.waitFor({state:'hidden'})
+  await page.getByLabel('标记权范围').selectOption('1')
+  await page.locator('tbody').getByText('已恢复',{exact:true}).waitFor()
+  await visit('tokens')
+  await button('签发令牌').click()
+  await modal.getByLabel('持有人用户名').fill('test-editor')
+  await modal.getByRole('checkbox',{name:/研究发布与审核/}).check()
+  await button('核对权限').click()
+  await button('确认签发令牌').click()
+  const generated = await modal.getByLabel('新令牌').inputValue()
+  assert.ok(generated.startsWith('gb_'))
+  await page.keyboard.press('Escape')
+  await button('我已保存，关闭').click()
+  const issued = page.locator('tr').filter({hasText:'test-editor'})
+  await issued.getByText('调整权限').click()
+  await modal.getByRole('checkbox',{name:/研究发布与审核/}).uncheck()
+  await button('核对权限').click()
+  await button('确认调整权限').click()
+  await modal.waitFor({state:'hidden'})
+  await issued.getByText('研究发布与审核').waitFor({state:'detached'})
+  await issued.getByText('撤销').click()
+  await button('确认撤销令牌').click()
+  await issued.getByText('已撤销',{exact:true}).waitFor()
+  assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
+  await button('退出登录').click()
+  await login(generated)
+  await page.getByText(/令牌已被撤销/).waitFor()
+  await page.route(fixture.url+'/admin/', async route => {
+    const response = await route.fetch()
+    const body = (await response.text()).replace('<body>', '<body><aside role="status">STAGING</aside>')
+    await route.fulfill({response, body})
+  })
+  await page.reload()
+  await page.setViewportSize({width:390,height:844})
+  await button('进入控制台').waitFor()
+  await snap('mobile-login')
+  await login(fixture.super_admin)
+  await page.locator('.recent tbody tr').first().waitFor()
+  await button('展开导航').click()
+  for (const height of [40, 79, 58]) {
+    await page.locator('body > aside').evaluate((el, h) => el.style.height = h+'px', height)
+    await page.waitForFunction(() => {
+      const banner = document.querySelector('body > aside').getBoundingClientRect()
+      const rail = document.querySelector('.rail').getBoundingClientRect()
+      return rail.top === banner.bottom && rail.bottom === innerHeight
+    })
+  }
+  await page.keyboard.press('Escape')
+  await snap('mobile',true)
+  for (const id of ['overview',...pages]) await visit(id)
+  await page.reload()
+  await button('进入控制台').waitFor()
+  assert.equal(await page.locator('#access').inputValue(),'')
+  assert.deepEqual(failures,[])
+})

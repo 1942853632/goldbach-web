@@ -2,6 +2,10 @@
 
 Goldbach's web runtime is released from this repository. The proof catalogue and Lean sources are read from the upstream proof repository. Runtime claims, verdicts and points stay in the environment's databases.
 
+## 管理控制台
+
+数学组和技术组可在 `/admin/` 使用控制平面令牌登录。权限、功能、统计口径和本地演示见[管理控制台手册](docs/admin-console.md)。前端源码放在 `admin/`，发布文件放在 `deploy/admin/`，后端继续使用 Python 控制平面。
+
 ## Data
 
 The independent data timer fetches branch refs into a bare Git store. It publishes the catalogue, roadmap and verified import index under an atomic `current` link and retains four snapshots by default. Historical Lean files stay in Git. The index is generated upstream by CI and is absent from the upstream Git tree. The synchronizer checks its SHA-256 entries against merged Lean blobs before publishing them. An incomplete sync leaves the previous snapshot active.

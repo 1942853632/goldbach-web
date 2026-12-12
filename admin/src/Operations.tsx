@@ -1,0 +1,259 @@
+import { useState, type ReactNode } from 'react'
+import { Activity, ArrowUpRight, Boxes, CircleAlert, Clock3, Cpu, Database, Gauge, Layers, Network, Search, Server, Timer } from 'lucide-react'
+import { useConsole, useQuery } from './api'
+import { Badge, CopyButton, Details, Fields, Pager, State, num, time } from './ui'
+import { Stat } from './Overview'
+import './operations.css'
+
+type Counts = Record<string, number>
+type Health = {
+  status: string; environment?: string; active_slot?: string; site_revision?: string
+  catalogue_revision?: string; proof_base_revision?: string; mode?: string; core_database?: string
+  writes_enabled?: boolean; control_plane?: {ci_dispatch_mode: string}; ci_dispatch_mode?: string
+}
+type Metrics = {
+  started_at: number; uptime_seconds: number
+  requests: {total: number; by_class: Counts; by_status: Counts; by_route_group: Counts}
+  latency_ms: {count: number; avg_ms: number; buckets: Counts}
+  errors: {client: number; server: number; total: number}
+  db: {sqlite_errors: number; postgres_pool?: Counts}
+  cache?: Counts
+  analytics_v2?: {enabled: boolean; queued_now: number; committed: number; overflow: number; sink_dropped: number}
+  rate_limit?: {mode: string; auth_failures: number; limited_total: number}
+}
+const percent = (n: number, total: number) => total ? (100 * n / total).toFixed(1) + '%' : '—'
+const revision = (value?: string) => value
+  ? <span className="actions"><span className="mono" title={value}>{value.slice(0,12)}</span><CopyButton value={value}/></span> : '—'
+const duration = (seconds: number) => {
+  const hours = Math.floor(seconds / 3600)
+  if (hours >= 24) return Math.floor(hours / 24) + ' 天 ' + hours % 24 + ' 小时'
+  return hours ? hours + ' 时 ' + Math.floor(seconds / 60) % 60 + ' 分' : Math.floor(seconds / 60) + ' 分钟'
+}
+function Info({title,items,tag}: {title:string; items:[string,ReactNode][]; tag?:ReactNode}) {
+  return <section className="panel">
+    <div className="panel-head"><h2>{title}</h2>{tag}</div>
+    <div className="padded"><Fields items={items}/></div>
+  </section>
+}
+
+const labels:Record<string,string> = {
+  '<=10':'≤ 10 ms', '<=50':'10–50 ms', '<=200':'50–200 ms', '<=1000':'200–1,000 ms', '>1000':'> 1,000 ms',
+  '1xx':'1xx 信息', '2xx':'2xx 成功', '3xx':'3xx 重定向', '4xx':'4xx 客户端', '5xx':'5xx 服务端', other:'其他',
+}
+function Bars({title, data, total}: {title:string; data:Counts; total:number}) {
+  return <section className="panel"><div className="panel-head"><h2>{title}</h2><small className="muted">{num(total)} 次</small></div>
+    <div className="op-bars padded">{Object.entries(data).filter(([key,n])=>n || key!=='other').map(([key,n])=>
+      <div className="op-bar" key={key}><span>{labels[key] || key}</span>
+        <div><i className={'op-k'+key} style={{width: (total ? n*100/total : 0)+'%'}}/></div>
+        <b>{num(n)}</b><span className="muted">{percent(n,total)}</span>
+      </div>)}</div>
+  </section>
+}
+
+const manuals = 'https://github.com/Goldbach-Proofs/goldbach-web/blob/dev/docs/'
+function Tools() {
+  const {isAdmin} = useConsole()
+  const links = [['CI 监控','https://monitor.goldbach.tech/'],['主机监控','https://beszel.goldbach.tech/'],['版本对比','/versions']]
+  if (isAdmin) links.push(['运营核查','#records'],['三库管理',manuals+'sqlite-3db-admin.md'],['维护手册',manuals+'phase1-maintenance.md'],['恢复手册',manuals+'phase1-recovery.md'],['宿主机运维','https://github.com/Goldbach-Proofs/goldbach-web/blob/dev/ops/compose/GB_ADMIN.md'])
+  return <section className="panel op-tools">
+    <h2>运维工具</h2><div className="actions">{links.map(([label,href])=>
+      <a href={href} key={href} target={href.startsWith('#') ? '_self' : '_blank'} rel="noreferrer">{label}<ArrowUpRight/></a>)}</div>
+  </section>
+}
+
+export function Runtime() {
+  const {user} = useConsole()
+  const health = useQuery<Health>('/health')
+  const metrics = useQuery<Metrics>('/api/metrics')
+  const h = health.data, m = metrics.data, cache = m?.cache, pool = m?.db.postgres_pool
+  const rate = m?.rate_limit, analytics = m?.analytics_v2
+  return <div className="stack op">
+    {m ? <div className="stats">
+      <Stat icon={Clock3} label="本次运行时长" value={duration(m.uptime_seconds)} foot={time(m.started_at)+' 启动'}/>
+      <Stat icon={Activity} color={2} label="累计请求" value={num(m.requests.total)} foot={'客户端错误 '+num(m.errors.client)+' 次'}/>
+      <Stat icon={Timer} color={1} label="平均响应时间" value={m.latency_ms.count ? num(m.latency_ms.avg_ms)+' ms' : '—'} foot={num(m.latency_ms.count)+' 次采样'}/>
+      <Stat icon={CircleAlert} color={3} label="服务端错误" value={num(m.errors.server)} foot={'5xx 占比 '+percent(m.errors.server,m.requests.total)}/>
+    </div> : <State {...metrics} retry={metrics.reload}/>}
+    <div className="op-grid">
+      {h ? <Info title="站点状态" tag={<Badge tone={h.status==='ok'?'green':'red'}>{h.status==='ok'?'健康':h.status}</Badge>} items={[
+        ['环境',h.environment || user.environment],['活动槽位',h.active_slot],['站点版本',revision(h.site_revision)],
+        ['题库版本',revision(h.catalogue_revision)],['证明基线',revision(h.proof_base_revision)],
+        ['CI 调度',h.control_plane?.ci_dispatch_mode || h.ci_dispatch_mode],['运行模式',h.mode],
+        ['业务写入',h.writes_enabled==null ? '—' : h.writes_enabled ? '已启用':'已关闭'],
+      ]}/> : <section className="panel"><div className="panel-head"><h2>站点状态</h2></div><State {...health} retry={health.reload}/></section>}
+      {m && <Info title="数据与缓存" tag={<Database size={18}/>} items={[
+        ['核心数据库',h?.core_database],['SQLite 异常',num(m.db.sqlite_errors)],
+        ['PostgreSQL 连接池',pool ? num(pool.busy)+' 忙碌 / '+num(pool.limit)+' 上限' : '未报告'],
+        ['快照命中率',cache ? percent(cache.snapshot_hits,cache.snapshot_hits+cache.snapshot_misses) : '—'],
+        ['快照构建',cache ? num(cache.snapshot_builds)+' 次' : '—'],
+        ['限流模式',rate?.mode],['限流次数',rate ? num(rate.limited_total) : '—'],['认证失败',rate ? num(rate.auth_failures) : '—'],
+        ['访问统计',analytics ? analytics.enabled ? '待写入 '+num(analytics.queued_now)+' · 已写入 '+num(analytics.committed) : '已关闭' : '—'],
+      ]}/>}
+      {m && <><Bars title="HTTP 响应状态" data={m.requests.by_class} total={m.requests.total}/>
+        <Bars title="响应时间分布" data={m.latency_ms.buckets} total={m.latency_ms.count}/></>}
+    </div>
+    {m && <section className="panel padded"><Details title="完整进程指标" value={m}/></section>}
+    <Tools/>
+  </div>
+}
+
+type Worker = {
+  worker_id:string; online:boolean; slots_total:number; slots_busy:number; cpu_count:number
+  mem_free_mb:number; capabilities:string[]; base_revision:string; last_seen_at:number
+}
+type Dispatch = {
+  ci_dispatch_mode:string; ci_v4_configured:boolean; ci_v4_inflight:number; ci_v3_inflight:number
+  jobs: Counts; verified_imports_count:number
+}
+export function Workers() {
+  const query = useQuery<{workers: Worker[]}>('/api/v1/workers')
+  const overview = useQuery<Dispatch>('/api/v1/overview')
+  const all = query.data?.workers || []
+  const active = all.filter(w=>w.online)
+  const slots = active.reduce((n,w)=>n+w.slots_total,0)
+  const busy = active.reduce((n,w)=>n+w.slots_busy,0)
+  const [search,setSearch] = useState('')
+  const [status,setStatus] = useState('')
+  const rows = all.filter(w=>(!status || w.online===(status==='online')) &&
+    [w.worker_id,...w.capabilities].some(value=>String(value).toLowerCase().includes(search.trim().toLowerCase())))
+  const d = overview.data
+  return <div className="stack op">
+    {query.data && <div className="stats">
+      <Stat icon={Server} label="在线节点" value={num(active.length)+' / '+num(all.length)} foot="最近 180 秒有心跳"/>
+      <Stat icon={Cpu} color={2} label="在线节点槽位" value={num(slots)} foot={num(busy)+' 忙碌 · '+num(slots-busy)+' 空闲'}/>
+      <Stat icon={Gauge} color={1} label="槽位利用率" value={percent(busy,slots)} foot="仅统计在线节点"/>
+      <Stat icon={Network} color={3} label="心跳超时" value={num(all.length-active.length)} foot="超过 180 秒无心跳"/>
+    </div>}
+    {d ? <Info title="公开作业调度" tag={<a href="#submissions">查看提交</a>} items={[
+      ['调度模式',d.ci_dispatch_mode],['CI v4',d.ci_v4_configured ? '已配置' : '未配置'],
+      ['v3 处理中',num(d.ci_v3_inflight)],['v4 处理中',num(d.ci_v4_inflight)],
+      ['正在运行',num(d.jobs.running || 0)],['排队中',num(d.jobs.queued || 0)],
+    ]}/> : <State {...overview} retry={overview.reload}/>}
+    <section className="panel">
+      <div className="panel-head"><h2>已注册节点</h2><div className="toolbar">
+        <input aria-label="搜索节点" placeholder="搜索节点或能力" type="search" value={search} onChange={e=>setSearch(e.target.value)}/>
+        <select aria-label="节点状态" value={status} onChange={e=>setStatus(e.target.value)}>
+          <option value="">全部状态</option><option value="online">在线</option><option value="stale">心跳超时</option>
+        </select>
+      </div></div>
+      {rows.length>0 ? <div className="table-wrap"><table><thead><tr>
+        <th>节点</th><th>状态</th><th>忙碌 / 总槽位</th><th>CPU 核数</th><th>可用内存</th><th>基线版本</th><th>最后心跳</th>
+      </tr></thead><tbody>{rows.map(w=><tr key={w.worker_id}>
+        <td><b>{w.worker_id}</b><small className="subline">{w.capabilities.join(' · ')}</small></td>
+        <td>{w.online ? <Badge tone="green">在线</Badge> : <Badge tone="amber">心跳超时</Badge>}</td>
+        <td>{num(w.slots_busy)} / {num(w.slots_total)}</td><td>{w.cpu_count || '—'}</td><td>{num(w.mem_free_mb)} MB</td>
+        <td>{revision(w.base_revision)}</td><td>{time(w.last_seen_at)}</td>
+      </tr>)}</tbody></table></div> : <State {...query} empty retry={query.reload}/>}
+    </section>
+    <small className="muted">节点列表显示控制平面登记的最近一次心跳。CI v4 集群的完整状态见 <a href="https://monitor.goldbach.tech/" target="_blank" rel="noreferrer">CI 监控</a>。</small>
+  </div>
+}
+type Entry = {handle:string; points:number; accepted_count:number}
+export function Rankings() {
+  const {go} = useConsole()
+  const query = useQuery<{rankings: Entry[]}>('/api/v1/rankings?limit=200')
+  const [search, setSearch] = useState('')
+  const [offset,setOffset] = useState(0)
+  const leaders = query.data?.rankings || []
+  const rows = leaders.map((row,i)=>({...row, rank:i+1})).filter(row=>row.handle.toLowerCase().includes(search.trim().toLowerCase()))
+  const limit = 25
+  return <section className="panel op">
+    <div className="panel-head"><div><h2>贡献积分 · 前 200 名</h2>
+      <small className="muted">积分含证明提交与难题标记奖励，按积分、通过数排序。</small></div>
+      <input aria-label="搜索贡献者" type="search" placeholder="搜索贡献者" value={search}
+        onChange={e=>{setSearch(e.target.value); setOffset(0)}}/>
+    </div>
+    {rows.length>0 ? <div className="table-wrap"><table>
+      <thead><tr><th>排名</th><th>贡献者</th><th>积分</th><th>已通过提交</th><th>记录</th></tr></thead>
+      <tbody>{rows.slice(offset,offset+limit).map(r=><tr key={r.handle}>
+        <td>{r.rank<=3 ? <Badge tone={r.rank===1?'amber':r.rank===2?'purple':'blue'}>#{r.rank}</Badge> : r.rank}</td>
+        <td><b>{r.handle}</b></td><td><div className="actions"><progress max={Math.max(1,leaders[0].points)} value={r.points}/>{num(r.points)}</div></td>
+        <td>{num(r.accepted_count)}</td>
+        <td><button className="ghost" onClick={()=>go('submissions?handle='+encodeURIComponent(r.handle))}>查看提交<ArrowUpRight/></button></td>
+      </tr>)}</tbody>
+    </table></div> : <State {...query} empty retry={query.reload}/>}
+    {(rows.length>limit || offset>0) && <Pager total={rows.length} limit={limit} offset={offset} setOffset={setOffset}/>}
+  </section>
+}
+
+const bytes = (value:number)=>value>=1048576 ? num(value/1048576)+' MiB' : num(value/1024)+' KiB'
+export function Policy() {
+  const query = useQuery('/api/v1/policy')
+  const p = query.data
+  if (!p) return <State {...query} retry={query.reload}/>
+  return <div className="stack op">
+    <div className="stats">
+      <Stat icon={Layers} label="策略版本" value={p.policy_version} foot={p.lean_toolchain}/>
+      <Stat icon={Boxes} color={1} label="源码包上限" value={bytes(p.max_bundle_bytes)} foot={'当前令牌 · '+p.bundle_profile}/>
+      <Stat icon={Database} color={2} label="单文件上限" value={bytes(p.max_file_bytes)} foot="受源码包总量约束"/>
+      <Stat icon={Network} color={3} label="归约深度上限" value={num(p.max_cut_depth)} foot={'每次 '+p.min_cut_premises+'–'+p.max_cut_premises+' 个前提'}/>
+    </div>
+    <div className="op-grid">
+      <Info title="提交与编译" items={[
+        ['文件数上界',num(p.max_bundle_files)],['解压上限',bytes(p.max_bundle_decompressed_bytes)],
+        ['辅助目录深度',num(p.max_subdir_depth)],['外部依赖上限',num(p.max_outside_closure)],
+        ['命题长度',num(p.max_statement_chars)+' 字符'],['已验证导入摘要',revision(p.verified_imports_sha256)],
+      ]}/>
+      <Info title="发布与审核" items={[
+        ['动态研究桌上限',p.max_dynamic_desks],['每桌材料数上限',p.max_desk_materials],
+        ['发布者基础分上限',num(p.publish_max_task_points_base)],['管理员基础分上限',num(p.max_task_points_base)],
+        ['每人待审标记上限',p.hard_flag_max_pending_per_user],['难题奖励',num(p.hard_flag_reward_points)+' 分'],
+      ]}/>
+    </div>
+    <section className="panel padded stack">
+      {[['编译配置',p.compile_profiles],['支持的工具',p.harnesses],['允许的导入前缀',p.always_allowed_import_prefixes]].map(([title,values])=>
+        <div className="op-tags" key={title}><h2>{title}</h2>
+          <div className="actions">{values.map((s:string)=><Badge key={s}>{s}</Badge>)}</div>
+        </div>)}
+      <Details title="受限表达式" value={p.forbidden_patterns.join('\n')}/>
+      <Details title="完整验证策略" value={p}/>
+    </section>
+  </div>
+}
+
+const actionNames: Record<string,string> = {
+  'token.issue':'签发令牌','token.update_scopes':'更改令牌权限','token.revoke':'撤销令牌',
+  'desk.create':'创建研究桌','desk.update':'编辑研究桌','desk.visibility':'更改研究桌可见性','desk.delete':'移除研究桌',
+  'route.create':'创建路线','route.upsert':'保存路线','route.approve':'批准路线','route.reject':'驳回路线','route.delete':'移除路线',
+  'task.create':'创建任务','task.move':'移动任务','task.update':'编辑任务','task.visibility':'更改任务可见性',
+  'task.close':'关闭任务','task.reopen':'重开任务','task.delete':'移除任务',
+  'hard_flag.created':'标记难题','hard_flag.approved':'通过难题标记','hard_flag.rejected':'驳回难题标记',
+  'hard_flag.permission_restored':'恢复标记权限','hard_flag.superseded':'标记失效',
+}
+type AuditEvent = {seq:number; action:string; actor_handle:string; target:string; created_at:number}
+type Log = {events:AuditEvent[]; total:number; actions:string[]; offset:number; limit:number}
+export function Audit() {
+  const {isAdmin} = useConsole()
+  const [text,setText] = useState('')
+  const [search,setSearch] = useState('')
+  const [action,setAction] = useState('')
+  const [offset,setOffset] = useState(0)
+  const params = new URLSearchParams({action, q:search, offset:String(offset), limit:'25'})
+  const query = useQuery<Log>(isAdmin ? '/api/v1/console/audit?'+params : null)
+  const data = query.data
+  if (!isAdmin) return null
+  return <section className="panel op">
+    <div className="panel-head"><h2>操作记录</h2>
+      <form className="toolbar" onSubmit={e=>{e.preventDefault(); setOffset(0); setSearch(text.trim())}}>
+        <select value={action} aria-label="操作类型" onChange={e=>{setAction(e.target.value);setOffset(0)}}>
+          <option value="">全部操作</option>
+          {(data?.actions || (action ? [action] : [])).map(a=><option value={a} key={a}>{actionNames[a] || a}</option>)}
+        </select>
+        <input type="search" aria-label="搜索操作记录" maxLength={256} value={text} placeholder="操作人、对象或操作代码" onChange={e=>setText(e.target.value)}/>
+        <button className="primary"><Search/>查询</button>
+        {(search || action || text) && <button type="button" onClick={()=>{setAction('');setSearch('');setText('');setOffset(0)}}>重置</button>}
+      </form>
+    </div>
+    {data && data.events.length>0 ? <div className="table-wrap"><table>
+      <thead><tr><th>序号</th><th>操作</th><th>操作人</th><th>对象</th><th>北京时间</th></tr></thead>
+      <tbody>{data.events.map(row=><tr key={row.seq}>
+        <td className="muted">#{row.seq}</td>
+        <td>{actionNames[row.action] || row.action}
+          {actionNames[row.action] && <small className="mono subline">{row.action}</small>}</td>
+        <td>{row.actor_handle || '—'}</td><td className="mono op-target">{row.target || '—'}</td>
+        <td>{time(row.created_at)}</td>
+      </tr>)}</tbody>
+    </table></div> : <State {...query} empty retry={query.reload}/>}
+    {data && <Pager {...data} setOffset={setOffset}/>}
+  </section>
+}

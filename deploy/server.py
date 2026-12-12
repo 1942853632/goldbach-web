@@ -87,7 +87,8 @@ except ImportError:
     )
 
 # Re-exported constants and pure helpers for backward compatibility.
-ASSETS = _storage.ASSETS
+ADMIN_ASSETS = _storage.ADMIN_ASSETS
+ASSETS = _storage.ASSETS | ADMIN_ASSETS
 TRACK_KEYS = _storage.TRACK_KEYS
 TRACK_TARGET = _storage.TRACK_TARGET
 TRACK_BODY_LIMIT = _storage.TRACK_BODY_LIMIT
