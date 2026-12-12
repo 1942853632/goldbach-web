@@ -12,6 +12,7 @@ from threading import BoundedSemaphore, Lock
 from weakref import WeakValueDictionary
 from uuid import uuid4
 
+from .display_reads import DisplayReads
 from .protocol import (HEARTBEAT_BONUS_POINTS, HEARTBEAT_BONUS_SECONDS, WORKBENCH_WINDOW,
                        canonical_handle, error, positive_id)
 
@@ -303,6 +304,7 @@ class Lifecycle:
             with self._db(path) as db:
                 self._workspace = self._identity(db)
         self._slots = _display_slots(self._workspace)
+        self._display_reads = DisplayReads()
 
     @staticmethod
     def _identity(db):
@@ -465,6 +467,9 @@ class Lifecycle:
         return self._db(self.activity_path)
 
     def display_counts(self, desk, now, gap=None):
+        return self._display_reads.read(self._display_counts, desk, now, gap)
+
+    def _display_counts(self, desk, now, gaps):
         # A lease observed in the snapshot can outlive a successful proof by
         # up to one heartbeat window. Preserve that historical count until
         # expiry, without granting permission to renew or earn new points.
@@ -473,9 +478,9 @@ class Lifecycle:
                  WHERE (f.status='open' OR (f.task_rev=1 AND f.status IN ('proved','refuted')))
                    AND l.desk=? AND l.expires_at>?"""
         args = [desk, now]
-        if gap is not None:
-            sql += " AND l.gap=?"
-            args.append(gap)
+        if None not in gaps:
+            sql += " AND l.gap IN (" + ",".join("?" for _ in gaps) + ")"
+            args.extend(gaps)
         with self.activity_reader() as db:
             return {(g,s): n for g,s,n in db.execute(sql + " GROUP BY l.gap,l.statement_sha256",args)}
 
