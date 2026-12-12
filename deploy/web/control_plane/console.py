@@ -8,7 +8,9 @@ import time
 from typing import Any, Callable
 
 from ..desk.workbench import online_counts
-from ._queue_reads import _PUBLIC_JOB, _PUBLIC_JOBS_SCAN, _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
+from ._queue_reads import (
+    _PUBLIC_JOB, _PUBLIC_JOBS_SCAN, _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN, _public_jobs_scan,
+)
 from .store import PlatformStore, StoreError, _conn_has_hard_flag_tables, has_admin_scope, has_super_admin_scope
 
 Query = Callable[[str, str], str]
@@ -100,16 +102,59 @@ def _progress(db) -> dict[str, Any]:
     }
 
 
-def overview(store: PlatformStore, actor: dict[str, Any], period: str) -> dict[str, Any]:
+def _dashboard_activity(db, public_only: bool) -> dict[str, Any]:
+    # Share a single visibility scan across counts and recent IDs. Applying
+    # LIMIT before checking visibility would miss older public submissions.
+    # Admins can read the table directly without materializing its history.
+    visible, source, job_scope = "", "submissions", ""
+    if public_only:
+        visible = f"""visible AS MATERIALIZED (
+            SELECT id, state, created_at FROM submissions WHERE {_PUBLIC_SUBMISSIONS_SCAN}
+        ),"""
+        source = "visible"
+        job_scope = "AND " + _public_jobs_scan("SELECT id FROM visible")
+    rows = db.execute(f"""
+        WITH {visible} active AS (
+            SELECT COUNT(*) FILTER (WHERE state='queued') AS queued,
+                   COUNT(*) FILTER (WHERE state='running') AS running,
+                   (SELECT COUNT(*) FROM {source} WHERE state='running') AS verifying
+            FROM jobs WHERE state IN ('queued','running') {job_scope}
+        )
+        SELECT active.queued, active.running, active.verifying,
+               item.id, item.task_id, item.handle, item.state, item.created_at
+        FROM active LEFT JOIN (
+            SELECT id FROM {source} ORDER BY created_at DESC, id DESC LIMIT 5
+        ) page ON TRUE
+        LEFT JOIN submissions item ON item.id=page.id
+        ORDER BY item.created_at DESC, item.id DESC
+    """).fetchall()
+    counts = rows[0]  # The aggregate survives even when there are no submissions.
+    fields = ("id", "task_id", "handle", "state", "created_at")
+    return {
+        "jobs": {"queued": counts["queued"], "running": counts["running"]},
+        "submissions": {"running": counts["verifying"]},
+        "recent": [{k: row[k] for k in fields} for row in rows if row["id"] is not None],
+    }
+
+
+def overview(store: PlatformStore, actor: dict[str, Any], period: str, *, view: str = "") -> dict[str, Any]:
     if period not in _RANGES:
         raise StoreError("invalid_range", "range must be 24h, 7d or 30d")
+    if view not in ("", "dashboard", "progress"):
+        raise StoreError("invalid_view", "view must be dashboard or progress")
     public_only = not has_admin_scope(actor["scopes"])
-    result = store.overview(public_only=public_only)
-    count, step = _RANGES[period]
-    visibility = f"AND {_PUBLIC_SUBMISSIONS_SCAN}" if public_only else ""
+    # Preserve the full response for existing clients. Neither of the
+    # console's narrower views needs to populate the shared counts cache.
+    result = {} if view else store.overview(public_only=public_only)
     with store._read_core() as db:
         result.update(_progress(db))
+        if view == "progress":
+            return {**result, "generated_at": int(time.time())}
+        if view == "dashboard":
+            result.update(_dashboard_activity(db, public_only))
         # Hourly or calendar-day buckets, including the current one, in Asia/Shanghai.
+        count, step = _RANGES[period]
+        visibility = f"AND {_PUBLIC_SUBMISSIONS_SCAN}" if public_only else ""
         now = int(time.time())
         start = now - (now + 8 * 3600) % step - (count - 1) * step
         rows = db.execute(f"""

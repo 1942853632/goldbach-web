@@ -26,6 +26,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   page.setDefaultTimeout(6500)
   const failures = []
   const requests = []
+  const overviewViews = []
   page.on('pageerror',e=>failures.push(e.message))
   page.on('response',res=>{
     if (res.status()>=400 && ![401,403].includes(res.status())) failures.push(res.status()+' '+new URL(res.url()).pathname)
@@ -33,6 +34,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   page.on('request',req=>{
     const url = new URL(req.url())
     requests.push(url.pathname)
+    if (url.pathname==='/api/v1/console/overview') overviewViews.push(url.searchParams.get('view'))
     if (url.origin!==fixture.url || url.href.includes('gb_')) failures.push('Unexpected outgoing request')
     if (!url.pathname.startsWith('/api/v1/') && req.headers()['x-goldbach-token']) failures.push('Unexpected auth header')
   })
@@ -72,6 +74,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await page.getByText(/此令牌没有管理权限/).waitFor()
   await login(fixture.publish)
   await page.locator('.plot').waitFor()
+  assert.equal(overviewViews.at(-1),'dashboard')
   await visit('workers')
   await page.getByRole('heading',{name:'公开作业调度'}).waitFor()
   assert.equal(await page.getByText('全部作业调度').count(),0)
@@ -83,20 +86,35 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await nav('audit').waitFor()
   assert.equal(await nav('tokens').count(),0)
   await button('退出登录').click()
+  const homeStart = requests.length
   await login(fixture.super_admin)
   await page.locator('.recent tbody tr').first().waitFor()
   await page.mouse.move(1,1)
   await snap('overview',true)
   for (const name of ['7 天','30 天','24 小时']) {
-    await button(name).click()
+    await Promise.all([
+      page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/console/overview'),
+      button(name).click(),
+    ])
     await page.locator('.plot').waitFor()
     await page.locator('.plot').press('ArrowRight')
     await page.locator('.tooltip').waitFor()
   }
+  assert.deepEqual(overviewViews.slice(-4),Array(4).fill('dashboard'))
+  assert.equal(requests.slice(homeStart).filter(p=>p==='/api/v1/console/overview').length,4)
+  assert.ok(!requests.slice(homeStart).includes('/api/v1/console/submissions'))
+  await page.locator('.recent .task-ref').first().click()
+  await modal.getByText('job_0001').waitFor()
+  await page.keyboard.press('Escape')
   const pages = ['progress','rankings','desks','routes','tasks','flags','submissions','workers','runtime','policy','tokens','permissions','records','audit']
   for (const id of pages) {
     const before = requests.length
     await visit(id)
+    if (id==='progress') {
+      await page.getByRole('heading',{name:'各桌解题进度'}).waitFor()
+      assert.equal(overviewViews.at(-1),'progress')
+      assert.deepEqual(requests.slice(before).filter(p=>p.startsWith('/api/v1/')),['/api/v1/console/overview'])
+    }
     if (id==='workers') {
       await page.getByRole('heading',{name:'全部作业调度'}).waitFor()
       await page.getByRole('heading',{name:'CI v4 作业阶段'}).waitFor()

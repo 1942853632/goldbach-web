@@ -46,7 +46,8 @@ class ConsoleTests(unittest.TestCase):
     def test_all_reads_enforce_live_management_scopes(self):
         worker = self.store.issue_token("worker", ["submit", "worker", "priority_queue"])["token"]
         expired = self.store.issue_token("expired", ["admin"], ttl_seconds=-5)["token"]
-        for path in ("session", "overview", "dispatch", "submissions", "audit", "jobs", "records?kind=bans", "services"):
+        for path in ("session", "overview", "overview?view=dashboard", "overview?view=progress",
+                     "dispatch", "submissions", "audit", "jobs", "records?kind=bans", "services"):
             with self.subTest(path=path):
                 request(self.router, path, status=401)
                 request(self.router, path, worker, 403)
@@ -179,6 +180,68 @@ class ConsoleTests(unittest.TestCase):
         # Global public overview must not pick up the console's reserve counts.
         self.assertEqual(self.store.overview(public_only=True)["tasks"]["open"], 2)
 
+    def test_dashboard_and_progress_match_scoped_reads_without_caching_rows(self):
+        now = 1_800_123_456
+        self.seed(now)
+        fields = ("id", "task_id", "handle", "state", "created_at")
+        progress_keys = ("tasks", "desks", "pending_flags", "pending_routes", "generated_at")
+        owner = self.store.issue_token("owner", ["super_admin"])["token"]
+        with patch("time.time", return_value=now):
+            for token in (self.member, self.admin, owner, self.member):
+                with self.subTest(public=token == self.member):
+                    full = request(self.router, "overview?range=7d", token)
+                    self.assertNotIn("recent", full)
+                    self.assertIn("ci_queue", full)
+                    page = request(self.router, "submissions?limit=5", token)["submissions"]
+                    # The two targeted reads bypass even a warm summary cache.
+                    with patch.object(self.store, "overview", side_effect=AssertionError):
+                        dashboard = request(self.router, "overview?view=dashboard&range=7d", token)
+                        progress = request(self.router, "overview?view=progress", token)
+                    self.assertEqual(progress, {k: full[k] for k in progress_keys})
+                    self.assertEqual(dashboard, {
+                        **progress, "trend": full["trend"], "range": "7d",
+                        "jobs": {k: full["jobs"].get(k, 0) for k in ("queued", "running")},
+                        "submissions": {"running": full["submissions"].get("running", 0)},
+                        "recent": [{k: row[k] for k in fields} for row in page],
+                    })
+                    self.assertNotIn("do not expose", json.dumps(dashboard))
+                    self.assertNotIn("recent", json.dumps(self.store._overview_cache))
+
+    def test_dashboard_rechecks_sparse_visibility_scopes_and_revocation(self):
+        now = 1_800_123_456
+        self.seed(now)
+        path = "overview?view=dashboard"
+        with self.store._tx():
+            db = self.store._conn
+            db.executemany("""
+                INSERT INTO submissions(id,desk,task_id,state,created_at,kind,module,entry_file,actor_id,handle,
+                                        bundle_sha256,file_count,total_bytes,files_json)
+                VALUES(?,'erdos','open','running',?,'prove','module','file',1,'private','sha',1,1,'[]')
+            """, [("extra-" + str(i), now) for i in range(10)])
+            db.execute("UPDATE jobs SET state='running' WHERE id='latest'")
+            db.execute("""
+                INSERT INTO jobs(id,target_id,kind,desk,created_at,payload_json)
+                VALUES('assembly','missing','assembly','goldbach',10,'{}')
+            """)
+        actor = request(self.router, "session", self.admin)
+        admin = request(self.router, path, self.admin)
+        self.assertEqual(len(admin["recent"]), 5)
+        self.assertEqual(admin["submissions"]["running"], 11)
+        self.store.update_token_scopes(actor["token_id"], ["publish"])
+        member = request(self.router, path, self.admin)
+        self.assertEqual([row["id"] for row in member["recent"]], ["b", "a", "c"])
+        self.assertEqual(member["jobs"], {"running": 1, "queued": 2})
+        self.assertEqual(member["submissions"]["running"], 1)
+        with self.store._tx():
+            db.execute("UPDATE tasks SET desk='erdos' WHERE id='open'")
+        hidden = request(self.router, path, self.admin)
+        self.assertEqual(hidden["recent"], [])
+        self.assertEqual(hidden["jobs"], {"running": 0, "queued": 1})
+        self.assertEqual(hidden["submissions"]["running"], 0)
+        self.store.revoke_token(actor["token_id"])
+        request(self.router, path, self.admin, 401)
+        request(self.router, "overview?view=progress", self.admin, 401)
+
     def test_progress_uses_global_prerequisites_but_counts_only_visible_tasks(self):
         self.seed(1_800_123_456)
         with self.store._tx():
@@ -306,7 +369,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual((empty["total"], empty["events"]), (2, []))
 
     def test_invalid_inputs(self):
-        for query in ("overview?range=12h", "audit?limit=101", "audit?offset=-1", "audit?q=%00",
+        for query in ("overview?range=12h", "overview?view=other", "overview?view=progress&range=12h",
+                      "audit?limit=101", "audit?offset=-1", "audit?q=%00",
                       "submissions?state=bogus", "submissions?offset=cat", "submissions?limit=0"):
             request(self.router, query, self.admin, 400)
 
@@ -364,6 +428,8 @@ class ThreeDatabaseConsoleTests(unittest.TestCase):
         self.addCleanup(router.close)
         token = store.issue_token("operator", ["admin"])["token"]
         self.assertEqual(request(router, "overview", token)["tasks"]["open"], 2)
+        self.assertEqual(request(router, "overview?view=progress", token)["tasks"]["open"], 2)
+        self.assertEqual(request(router, "overview?view=dashboard", token)["recent"], [])
         self.assertEqual(request(router, "submissions", token)["total"], 0)
         self.assertEqual(request(router, "audit?action=token.issue", token)["total"], 1)
         from deploy.desk import Desk
@@ -396,6 +462,8 @@ class PostgresConsoleTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture)
 
         self.assertEqual(get("session")["environment"], "staging")
         self.assertEqual(get("overview")["tasks"]["open"], 1)
+        self.assertEqual(get("overview?view=progress")["tasks"]["open"], 1)
+        self.assertEqual(get("overview?view=dashboard")["recent"], [])
         task = store.list_tasks(desk="goldbach", limit=1)["tasks"][0]
         created = store.create_submission(
             task_id=task["id"], kind="prove", actor=store.authenticate_token(tokens["publish"]),
@@ -404,6 +472,10 @@ class PostgresConsoleTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture)
         rows = get("submissions?handle=console-publish")
         self.assertEqual(rows["total"], 1)
         self.assertEqual(rows["submissions"][0]["job_id"], created["job_id"])
+        for role in tokens:
+            dashboard = get("overview?view=dashboard", role)
+            self.assertEqual([r["id"] for r in dashboard["recent"]], [rows["submissions"][0]["id"]])
+            self.assertEqual(sum(r["total"] for r in dashboard["trend"]), 1)
         dispatch = get("dispatch")
         self.assertTrue(dispatch["public_only"])
         self.assertIn("v4_ready", dispatch["ci_queue"])

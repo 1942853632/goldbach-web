@@ -16,13 +16,14 @@ interface Submission {
   job?: {id:string}; manifest?: unknown; files?: unknown; ci_log?:string; ci_log_truncated?:boolean; diagnostic?:string
 }
 type Result = {submissions: Submission[]; total:number; offset:number; limit:number}
+export type RecentSubmission = Pick<Submission, 'id'|'task_id'|'handle'|'state'|'created_at'>
 const api = '/api/v1/console/submissions'
 const duration = (ms:number) => ms ? ms<1000 ? ms+' ms' : (ms/1000).toFixed(1)+' s' : '—'
 function Status({state}: {state:string}) {
   const [title,tone] = states[state as keyof typeof states] || [state,'gray']
   return <Badge tone={tone}>{title}</Badge>
 }
-function Task({row, open}: {row:Submission; open:()=>void}) {
+function Task({row, open}: {row:Pick<Submission,'task_id'>; open:()=>void}) {
   return <button className="text-link task-ref" onClick={open} title={row.task_id}>{row.task_id}</button>
 }
 function Job({id}: {id:string}) {
@@ -81,14 +82,16 @@ function SubmissionDetail({id, close}: {id:string; close:()=>void}) {
   </Modal>
 }
 
-export function Recent() {
-  const query = useQuery<Result>(api+'?limit=5')
+export function Recent({rows}: {rows?:RecentSubmission[]}) {
+  // During a rolling deployment an older server can still return the full overview.
+  const query = useQuery<Result>(rows ? null : api+'?limit=5')
+  const entries = rows ?? query.data?.submissions
   const [selection,setSelection] = useState('')
   return <section className="panel recent">
     <div className="panel-head"><h2>最近提交</h2><a className="more" href="#submissions">查看全部<ChevronRight/></a></div>
-    {!query.data?.submissions.length ? <State {...query} retry={query.reload} empty/> :
+    {!entries?.length ? <State {...query} retry={query.reload} empty/> :
       <div className="table-wrap"><table><thead><tr><th>任务 ID</th><th>提交者</th><th>状态</th><th>提交时间</th></tr></thead>
-        <tbody>{query.data.submissions.map(r=><tr key={r.id}><td><Task row={r} open={()=>setSelection(r.id)}/></td>
+        <tbody>{entries.map(r=><tr key={r.id}><td><Task row={r} open={()=>setSelection(r.id)}/></td>
           <td>{r.handle}</td><td><Status state={r.state}/></td><td className="muted">{time(r.created_at).slice(5,16)}</td></tr>)}</tbody></table></div>}
     {selection && <SubmissionDetail id={selection} close={()=>setSelection('')}/>}
   </section>

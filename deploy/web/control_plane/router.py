@@ -378,7 +378,8 @@ class ControlPlane:
             case "session":
                 return console.session(self.store, require_auth("publish"))
             case "overview":
-                return console.overview(self.store, require_auth("publish"), query("range", "24h"))
+                return console.overview(self.store, require_auth("publish"), query("range", "24h"),
+                                        view=query("view", ""))
             case "dispatch":
                 return console.dispatch(self.store, require_auth("publish"))
             case "submissions":
