@@ -9,6 +9,7 @@
 import { fetchPublicJson, loadDisclosure } from './api.mjs';
 import { ACTIVITY_PAGE_SIZE, RECORD_PAGE_SIZE, eventTime, lang, locale, repository, strings } from './config.mjs';
 import { agentName, anchor, bindPageInput, element, runLink, verdictTag } from './dom.mjs';
+import { renderMathIn } from './latex.mjs';
 import { motionOK, setLive } from './motion.mjs';
 import { renderRankings } from './rankings.mjs';
 import { appState, dom } from './state.mjs';
@@ -133,6 +134,7 @@ export function renderActivityPage() {
   const slice = appState.activityItems.slice(start, start + ACTIVITY_PAGE_SIZE);
   dom.deskActivity.replaceChildren(...(slice.length
     ? slice.map(renderActivity) : [element('li', strings.noActivity, 'empty-state')]));
+  renderMathIn(dom.deskActivity, { inlineOnly: true });
   const current = appState.activityPage + 1;
   if (dom.activityFirst) dom.activityFirst.disabled = current <= 1;
   if (dom.activityPrev) dom.activityPrev.disabled = current <= 1;
@@ -173,6 +175,7 @@ export function renderResults(results) {
     return entry;
   });
   dom.verificationLog.replaceChildren(...(entries.length ? entries : [element('p', strings.noRecords, 'empty-state')]));
+  renderMathIn(dom.verificationLog, { inlineOnly: true });
 }
 
 export function syncRecordControls() {

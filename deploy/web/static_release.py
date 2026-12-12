@@ -11,9 +11,10 @@ from urllib.error import HTTPError
 from . import image_cdn, oss_cdn
 
 EXTRA_FILES = {
-    "discussion.js": "text/javascript", "presence.js": "text/javascript", "share-card.js": "text/javascript",
+    "discussion.js": "text/javascript", "katex.js": "text/javascript", "latex-boot.js": "text/javascript",
+    "presence.js": "text/javascript", "share-card.js": "text/javascript",
     "site.js": "text/javascript", "sponsor-upload.js": "text/javascript", "theme.js": "text/javascript",
-    "share-card.css": "text/css", "sponsor-settings.css": "text/css",
+    "katex.css": "text/css", "share-card.css": "text/css", "sponsor-settings.css": "text/css",
 }
 STAGING_RECEIPT = Path(__file__).with_name("staging-frontend.sha256")
 

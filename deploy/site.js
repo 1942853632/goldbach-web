@@ -3,6 +3,7 @@
 (() => {
 
 const _EMBEDDED_PROMPT_FRAGMENTS = {"en":{"cutPrefix":"Before writing Lean, read the live roadmap, existing cuts, and the task’s GitHub Discussion. Pick a concrete blocker, explain how your premises address it in the task Discussion or commit message, and cite helpful threads. Each Lean-verified cut adopted by the desk earns a separate point.","guardAndCompliance":"Cite sources in the commit message or GitHub Discussion, and Follow the static file-guard rules (code and comments forbid string quotes \", guillemets «», a%b, sorry/admit/axiom/unsafe/partial/native_decide/bv_decide, non-@[simp] attributes, and non-limit set_option; sorryAx, illegal axioms, or source tampering are prohibited; resource limits (unified GRH tier, 16C / 64 GiB): 90 min dep compile / 180 min source compile / 180 min kernel replay / 480 min hard job ceiling / 64 GiB RAM; anomalies are logged for audit with diagnostics and confirmed abuse is banned manually by GitHub UID). If that lemma is unavailable, report why and do not choose another.","heartbeatTemplate":"When you start working, run python goldbach-proofs-cli/goldbach_cli.py report {gap}{flag} and run python goldbach-proofs-cli/goldbach_cli.py renew-report LEASE_ID --problem {slug} every 60 seconds while the worker is active (each continuous hour earns +1 guaranteed heartbeat bonus point labeled on the leaderboard; switch tasks with report NEW_ID{flag} --replace LEASE_ID).","localCheck":"Prepare pinned Lean 4.36.0 and the Mathlib cache in lean/ via lake env lean --version and lake exe cache get (never lake update) to verify locally with lake build before submitting.","refute":"If you find a counterexample, append --kind refute to prepare and submit and prove the full negation. Proofs and refutations share the same task award.","sourceOnly":"If local Lean is unavailable, run submit --gap ID directly to upload the complete proof source privately for Goldbach CI compilation and kernel replay."},"zh":{"cutPrefix":"写 Lean 前先读当前路线、已有拆法和该题的 GitHub Discussions 讨论，选定具体卡点，在对应 Discussion 帖或提交说明中写明新前提如何推进并注明讨论来源。每套经 Lean 核验并被采用的拆法另加 1 分。","guardAndCompliance":"请在提交说明或对应 Discussion 帖注明参考来源；遵守静态守卫规范（代码与注释均禁双引号 \"、«»、a%b、sorry/admit/axiom/unsafe/partial/native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；严禁包含 sorryAx/非法公理或篡改源码；资源上限（统一 GRH 档 16C / 64 GiB）：依赖编译 90 分钟 / 源码编译 180 分钟 / 内核复核 180 分钟 / 单次硬超时 480 分钟 / 物理内存 64 GiB，异常记入审核日志并回传诊断，确凿恶意滥用按 GitHub UID 人工封禁）。若目标已关闭，请报告该题的状态。","heartbeatTemplate":"开始攻关后务必运行 python goldbach-proofs-cli/goldbach_cli.py report {gap}{flag}，并每 60 秒运行 python goldbach-proofs-cli/goldbach_cli.py renew-report LEASE_ID --problem {slug}（持续报备每满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注，切题用 report 新题号{flag} --replace LEASE_ID）。","localCheck":"建议先在 lean/ 下运行 lake env lean --version 与 lake exe cache get 备好 Lean 4.36.0 与 Mathlib 缓存（勿跑 lake update），用 lake build 本地验错后再提交。","refute":"若发现反例，可在 prepare 和 submit 命令后加 --kind refute，证明原命题的完整否定。证伪与正向证明共享同一题积分。","sourceOnly":"若缺少本地 Lean 环境，也可直接运行 submit --gap ID 保密直传纯源码，由 Goldbach CI 统一完成编译与内核复核。"}};
+const _EMBEDDED_LATEX_VERSIONS = {"css":"24c935ad","js":"068d0b72"};
 
 // --- deploy/src/js/config.mjs ---
 /*
@@ -601,6 +602,1083 @@ function bindPromptCopy(button, prompt, announcement, manualMessage = strings.co
   });
 }
 
+// --- deploy/src/js/latex.mjs ---
+/*
+ * 【模块职责】前端 LaTeX 定界符解析、裸公式/Unicode 数学识别、按需懒加载 KaTeX 与安全 DOM 渲染（latex.mjs）
+ * 【设计意图】1) 优先处理 `$...$`、`$$...$$`、`\(...\)`、`\[...\]` 四种标准定界符，防货币金额（`$100`）误伤；
+ *            2) 对历史题库、研究地图与猜想卡片中未包裹定界符的混合 Unicode/TeX 公式（如 `log₂ n + log_* n − O(1)`、
+ *               `Q_{≤R}(N)`、`X^(1/2+ε)`、`I_{-1/2}(η,T) ≍ η^{-1/4}`）做安全边界识别并转为标准 KaTeX 语法，
+ *               同时严格跳过 URL、任务 ID、日期、代码标识符、`<pre>`/`<code>`/`.join-prompt` 与手工 `<sub>`/`<sup>`；
+ *            3) 按需懒加载自托管 KaTeX，基于 `document.currentScript` 自动命中 CDN 不可变目录并支持同源回退。
+ * 【核心实现】导出 `hasLatex`、`tokenizeLatex`、`unicodeMathToLatex`、`tokenizeBareMath`、`tokenizeTextWithMath`、
+ *            `resolveLatexAssetUrls`、`initLatexAssets`、`loadKatex`、`plainTextOf` 与 `renderMathIn`。
+ */
+
+const EXCLUDED_TAGS = new Set([
+  'PRE', 'CODE', 'KBD', 'SAMP', 'SCRIPT', 'STYLE',
+  'TEXTAREA', 'INPUT', 'SELECT', 'OPTION', 'SVG', 'MATH', 'NOSCRIPT',
+]);
+const EXCLUDED_SELECTOR = 'pre, code, kbd, samp, script, style, textarea, input, select, option, svg, math, noscript, .katex, .katex-display, .join-prompt, [data-no-math]';
+const BARE_EXCLUDED_SELECTOR = '.story-ladder, .conjecture-formula, .target-figure:not(.topic-formula)';
+const INLINE_HTML_MATH_SIBLINGS = new Set(['SUB', 'SUP', 'I']);
+const CURRENCY_PROSE_RE = /^\d[\d,]*(?:\.\d+)?\s+[A-Za-z\u4e00-\u9fff]/;
+const CDN_BUNDLE_RE = /\/assets\/site\/[0-9a-f]{64}\//;
+
+const KATEX_RENDER_OPTIONS = {
+  throwOnError: true,
+  strict: false,
+  trust: false,
+  maxExpand: 200,
+  maxSize: 100,
+};
+
+const SUP_MAP = {
+  '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9',
+  '⁺': '+', '⁻': '-', '⁼': '=', '⁽': '(', '⁾': ')',
+  'ᵃ': 'a', 'ᵇ': 'b', 'ᶜ': 'c', 'ᵈ': 'd', 'ᵉ': 'e', 'ᶠ': 'f', 'ᵍ': 'g', 'ʰ': 'h', 'ⁱ': 'i', 'ʲ': 'j',
+  'ᵏ': 'k', 'ˡ': 'l', 'ᵐ': 'm', 'ⁿ': 'n', 'ᵒ': 'o', 'ᵖ': 'p', 'ʳ': 'r', 'ˢ': 's', 'ᵗ': 't', 'ᵘ': 'u',
+  'ᵛ': 'v', 'ʷ': 'w', 'ˣ': 'x', 'ʸ': 'y', 'ᶻ': 'z',
+  'ᴬ': 'A', 'ᴮ': 'B', 'ᴱ': 'E', 'ᴸ': 'L', 'ᴺ': 'N',
+  'ᵅ': '\\alpha', 'ᵝ': '\\beta', 'ᵞ': '\\gamma', 'ᵟ': '\\delta', 'ᵋ': '\\varepsilon',
+  '·': '.', '⁄': '/', 'ᐟ': '/',
+};
+const SUB_MAP = {
+  '₀': '0', '₁': '1', '₂': '2', '₃': '3', '₄': '4', '₅': '5', '₆': '6', '₇': '7', '₈': '8', '₉': '9',
+  '₊': '+', '₋': '-', '₌': '=', '₍': '(', '₎': ')',
+  'ₐ': 'a', 'ₑ': 'e', 'ₕ': 'h', 'ᵢ': 'i', 'ⱼ': 'j', 'ₖ': 'k', 'ₗ': 'l', 'ₘ': 'm', 'ₙ': 'n', 'ₒ': 'o',
+  'ₚ': 'p', 'ᵣ': 'r', 'ₛ': 's', 'ₜ': 't', 'ᵤ': 'u', 'ᵥ': 'v', 'ₓ': 'x',
+};
+const SUP_CHARS = Object.keys(SUP_MAP).filter(k => k !== '·' && k !== '⁄' && k !== 'ᐟ').join('');
+const SUB_CHARS = Object.keys(SUB_MAP).join('');
+const SUP_RUN_RE = new RegExp(`([${SUP_CHARS}](?:[${SUP_CHARS}·⁄ᐟ]*[${SUP_CHARS}])?)`, 'g');
+const SUB_RUN_RE = new RegExp(`([${SUB_CHARS}]+)`, 'g');
+
+const UNICODE_LATEX = {
+  '≤': '\\le ', '≥': '\\ge ', '≠': '\\ne ', '≈': '\\approx ', '≡': '\\equiv ', '≢': '\\not\\equiv ',
+  '≍': '\\asymp ', '≃': '\\simeq ', '∼': '\\sim ', '≪': '\\ll ', '≫': '\\gg ',
+  '∀': '\\forall ', '∃': '\\exists ', '∈': '\\in ', '∉': '\\notin ',
+  '⊆': '\\subseteq ', '⊂': '\\subset ', '⊇': '\\supseteq ', '⊃': '\\supset ',
+  '∪': '\\cup ', '∩': '\\cap ', '⋃': '\\bigcup ', '⋂': '\\bigcap ', '∅': '\\emptyset ',
+  '∑': '\\sum ', '∏': '\\prod ', '∫': '\\int ', '∂': '\\partial ', '∞': '\\infty ', '±': '\\pm ',
+  '×': '\\times ', '·': '\\cdot ', '÷': '\\div ', '−': '-', '–': '-', '∗': '\\ast ', '∘': '\\circ ',
+  '∧': '\\land ', '∨': '\\lor ', '¬': '\\neg ', '⟹': '\\Longrightarrow ', '⟺': '\\Longleftrightarrow ',
+  '→': '\\to ', '←': '\\leftarrow ', '↔': '\\leftrightarrow ', '↦': '\\mapsto ',
+  '⌊': '\\lfloor ', '⌋': '\\rfloor ', '⌈': '\\lceil ', '⌉': '\\rceil ',
+  '‖': '\\| ', '∣': '\\mid ', '∤': '\\nmid ', '⟨': '\\langle ', '⟩': '\\rangle ',
+  '…': '\\dots ', '⋯': '\\cdots ', '′': "'", '⊤': '\\top ',
+  '½': '\\tfrac{1}{2}', '¼': '\\tfrac{1}{4}', '¾': '\\tfrac{3}{4}', '⅓': '\\tfrac{1}{3}', '⅔': '\\tfrac{2}{3}',
+  'ℕ': '\\mathbb{N}', 'ℤ': '\\mathbb{Z}', 'ℚ': '\\mathbb{Q}', 'ℝ': '\\mathbb{R}', 'ℂ': '\\mathbb{C}',
+  'ℓ': '\\ell ', 'ℵ': '\\aleph ', 'ℒ': '\\mathcal{L}', 'ℳ': '\\mathcal{M}', '𝒪': '\\mathcal{O}',
+  '𝔖': '\\mathfrak{S}', '𝔠': '\\mathfrak{c}',
+  'α': '\\alpha ', 'β': '\\beta ', 'γ': '\\gamma ', 'δ': '\\delta ', 'ε': '\\varepsilon ', 'ɛ': '\\varepsilon ',
+  'ζ': '\\zeta ', 'η': '\\eta ', 'θ': '\\theta ', 'ι': '\\iota ', 'κ': '\\kappa ', 'λ': '\\lambda ',
+  'μ': '\\mu ', 'ν': '\\nu ', 'ξ': '\\xi ', 'π': '\\pi ', 'ρ': '\\rho ', 'ϱ': '\\varrho ',
+  'σ': '\\sigma ', 'τ': '\\tau ', 'υ': '\\upsilon ', 'φ': '\\varphi ', 'ϕ': '\\phi ',
+  'χ': '\\chi ', 'ψ': '\\psi ', 'ω': '\\omega ',
+  'Γ': '\\Gamma ', 'Δ': '\\Delta ', 'Θ': '\\Theta ', 'Λ': '\\Lambda ', 'Ξ': '\\Xi ', 'Π': '\\Pi ',
+  'Φ': '\\Phi ', 'Ψ': '\\Psi ', 'Ω': '\\Omega ',
+};
+const UNICODE_REPLACE_RE = /[\u00ac\u00b1\u00b7\u00bc-\u00be\u00d7\u00f7\u0370-\u03ff\u2013\u2016\u2026\u2032\u2100-\u2bff\u{1d4aa}\u{1d516}\u{1d520}]/gu;
+
+const UNAMBIGUOUS_OP_WORDS = new Set([
+  'log', 'ln', 'lg', 'exp', 'sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'sinh', 'cosh', 'tanh',
+  'lim', 'limsup', 'liminf', 'sup', 'inf', 'gcd', 'lcm', 'det', 'ker', 'hom', 'bmod', 'pmod',
+  'rad', 'polylog', 'Li', 'li', 'Re', 'Im', 'Prime', 'sgn', 'diam', 'supp', 'Tr',
+]);
+const CONTEXTUAL_OP_WORDS = new Set([
+  'max', 'min', 'arg', 'dim', 'deg', 'mod', 'ord', 'ex', 'floor', 'ceil', 'sum', 'prod',
+  'sign', 'dist', 'vol', 'rank', 'span', 'card', 'tr',
+]);
+const KNOWN_OP_WORDS = new Set([...UNAMBIGUOUS_OP_WORDS, ...CONTEXTUAL_OP_WORDS]);
+const TEX_STD_OPS = new Set([
+  'log', 'ln', 'lg', 'exp', 'sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'sinh', 'cosh', 'tanh',
+  'lim', 'limsup', 'liminf', 'sup', 'inf', 'max', 'min', 'arg', 'det', 'dim', 'deg', 'gcd',
+  'mod', 'bmod', 'pmod', 'ker', 'hom', 'Pr',
+]);
+const TEXT_WORDS_IN_FORMULA = new Set(['odd', 'even', 'prime']);
+const MATH_GREEK = 'αβγδεɛζηθικλμνξπρϱστυφϕχψωΓΔΘΛΞΠΣΦΨΩ';
+const UNIT_TWO_LETTER = new Set([
+  'ms', 'px', 'kb', 'mb', 'gb', 'tb', 'cm', 'mm', 'km', 'kg', 'hr', 'am', 'pm',
+  'em', 'vw', 'vh', 'th', 'st', 'nd', 'rd', 'hz', 'db', 'io', 'os', 'ui', 'ci', 'pr',
+]);
+const EN_TWO_LETTER_STOPWORDS = new Set([
+  'of', 'to', 'in', 'is', 'it', 'on', 'as', 'at', 'by', 'or', 'an', 'be',
+  'if', 'we', 'he', 'so', 'no', 'up', 'do', 'my', 'us', 'am', 'go', 'me',
+]);
+
+const BARRIER_RE = new RegExp([
+  'https?:\\/\\/[^\\s\\u4e00-\\u9fff，。；：！？（）「」『』【】《》、\\)\\]]+',
+  '\\bL-[A-Za-z0-9]+(?:-[A-Za-z0-9]+){1,}\\b',
+  '`[^`]+`',
+  '@[A-Za-z0-9_-]+',
+  '#\\d+(?![{])',
+  '\\b\\d{4}[-./]\\d{1,2}(?:[-./]\\d{1,2})?\\b',
+  '\\b\\d{4}[–-]\\d{4}\\b',
+  '\\b(?:19|20)\\d{2}(?=\\s|$|[，。；：！？.,)])',
+  '\\b[A-Z]\\d{2}[–-][A-Z]\\d{2}\\b',
+  '\\b[A-Za-z][A-Za-z0-9_]*\\.[A-Za-z][A-Za-z0-9_.]*\\b',
+  '[_^]\\{[^}\\n]{1,48}\\}',
+  '\\b(?:[a-z]{2,}_[a-z0-9_]+|[A-Za-z0-9]+_[A-Za-z0-9]+_[A-Za-z0-9_]+)\\b',
+  '[\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef]+',
+].join('|'), 'g');
+
+const MATH_SIGNAL_RE = new RegExp([
+  '[_^]\\{[^}]+\\}',
+  '\\^\\([^)]+\\)',
+  '\\^[⌊⌈][^⌋⌉]+[⌋⌉]',
+  '[A-Za-z0-9\\u0370-\\u03ff\\)\\]][\\u0300-\\u036f]?\\^(?:[-−]?\\d+|[A-Za-z\\u0370-\\u03ff*+−-])',
+  '(?:\\b(?:log|ln|lg|sup|inf|lim|min|max|sum|prod|ex|rad|ord|deg|gcd|det|dim|ker|hom|Re|Im|Li|li)|(?<![A-Za-z])[A-Za-z\\u0370-\\u03ff≪≫\\)\\]][\\u0300-\\u036f]?)_(?:[A-Za-z0-9*+−\\u0370-\\u03ff-]+)',
+  '[∀∃∈∉⊆⊂⊇⊃∪∩⋃⋂∅≤≥≠≈≡≢≍≃∼≪≫∑∏∫∂√∞±∧∨¬⟹⟺↦∘∗⌊⌋⌈⌉‖∣∤⟨⟩ℕℤℚℝℂℓℵℒℳ𝒪𝔖𝔠]',
+  `[${MATH_GREEK}]`,
+  `[${SUP_CHARS}${SUB_CHARS}]`,
+  '(?:<=|>=|!=)',
+  '\\b(?:O|o)\\([^)]+\\)',
+  '(?<![A-Za-z0-9])[A-Za-z\\u0370-\\u03ff]\\([A-Za-z0-9\\u0370-\\u03ff,+\\-−*/·\\s\'′]+\\)',
+  '(?<![A-Za-z0-9\'])[A-Za-z\\u0370-\\u03ff][\'′](?![A-Za-z0-9\'])',
+  '\\b(?:log|ln|exp|sin|cos|tan|lim|sup|inf|rad|polylog)\\s*(?:\\(|[A-Za-z\\u0370-\\u03ff])',
+].join('|'), 'u');
+
+const BARE_QUICK_RE = new RegExp(
+  `[_^=<>+−∀∃∈∉⊆⊂⊇⊃∪∩⋃⋂∅≤≥≠≈≡≢≍≃∼≪≫∑∏∫∂√∞±∧∨¬⟹⟺↦∘∗⌊⌋⌈⌉‖∣∤⟨⟩ℕℤℚℝℂℓℵℒℳ𝒪𝔖𝔠${MATH_GREEK}${SUP_CHARS}${SUB_CHARS}]|(?<![A-Za-z0-9])[A-Za-z]\\(|(?<![A-Za-z0-9'])[A-Za-z]['′](?![A-Za-z0-9'])|\\b(?:log|ln|exp|sin|cos|tan|lim|sup|inf|rad|polylog|O|o)\\b`,
+  'u'
+);
+
+let assetUrls = { js: null, css: null, fallbackJs: null, fallbackCss: null };
+let loadPromise = null;
+let katexReady = false;
+let styleFailed = false;
+const pendingTargets = new Map();
+
+function hasLatex(text) {
+  if (typeof text !== 'string' || text.length < 3) return false;
+  return text.includes('$') || text.includes('\\(') || text.includes('\\[');
+}
+
+function findClosing(text, from, close) {
+  const len = text.length;
+  const clen = close.length;
+  for (let j = from; j <= len - clen; j++) {
+    if (text[j] === '\\' && j + 1 < len) {
+      if (clen === 2 && close[0] === '\\' && text[j + 1] === close[1]) return j;
+      j += 1;
+      continue;
+    }
+    if (text.startsWith(close, j)) return j;
+  }
+  return -1;
+}
+
+function findSingleDollarClose(text, from) {
+  const len = text.length;
+  for (let j = from; j < len; j++) {
+    const ch = text[j];
+    if (ch === '\\' && j + 1 < len) {
+      j += 1;
+      continue;
+    }
+    if (ch === '\n' && text[j + 1] === '\n') return -1;
+    if (ch === '$') {
+      const next = text[j + 1] || '';
+      if (next >= '0' && next <= '9') return -1;
+      return j;
+    }
+  }
+  return -1;
+}
+
+function tokenizeLatex(text) {
+  if (typeof text !== 'string' || !text) return [];
+  if (!hasLatex(text)) return [{ type: 'text', value: text }];
+
+  const rawTokens = [];
+  const len = text.length;
+  let i = 0;
+  let textStart = 0;
+  let hasMath = false;
+
+  const pushText = (end) => {
+    if (end > textStart) rawTokens.push({ type: 'text', value: text.slice(textStart, end) });
+  };
+
+  while (i < len) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < len) {
+      const nxt = text[i + 1];
+      if (nxt === '\\') {
+        i += 2;
+        continue;
+      }
+      if (nxt === '$') {
+        pushText(i);
+        rawTokens.push({ type: 'escaped-dollar', value: '$', raw: '\\$' });
+        i += 2;
+        textStart = i;
+        continue;
+      }
+      if (nxt === '[' || nxt === '(') {
+        const display = nxt === '[';
+        const close = display ? '\\]' : '\\)';
+        const end = findClosing(text, i + 2, close);
+        if (end !== -1) {
+          const expr = text.slice(i + 2, end);
+          if (expr.trim()) {
+            pushText(i);
+            rawTokens.push({ type: 'math', value: expr, display, raw: text.slice(i, end + 2) });
+            hasMath = true;
+            i = end + 2;
+            textStart = i;
+            continue;
+          }
+        }
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '$') {
+      if (text[i + 1] === '$') {
+        const end = findClosing(text, i + 2, '$$');
+        if (end !== -1) {
+          const expr = text.slice(i + 2, end);
+          if (expr.trim()) {
+            pushText(i);
+            rawTokens.push({ type: 'math', value: expr, display: true, raw: text.slice(i, end + 2) });
+            hasMath = true;
+            i = end + 2;
+            textStart = i;
+            continue;
+          }
+        }
+        i += 2;
+        continue;
+      }
+
+      const next = text[i + 1] || '';
+      if (next && !/\s/.test(next)) {
+        const end = findSingleDollarClose(text, i + 1);
+        if (end !== -1) {
+          const expr = text.slice(i + 1, end);
+          if (expr.trim() && !CURRENCY_PROSE_RE.test(expr)) {
+            pushText(i);
+            rawTokens.push({ type: 'math', value: expr, display: false, raw: text.slice(i, end + 1) });
+            hasMath = true;
+            i = end + 1;
+            textStart = i;
+            continue;
+          }
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  pushText(len);
+  if (!hasMath) return [{ type: 'text', value: text }];
+
+  const merged = [];
+  for (const token of rawTokens) {
+    if (token.type === 'math') {
+      merged.push(token);
+      continue;
+    }
+    const piece = token.value;
+    if (merged.length && merged[merged.length - 1].type === 'text') {
+      merged[merged.length - 1].value += piece;
+    } else {
+      merged.push({ type: 'text', value: piece });
+    }
+  }
+  return merged;
+}
+
+function findBalancedEnd(str, openIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = openIdx; i < str.length; i++) {
+    if (str[i] === openCh) depth++;
+    else if (str[i] === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function replaceRootExprs(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === '√') {
+      let j = i + 1;
+      while (j < s.length && s[j] === ' ') j++;
+      if (s[j] === '(') {
+        const end = findBalancedEnd(s, j, '(', ')');
+        if (end !== -1) {
+          out += '\\sqrt{' + replaceRootExprs(s.slice(j + 1, end)) + '}';
+          i = end + 1;
+          continue;
+        }
+      }
+      const fnM = s.slice(j).match(/^(log|ln)\s+[A-Za-z0-9]+/);
+      if (fnM) {
+        out += '\\sqrt{' + fnM[0] + '}';
+        i = j + fnM[0].length;
+        continue;
+      }
+      const atomM = s.slice(j).match(/^(?:[A-Za-z\u0370-\u03ff]|\d+(?:\.\d+)?)(?:_(?:\{[^}]+\}|[A-Za-z0-9*])|\^(?:\{[^}]+\}|[0-9]))?/);
+      if (atomM) {
+        out += '\\sqrt{' + atomM[0] + '}';
+        i = j + atomM[0].length;
+        continue;
+      }
+      out += '\\sqrt{}';
+      i += 1;
+      continue;
+    }
+    out += s[i++];
+  }
+  return out;
+}
+
+function replaceParenPowers(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === '^') {
+      const next = s[i + 1];
+      if (next === '(') {
+        const end = findBalancedEnd(s, i + 1, '(', ')');
+        if (end !== -1) {
+          out += '^{' + replaceParenPowers(s.slice(i + 2, end)) + '}';
+          i = end + 1;
+          continue;
+        }
+      } else if (next === '⌊' || next === '⌈') {
+        const close = next === '⌊' ? '⌋' : '⌉';
+        const end = findBalancedEnd(s, i + 1, next, close);
+        if (end !== -1) {
+          out += '^{' + next + replaceParenPowers(s.slice(i + 2, end)) + close + '}';
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+    out += s[i++];
+  }
+  return out;
+}
+
+function replaceLiteralBraces(s) {
+  let out = '';
+  const stack = [];
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '{') {
+      const prev = out.slice(-1);
+      const isGroup = prev === '_' || prev === '^' || /\\[A-Za-z]+$/.test(out) || /\\$/.test(out);
+      stack.push(isGroup);
+      out += isGroup ? '{' : '\\{';
+    } else if (ch === '}') {
+      const isGroup = stack.length ? stack.pop() : true;
+      out += isGroup ? '}' : '\\}';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function unicodeMathToLatex(raw) {
+  let s = String(raw ?? '').trim();
+  if (!s) return '';
+  s = s.replace(/(?<=[)\]}A-Za-z0-9\u0370-\u03ff])\s*\\(?=\s*(?:[A-Za-z](?![a-z])|[(\[{0-9]))/g, ' \\setminus ');
+  s = s.replace(/([A-Za-z\u0370-\u03ff])\u0304/g, '\\bar{$1}');
+  s = s.replace(/([A-Za-z\u0370-\u03ff])\u0302/g, '\\hat{$1}');
+  s = s.replace(/([A-Za-z\u0370-\u03ff])\u0303/g, '\\tilde{$1}');
+  s = s.replace(/#/g, '\\#');
+  s = s.replace(SUP_RUN_RE, (m) => `^{${[...m].map(c => SUP_MAP[c] ?? c).join('')}}`);
+  s = s.replace(SUB_RUN_RE, (m) => `_{${[...m].map(c => SUB_MAP[c] ?? c).join('')}}`);
+  s = replaceParenPowers(s);
+  s = s.replace(/\^([-−]?[0-9]+(?:\.[0-9]+)?|[A-Za-z]{2,}|[A-Za-z0-9*+−-])/g, (_, val) => {
+    const norm = val.replace(/−/g, '-');
+    return /^[A-Za-z]{2,}$/.test(norm) ? `^{\\mathrm{${norm}}}` : `^{${norm}}`;
+  });
+  s = s.replace(/_([A-Za-z\u0370-\u03ff])_\{([^}]+)\}/g, '_{$1_{$2}}');
+  s = s.replace(/_([A-Za-z]{2,}|[-−]?[0-9]+|[*+−-]|[A-Za-z\u0370-\u03ff])/g, (_, val) => {
+    const norm = val.replace(/−/g, '-');
+    return /^[A-Za-z]{2,}$/.test(norm) && !KNOWN_OP_WORDS.has(norm) ? `_{\\mathrm{${norm}}}` : `_{${norm}}`;
+  });
+  s = s.replace(/([_^])\{([A-Za-z]{2,})\}/g, (_, op, word) => (
+    KNOWN_OP_WORDS.has(word) ? `${op}{${word}}` : `${op}{\\mathrm{${word}}}`
+  ));
+  s = replaceRootExprs(s);
+  s = replaceLiteralBraces(s);
+  s = s.replace(/Σ(?=\s*(?:[_^|]|[A-Za-z0-9(]))/g, '\\sum ');
+  s = s.replace(/Σ/g, '\\Sigma ');
+  s = s.replace(/<=/g, '\\le ').replace(/>=/g, '\\ge ').replace(/!=/g, '\\ne ').replace(/->/g, '\\to ');
+  s = s.replace(/，/g, ', ');
+  s = s.replace(UNICODE_REPLACE_RE, ch => UNICODE_LATEX[ch] ?? ch);
+  s = s.replace(/(\\text\{[^}]*\})|([\u4e00-\u9fff]+)/g, (full, existing, cjk) => (
+    existing ? full : `\\text{${cjk}}`
+  ));
+  s = s.replace(/(\\(?:mathrm|operatorname|text)\{[^}]*\})|(\\[A-Za-z]+)|(?<![\\A-Za-z])([A-Za-z]{2,})(?![A-Za-z])/g, (full, protectedCmd, cmd, word) => {
+    if (protectedCmd || cmd) return full;
+    if (word === 'sum' || word === 'prod') return '\\' + word + ' ';
+    if (TEX_STD_OPS.has(word)) return '\\' + word + ' ';
+    if (KNOWN_OP_WORDS.has(word)) return `\\operatorname{${word}}`;
+    if (TEXT_WORDS_IN_FORMULA.has(word)) return `\\text{ ${word} }`;
+    return word;
+  });
+  return s;
+}
+
+function isHalfOpenInterval(str) {
+  return (str[0] === '(' && str[str.length - 1] === ']') || (str[0] === '[' && str[str.length - 1] === ')');
+}
+
+function hasBalancedDelimiters(str) {
+  let bd = 0;
+  let pd = 0;
+  let sq = 0;
+  const halfOpen = isHalfOpenInterval(str);
+  const start = halfOpen ? 1 : 0;
+  const end = halfOpen ? str.length - 1 : str.length;
+  for (let i = start; i < end; i++) {
+    const c = str[i];
+    if (c === '{') bd++;
+    else if (c === '}') { bd--; if (bd < 0) return false; }
+    else if (c === '(') pd++;
+    else if (c === ')') { pd--; if (pd < 0) return false; }
+    else if (c === '[') sq++;
+    else if (c === ']') { sq--; if (sq < 0) return false; }
+  }
+  return bd === 0 && pd === 0 && sq === 0;
+}
+
+function extractMathSpansFromChunk(chunk) {
+  if (!BARE_QUICK_RE.test(chunk)) return null;
+  const spans = [];
+  const n = chunk.length;
+
+  const SUB_SUP_RE = new RegExp(`^[${SUB_CHARS}${SUP_CHARS}_^]`);
+  const LEADING_SCRIPT_RE = new RegExp(`^[${SUB_CHARS}${SUP_CHARS}]`);
+
+  function isProseWordAt(pos) {
+    if (pos > 0 && (chunk[pos - 1] === '_' || chunk[pos - 1] === '^')) return 0;
+    const m = chunk.slice(pos).match(/^[A-Za-z]{2,}(?:['’][a-z]+)?(?:-[A-Za-z]{2,})*/);
+    if (!m) return 0;
+    const word = m[0];
+    if (word.includes('-') || word.includes("'") || word.includes('’')) return word.length;
+    const prevRaw = pos > 0 ? chunk[pos - 1] : '';
+    const nextRaw = chunk[pos + word.length] || '';
+    const before = chunk.slice(0, pos).trimEnd().slice(-1);
+    const after = chunk.slice(pos + word.length).trimStart().slice(0, 1);
+    if (UNAMBIGUOUS_OP_WORDS.has(word)) return 0;
+    if (CONTEXTUAL_OP_WORDS.has(word)) {
+      if (nextRaw === '(' || SUB_SUP_RE.test(nextRaw)) return 0;
+      if (word === 'mod' && (before === '(' || before === '≡' || /[0-9A-Za-z)]/.test(before))) return 0;
+      return word.length;
+    }
+    const low = word.toLowerCase();
+    // Allow variable products immediately carrying a sub/superscript (e.g. DYMN₀, JL^(ε/8), MN₀).
+    if (word.length <= 5 && SUB_SUP_RE.test(nextRaw) && (/^[A-Z]{2,5}$/.test(word) || /^[A-Za-z]{2}$/.test(word) && !EN_TWO_LETTER_STOPWORDS.has(low))) {
+      return 0;
+    }
+    // Allow camelCase 2-letter products (e.g. qX, pN) adjacent to math operators.
+    if (/^[a-z][A-Z]$/.test(word) && (/[0-9+\-−=/*(≤≥<>^_]/.test(before) || /[0-9+\-−=/*)≤≥<>^_]/.test(after))) {
+      return 0;
+    }
+    // Allow 2-letter lowercase variable products (e.g. rq, qn, pq, xy) adjacent to math operators.
+    if (/^[a-z]{2}$/.test(word) && !EN_TWO_LETTER_STOPWORDS.has(word) && !UNIT_TWO_LETTER.has(word)) {
+      if (/[+\-−=/*(≤≥<>^_]/.test(before) || /[+\-−=/*)≤≥<>^_]/.test(after)) return 0;
+    }
+    // Allow uppercase variable products directly touching digits or tight math operators (e.g. 520DY+20, L^(−2RE), (x²+Mx)).
+    if (/^[A-Z]{2,5}$/.test(word) && /[0-9]/.test(prevRaw) && !UNIT_TWO_LETTER.has(low)) {
+      return 0;
+    }
+    if (/^[A-Z][a-z]$/.test(word) && !EN_TWO_LETTER_STOPWORDS.has(low) && !UNIT_TWO_LETTER.has(low)
+      && /[0-9+\-−*·×/]/.test(prevRaw) && /[0-9+\-−*·×/)=<>≤≥^_]/.test(nextRaw)) {
+      return 0;
+    }
+    return word.length;
+  }
+
+  let i = 0;
+  let segStart = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  const rawSegs = [];
+
+  while (i < n) {
+    const ch = chunk[i];
+    if (ch === '{') { braceDepth++; i++; continue; }
+    if (ch === '}') { braceDepth = Math.max(0, braceDepth - 1); i++; continue; }
+    if (ch === '(') { parenDepth++; i++; continue; }
+    if (ch === ')') { parenDepth = Math.max(0, parenDepth - 1); i++; continue; }
+    if (ch === '[') { bracketDepth++; i++; continue; }
+    if (ch === ']') {
+      // Allow half-open interval "(a, b]" to close the outer "("
+      if (bracketDepth === 0 && parenDepth === 1 && chunk[segStart] === '(') {
+        parenDepth = 0;
+      } else {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+      }
+      i++;
+      continue;
+    }
+
+    if (braceDepth === 0) {
+      if (/[A-Za-z]/.test(ch) && (i === 0 || !/[A-Za-z]/.test(chunk[i - 1]))) {
+        const pwLen = isProseWordAt(i);
+        if (pwLen > 0) {
+          if (i > segStart) rawSegs.push([segStart, i]);
+          i += pwLen;
+          segStart = i;
+          parenDepth = 0;
+          bracketDepth = 0;
+          continue;
+        }
+      }
+      if (parenDepth === 0 && bracketDepth === 0 && (
+        ch === ';' || ch === ':' || ch === '?' || ch === '!' || ch === '&'
+        || (ch === '.' && (i + 1 >= n || /\s/.test(chunk[i + 1])))
+      )) {
+        if (i > segStart) rawSegs.push([segStart, i]);
+        i++;
+        segStart = i;
+        continue;
+      }
+      if (parenDepth === 0 && bracketDepth === 0 && ch === '·' && i > 0 && chunk[i - 1] === ' ' && chunk[i + 1] === ' ') {
+        if (i > segStart) rawSegs.push([segStart, i]);
+        i++;
+        segStart = i;
+        continue;
+      }
+      if (parenDepth === 0 && bracketDepth === 0 && ch === ' ' && chunk[i + 1] === ' ') {
+        if (i > segStart) rawSegs.push([segStart, i]);
+        while (i < n && chunk[i] === ' ') i++;
+        segStart = i;
+        continue;
+      }
+      if (parenDepth === 0 && bracketDepth === 0 && ch === ',' && chunk[i + 1] === ' ') {
+        if (i > segStart) rawSegs.push([segStart, i]);
+        i++;
+        segStart = i;
+        continue;
+      }
+    }
+    i++;
+  }
+  if (n > segStart) rawSegs.push([segStart, n]);
+
+  function trimEdges(s, e) {
+    let strippedLeadingQuote = false;
+    while (s < e && /[\s,;:"'“”‘’)\]}/*·×=_^&]/.test(chunk[s])) {
+      if (chunk[s] === "'") strippedLeadingQuote = true;
+      s++;
+    }
+    while (e > s) {
+      const ch = chunk[e - 1];
+      if (/[\s,;:"“”‘’.=<>\/·×([{\\_^&]/.test(ch)) {
+        e--;
+        continue;
+      }
+      if (ch === "'") {
+        const isMathPrime = !strippedLeadingQuote && e >= s + 2 && /[A-Za-z\u0370-\u03ff)\]}]/.test(chunk[e - 2]);
+        if (!isMathPrime) {
+          e--;
+          continue;
+        }
+      }
+      if (/[+\-−*]/.test(ch) && !(e >= s + 2 && (chunk[e - 2] === '_' || chunk[e - 2] === '^'))) {
+        e--;
+        continue;
+      }
+      break;
+    }
+    return [s, e];
+  }
+
+  for (let [s, e] of rawSegs) {
+    [s, e] = trimEdges(s, e);
+    // Trim unbalanced outer '(' unless half-open "(..., ...]"
+    while (s < e && chunk[s] === '(' && !isHalfOpenInterval(chunk.slice(s, e))) {
+      if (findBalancedEnd(chunk.slice(s, e), 0, '(', ')') === -1) s++;
+      else break;
+    }
+    while (e > s && chunk[e - 1] === ')' && !isHalfOpenInterval(chunk.slice(s, e))) {
+      let d = 0;
+      for (let k = s; k < e; k++) {
+        if (chunk[k] === '(') d++;
+        else if (chunk[k] === ')') d--;
+      }
+      if (d < 0) e--;
+      else break;
+    }
+    [s, e] = trimEdges(s, e);
+    if (e <= s) continue;
+
+    const cand = chunk.slice(s, e);
+    const hasStrong = MATH_SIGNAL_RE.test(cand);
+    const hasVarEq = !hasStrong && /[A-Za-z\u0370-\u03ff]/.test(cand) && /[=<>]/.test(cand) && !/^[-=<>]+$/.test(cand);
+    const hasSimpleBinOp = !hasStrong && !hasVarEq && (
+      /(?<![A-Za-z0-9])[A-Za-z\u0370-\u03ff](?:['′])?\s*[+−]\s*(?:[A-Za-z\u0370-\u03ff]|[0-9]+)(?![A-Za-z0-9])/.test(cand)
+      || /(?<![A-Za-z0-9])[0-9]+\s*[+−]\s*[A-Za-z\u0370-\u03ff](?![A-Za-z0-9])/.test(cand)
+    );
+    if (!hasStrong && !hasVarEq && !hasSimpleBinOp) continue;
+    if (/^[0-9\s.,+\-−*/÷·()\[\]]+$/.test(cand)) continue;
+    if (LEADING_SCRIPT_RE.test(cand)) continue;
+    if (/^[∀∃∈∉⊆⊂⊇⊃∪∩⋃⋂∅≤≥≠≈≡≢≍≃∼≪≫∑∏∫∂√∞±×·÷−–∗∘∧∨¬⟹⟺→←↔↦⌊⌋⌈⌉‖∣∤⟨⟩\s]+$/.test(cand)) continue;
+    if (/^--?[a-z]/i.test(cand)) continue;
+    if (!hasBalancedDelimiters(cand)) continue;
+
+    spans.push({ start: s, end: e, raw: cand, latex: unicodeMathToLatex(cand) });
+  }
+  return spans.length ? spans : null;
+}
+
+function tokenizeBareMath(text) {
+  if (typeof text !== 'string' || !text || !BARE_QUICK_RE.test(text)) {
+    return text ? [{ type: 'text', value: text }] : [];
+  }
+  const hits = [];
+  let last = 0;
+  BARRIER_RE.lastIndex = 0;
+  const chunks = [];
+  let m;
+  while ((m = BARRIER_RE.exec(text)) !== null) {
+    const matched = m[0];
+    if (matched[0] === '_' || matched[0] === '^') continue;
+    if (/^[a-z]{2,}_/.test(matched) && KNOWN_OP_WORDS.has(matched.split('_')[0])) continue;
+    if (m.index > last) chunks.push([last, m.index]);
+    last = m.index + matched.length;
+  }
+  if (last < text.length) chunks.push([last, text.length]);
+
+  for (const [cs, ce] of chunks) {
+    const spans = extractMathSpansFromChunk(text.slice(cs, ce));
+    if (!spans) continue;
+    for (const sp of spans) {
+      hits.push({ start: cs + sp.start, end: cs + sp.end, raw: sp.raw, latex: sp.latex });
+    }
+  }
+  if (!hits.length) return [{ type: 'text', value: text }];
+
+  const tokens = [];
+  let pos = 0;
+  for (const hit of hits) {
+    if (hit.start > pos) tokens.push({ type: 'text', value: text.slice(pos, hit.start) });
+    tokens.push({ type: 'math', value: hit.latex, display: false, raw: hit.raw, bare: true });
+    pos = hit.end;
+  }
+  if (pos < text.length) tokens.push({ type: 'text', value: text.slice(pos) });
+  return tokens;
+}
+
+function tokenizeTextWithMath(text, { bareMath = true } = {}) {
+  if (typeof text !== 'string' || !text) return [];
+  const explicit = tokenizeLatex(text);
+  if (!bareMath) return explicit;
+  const out = [];
+  for (const tok of explicit) {
+    if (tok.type === 'math') {
+      out.push(tok);
+      continue;
+    }
+    for (const sub of tokenizeBareMath(tok.value)) {
+      if (sub.type === 'text' && out.length && out[out.length - 1].type === 'text') {
+        out[out.length - 1].value += sub.value;
+      } else {
+        out.push(sub);
+      }
+    }
+  }
+  return out;
+}
+
+function tokenizeWholeFormula(text) {
+  if (typeof text !== 'string' || !text.trim()) return [];
+  if (hasLatex(text)) {
+    const explicit = tokenizeLatex(text);
+    if (explicit.some(t => t.type === 'math')) return explicit;
+  }
+  const trimmed = text.trim();
+  // Require at least one mathematical operator, relation, symbol, or script so plain names like "Erdős" stay untouched.
+  if (!MATH_SIGNAL_RE.test(trimmed) && !/[=<>+−×·]/.test(trimmed)) {
+    return [{ type: 'text', value: text }];
+  }
+  // Split multi-formula lists separated by ",  " (e.g. neg-moments, sieve-parity) so cards can wrap across lines.
+  const parts = trimmed.split(/(,\s{2,})/);
+  const tokens = [];
+  for (let idx = 0; idx < parts.length; idx++) {
+    const part = parts[idx];
+    if (idx % 2 === 1) {
+      tokens.push({ type: 'text', value: ', ' });
+      continue;
+    }
+    const piece = part.trim();
+    if (!piece) continue;
+    const trailingQ = piece.endsWith('?') ? '?' : '';
+    const body = trailingQ ? piece.slice(0, -1).trim() : piece;
+    if (body) {
+      tokens.push({ type: 'math', value: unicodeMathToLatex(body), display: false, raw: body, bare: true });
+    }
+    if (trailingQ) tokens.push({ type: 'text', value: ' ?' });
+  }
+  return tokens.length ? tokens : [{ type: 'text', value: text }];
+}
+
+function resolveLatexAssetUrls(scriptSrc, siteScript, versions, baseURI = 'https://www.goldbach.tech/') {
+  const ver = versions && typeof versions === 'object' ? versions : {};
+  const withVersion = (name, key, base, immutable) => {
+    const query = !immutable && ver[key] ? `?v=${encodeURIComponent(ver[key])}` : '';
+    return new URL(name + query, base).href;
+  };
+  const primaryBase = scriptSrc ? new URL(scriptSrc, baseURI) : new URL(baseURI);
+  const immutable = CDN_BUNDLE_RE.test(primaryBase.pathname);
+  const js = withVersion('katex.js', 'js', primaryBase, immutable);
+  const css = withVersion('katex.css', 'css', primaryBase, immutable);
+
+  let fallbackJs = null;
+  let fallbackCss = null;
+  if (siteScript) {
+    try {
+      const originBase = new URL(siteScript, baseURI);
+      const originImmutable = CDN_BUNDLE_RE.test(originBase.pathname);
+      const candJs = withVersion('katex.js', 'js', originBase, originImmutable);
+      const candCss = withVersion('katex.css', 'css', originBase, originImmutable);
+      if (candJs !== js) fallbackJs = candJs;
+      if (candCss !== css) fallbackCss = candCss;
+    } catch {
+      // Ignore invalid fallback hints.
+    }
+  }
+  return { js, css, fallbackJs, fallbackCss };
+}
+
+function initLatexAssets() {
+  if (typeof document === 'undefined') return assetUrls;
+  const script = document.currentScript;
+  const embedded = typeof _EMBEDDED_LATEX_VERSIONS !== 'undefined' ? _EMBEDDED_LATEX_VERSIONS : null;
+  const baseURI = document.baseURI || (typeof window !== 'undefined' ? window.location?.href : 'https://www.goldbach.tech/');
+  assetUrls = resolveLatexAssetUrls(script?.src || '', script?.dataset?.siteScript || '', embedded, baseURI);
+  return assetUrls;
+}
+
+function loadStylesheet(primary, fallback) {
+  return new Promise(resolve => {
+    if (!primary) {
+      resolve(false);
+      return;
+    }
+    if (document.querySelector('link[data-katex-style="loaded"]')) {
+      resolve(true);
+      return;
+    }
+    const existing = document.querySelector('link[data-katex-style]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(true), { once: true });
+      existing.addEventListener('error', () => resolve(false), { once: true });
+      return;
+    }
+    const attach = (href, retryHref) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = href;
+      link.dataset.katexStyle = 'loading';
+      link.addEventListener('load', () => {
+        link.dataset.katexStyle = 'loaded';
+        resolve(true);
+      }, { once: true });
+      link.addEventListener('error', () => {
+        link.remove();
+        if (retryHref) attach(retryHref, null);
+        else resolve(false);
+      }, { once: true });
+      document.head.append(link);
+    };
+    attach(primary, fallback);
+  });
+}
+
+function loadScript(primary, fallback) {
+  return new Promise(resolve => {
+    if (globalThis.katex?.render) {
+      resolve(globalThis.katex);
+      return;
+    }
+    if (!primary) {
+      resolve(null);
+      return;
+    }
+    const attach = (src, retrySrc) => {
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      script.dataset.katexScript = 'loading';
+      script.addEventListener('load', () => {
+        script.dataset.katexScript = 'loaded';
+        resolve(globalThis.katex?.render ? globalThis.katex : null);
+      }, { once: true });
+      script.addEventListener('error', () => {
+        script.remove();
+        if (retrySrc) attach(retrySrc, null);
+        else resolve(null);
+      }, { once: true });
+      document.head.append(script);
+    };
+    attach(primary, fallback);
+  });
+}
+
+function loadKatex() {
+  if (katexReady && globalThis.katex?.render) {
+    return Promise.resolve(globalThis.katex);
+  }
+  if (loadPromise) return loadPromise;
+  if (!assetUrls.js) initLatexAssets();
+  styleFailed = false;
+  loadPromise = Promise.all([
+    loadStylesheet(assetUrls.css, assetUrls.fallbackCss),
+    loadScript(assetUrls.js, assetUrls.fallbackJs),
+  ]).then(([cssOk, katex]) => {
+    if (!cssOk || !katex?.render) {
+      styleFailed = !cssOk;
+      loadPromise = null;
+      return null;
+    }
+    katexReady = true;
+    return katex;
+  });
+  return loadPromise;
+}
+
+function isExcludedNode(node, root) {
+  let el = node.parentElement;
+  if (!el) return true;
+  if (typeof el.closest === 'function' && el.closest(EXCLUDED_SELECTOR)) return true;
+  while (el) {
+    if (EXCLUDED_TAGS.has(el.tagName)) return true;
+    if (el.classList?.contains('katex') || el.classList?.contains('join-prompt')) return true;
+    if (el.hasAttribute?.('data-no-math')) return true;
+    if (el === root) break;
+    el = el.parentElement;
+  }
+  return false;
+}
+
+function allowsBareMathOnNode(node) {
+  const el = node.parentElement;
+  if (!el) return false;
+  if (INLINE_HTML_MATH_SIBLINGS.has(el.tagName)) return false;
+  if (INLINE_HTML_MATH_SIBLINGS.has(node.previousSibling?.tagName) || INLINE_HTML_MATH_SIBLINGS.has(node.nextSibling?.tagName)) {
+    return false;
+  }
+  if (typeof el.closest === 'function' && el.closest(BARE_EXCLUDED_SELECTOR)) return false;
+  return true;
+}
+
+function isPlainMathSubSup(node) {
+  if (!node || (node.tagName !== 'SUB' && node.tagName !== 'SUP')) return false;
+  if (node.attributes && node.attributes.length > 0) return false;
+  if (!node.childNodes || node.childNodes.length !== 1 || node.firstChild.nodeType !== 3) return false;
+  const text = (node.firstChild.nodeValue || '').trim();
+  return text.length > 0 && text.length <= 24 && !/[\n\r]/.test(text);
+}
+
+function endsWithMathBase(str) {
+  if (!str) return false;
+  if (/\b(?:19|20)\d{2}$/.test(str)) return false;
+  const last = str[str.length - 1];
+  if (/[∑∏∫⋃⋂)\]|0-9]/.test(last)) return true;
+  const m = str.match(/([A-Za-z\u0370-\u03ff]+)$/);
+  if (!m) return false;
+  const word = m[1];
+  return word.length === 1 || KNOWN_OP_WORDS.has(word);
+}
+
+function collectCoalescedSubSupHits(root, hits, consumed) {
+  if (typeof root.querySelectorAll !== 'function') return;
+  const parents = new Set();
+  for (const el of root.querySelectorAll('sub, sup')) {
+    if (!isPlainMathSubSup(el)) continue;
+    const parent = el.parentElement;
+    if (!parent || parents.has(parent)) continue;
+    if (EXCLUDED_TAGS.has(parent.tagName)) continue;
+    if (typeof parent.closest === 'function' && (parent.closest(EXCLUDED_SELECTOR) || parent.closest(BARE_EXCLUDED_SELECTOR))) {
+      continue;
+    }
+    parents.add(parent);
+  }
+  for (const parent of parents) {
+    const children = [...parent.childNodes];
+    let i = 0;
+    while (i < children.length) {
+      const cur = children[i];
+      if (cur.nodeType !== 3) {
+        i++;
+        continue;
+      }
+      const run = [cur];
+      let combined = cur.nodeValue || '';
+      let hasSubSup = false;
+      let lastWasSubSup = false;
+      let j = i + 1;
+      while (j < children.length) {
+        const nxt = children[j];
+        if (isPlainMathSubSup(nxt) && (lastWasSubSup || endsWithMathBase(combined))) {
+          const inner = (nxt.firstChild.nodeValue || '').trim();
+          combined += (nxt.tagName === 'SUB' ? `_{${inner}}` : `^{${inner}}`);
+          run.push(nxt);
+          hasSubSup = true;
+          lastWasSubSup = true;
+          j++;
+          if (j < children.length && children[j].nodeType === 3) {
+            combined += children[j].nodeValue || '';
+            run.push(children[j]);
+            lastWasSubSup = false;
+            j++;
+          }
+          continue;
+        }
+        break;
+      }
+      if (hasSubSup) {
+        const tokens = tokenizeTextWithMath(combined, { bareMath: true });
+        if (tokens.some(t => t.type === 'math')) {
+          hits.push([run, tokens]);
+          for (const item of run) {
+            consumed.add(item);
+            if (item.firstChild) consumed.add(item.firstChild);
+          }
+        }
+        i = j;
+      } else {
+        i++;
+      }
+    }
+  }
+}
+
+function collectMathTextNodes(root, { bareMath = true, wholeFormula = false } = {}) {
+  const hits = [];
+  if (wholeFormula) {
+    if (typeof root.querySelector === 'function' && root.querySelector('math, .katex')) return hits;
+    const walker = document.createTreeWalker(root, 4);
+    const nodes = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      if (node.nodeValue && node.nodeValue.trim() && !isExcludedNode(node, root)) nodes.push(node);
+    }
+    if (nodes.length === 1) {
+      const tokens = tokenizeWholeFormula(nodes[0].nodeValue);
+      if (tokens.some(t => t.type === 'math')) hits.push([nodes[0], tokens]);
+      return hits;
+    }
+  }
+  const consumed = new Set();
+  if (bareMath) collectCoalescedSubSupHits(root, hits, consumed);
+  const walker = document.createTreeWalker(root, 4);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (consumed.has(node)) continue;
+    const value = node.nodeValue;
+    if (!value || isExcludedNode(node, root)) continue;
+    const useBare = bareMath && allowsBareMathOnNode(node);
+    if (!hasLatex(value) && !(useBare && BARE_QUICK_RE.test(value))) continue;
+    const tokens = tokenizeTextWithMath(value, { bareMath: useBare });
+    if (tokens.some(t => t.type === 'math')) hits.push([node, tokens]);
+  }
+  return hits;
+}
+
+function plainTextOf(el) {
+  if (!el) return '';
+  return el.dataset?.mathSource ?? el.textContent ?? '';
+}
+
+function applyKatexTokens(katex, hits, inlineOnly, wholeFormula) {
+  const markedParents = new Set();
+  for (const [target] of hits) {
+    const first = Array.isArray(target) ? target[0] : target;
+    const parent = first?.parentElement;
+    if (parent && !markedParents.has(parent)) {
+      markedParents.add(parent);
+      if (parent.dataset && parent.dataset.mathSource === undefined) {
+        parent.dataset.mathSource = parent.textContent;
+      }
+    }
+  }
+  for (const [target, tokens] of hits) {
+    const nodeList = Array.isArray(target) ? target : [target];
+    const anchor = nodeList[0];
+    const parent = anchor?.parentNode;
+    if (!parent) continue;
+    const frag = document.createDocumentFragment();
+    const container = wholeFormula ? document.createElement('span') : frag;
+    if (wholeFormula) {
+      const mathCount = tokens.filter(t => t.type === 'math').length;
+      container.className = mathCount > 1 ? 'math-formula-wrap math-formula-multi' : 'math-formula-wrap';
+    }
+    for (const token of tokens) {
+      if (token.type === 'text') {
+        container.append(document.createTextNode(token.value));
+        continue;
+      }
+      const host = document.createElement('span');
+      const displayMode = !inlineOnly && token.display;
+      try {
+        katex.render(token.value, host, { ...KATEX_RENDER_OPTIONS, displayMode });
+        container.append(...host.childNodes);
+      } catch {
+        container.append(document.createTextNode(token.raw));
+      }
+    }
+    if (wholeFormula) frag.append(container);
+    parent.insertBefore(frag, anchor);
+    for (const oldNode of nodeList) {
+      if (oldNode.parentNode === parent) parent.removeChild(oldNode);
+    }
+  }
+}
+
+function flushPending() {
+  const entries = [...pendingTargets.entries()];
+  pendingTargets.clear();
+  for (const [target, opts] of entries) {
+    if (target.isConnected) renderMathIn(target, opts);
+  }
+}
+
+function renderMathIn(root, options = {}) {
+  if (!root || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function') return false;
+  if (EXCLUDED_TAGS.has(root.tagName) || root.classList?.contains('katex') || root.classList?.contains('join-prompt')) {
+    return false;
+  }
+  const bareMath = options.bareMath !== false;
+  const wholeFormula = Boolean(options.wholeFormula);
+  const hits = collectMathTextNodes(root, { bareMath, wholeFormula });
+  if (!hits.length) return false;
+
+  const inlineOnly = Boolean(options.inlineOnly);
+  const katex = globalThis.katex;
+  if (katex?.render && (katexReady || (!loadPromise && !styleFailed))) {
+    applyKatexTokens(katex, hits, inlineOnly, wholeFormula);
+    return true;
+  }
+
+  pendingTargets.set(root, { inlineOnly, bareMath, wholeFormula });
+  loadKatex().then(loaded => {
+    if (loaded) flushPending();
+  });
+  return true;
+}
+
 // --- deploy/src/js/api.mjs ---
 /*
  * 【模块职责】公共只读 API 请求层与任务详情 LRU 缓存（api.mjs）
@@ -1057,7 +2135,7 @@ function programOf(gap) {
 }
 
 function programName(key) {
-  return dom.programs.get(key)?.querySelector('.program-name')?.textContent ?? '';
+  return plainTextOf(dom.programs.get(key)?.querySelector('.program-name'));
 }
 
 function assigned(gap) {
@@ -1331,88 +2409,94 @@ function renderHardFlagForm(gap) {
 }
 
 function drawGapDetail(gap) {
-  const status = gapStatus(gap);
-  const identity = element('div', undefined, 'detail-identity');
-  identity.append(element('code', gap.id), verdictTag(status.label, status.style));
-  const hfSummary = hardFlagSummary(gap);
-  if (hfSummary) {
-    identity.append(verdictTag(hfSummary.badge, 'rejected'));
-    if (hfSummary.pendingBadge) identity.append(verdictTag(hfSummary.pendingBadge, 'in-progress'));
-  }
-  const role = {
-    endpoint: lang === 'zh' ? '与强哥德巴赫猜想等价的总目标' : 'Final target equivalent to strong Goldbach',
-    target: lang === 'zh' ? '待突破的解析估计' : 'Open analytic target',
-    conditional: lang === 'zh' ? '需使用命题中所列假设' : 'Conditional on the stated hypotheses'
-  }[gap.role];
-  const challenge = gap.challenge_only && !gap.claims_closed && (lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID');
-  const context = [programName(programOf(gap)), role, challenge].filter(Boolean).join(' · ');
-  const detailChildren = [
-    identity,
-    element('h3', gap.plain_statement[lang]),
-    element('p', context, 'detail-context'),
-  ];
-  const hfBanner = renderHardFlagBanner(gap);
-  if (hfBanner) detailChildren.push(hfBanner);
-  detailChildren.push(
-    taskClaimMetrics(gap),
-    element('pre', gap.answer_review ? gap.question : gap.statement, 'detail-statement')
-  );
-  dom.detailContent.replaceChildren(...detailChildren);
-
-  dom.detailContent.append(cutEvidence(gap));
-  const depBlock = dependencyEvidence(gap);
-  if (depBlock) dom.detailContent.append(depBlock);
-  if (gap.brief?.[lang]) dom.detailContent.append(element('p', gap.brief[lang], 'detail-context'));
-  if (gap.source) dom.detailContent.append(anchor(lang === 'zh' ? '阅读来源 ↗' : 'Read the source ↗', gap.source, 'evidence-link'));
-  if (canClaim(gap) && gap.parallel) dom.detailContent.append(element('p',
-    lang === 'zh' ? '此问题开放给多个参与者独立试证。' : 'This problem accepts independent proof attempts in parallel.', 'detail-context'));
-  if (gap.file) {
-    const file = element('p', undefined, 'detail-file');
-    file.append(element('strong', strings.file), element('code', gap.file));
-    dom.detailContent.append(file);
-  }
-  if (gap.latest) {
-    dom.detailContent.append(runLink(gap.latest, strings.latestRun));
-  }
-  const extraProofs = additionalProofEvidence(gap);
-  if (extraProofs) {
-    dom.detailContent.append(extraProofs);
-  }
-  if (gap.refutation && !canClaim(gap)) {
-    if (!gap.refutation.handle) {
-      const refPr = Number(gap.refutation.pr);
-      const refHead = typeof gap.refutation.head === 'string' && /^[a-f0-9]{40}$/.test(gap.refutation.head) ? gap.refutation.head : '';
-      const refHref = refPr > 0 ? repository + '/pull/' + refPr : (refHead ? repository + '/commit/' + refHead : '');
-      const refLabel = refPr > 0 ? status.label + ' · PR #' + refPr : (refHead ? status.label + ' · ' + refHead.slice(0, 8) : status.label);
-      if (refHref) dom.detailContent.append(anchor(refLabel, refHref, 'evidence-link'));
+  try {
+    const status = gapStatus(gap);
+    const identity = element('div', undefined, 'detail-identity');
+    identity.append(element('code', gap.id), verdictTag(status.label, status.style));
+    const hfSummary = hardFlagSummary(gap);
+    if (hfSummary) {
+      identity.append(verdictTag(hfSummary.badge, 'rejected'));
+      if (hfSummary.pendingBadge) identity.append(verdictTag(hfSummary.pendingBadge, 'in-progress'));
     }
-    return;
-  }
-  if (!canClaim(gap)) {
-    const reason = gap.proved ? strings.alreadyVerified : gap.claims_closed ? closedClaimLabel(gap) : strings.occupied;
-    dom.detailContent.append(element('p', reason, 'detail-context'));
-    return;
-  }
-  if (gap.readiness === 'awaiting_premises') {
-    dom.detailContent.append(element('p', lang === 'zh'
-      ? '提示：此题已有活跃的拆题或静态归约前提正在推进，建议优先攻克未证子题。'
-      : 'Note: Active cut or static-reduction premises are already open for this target; consider proving the unresolved premises first.', 'detail-context'));
-  } else if (gap.readiness === 'blocked_refuted') {
-    dom.detailContent.append(element('p', lang === 'zh'
-      ? '提示：此题的上游依赖中有命题已被证伪；若要继续，建议寻找独立证明路径或检查命题本身是否可反证。'
-      : 'Note: An upstream prerequisite of this task has been refuted; consider an independent proof path or checking whether this task itself can be refuted.', 'detail-context'));
-  }
-  const join = element('div', undefined, 'detail-join');
-  const copy = element('button', strings.copyLemma, 'button button-primary');
-  copy.type = 'button';
-  const prompt = element('p', strings.lemmaPrompt(gap), 'join-prompt');
-  const announcement = element('span', undefined, 'join-feedback');
-  announcement.setAttribute('role', 'status');
-  bindPromptCopy(copy, prompt, announcement, undefined, 'copy-lemma-prompt');
-  join.append(copy, prompt, announcement);
-  dom.detailContent.append(join);
-  if (canHardFlag(gap)) {
-    dom.detailContent.append(renderHardFlagForm(gap));
+    const role = {
+      endpoint: lang === 'zh' ? '与强哥德巴赫猜想等价的总目标' : 'Final target equivalent to strong Goldbach',
+      target: lang === 'zh' ? '待突破的解析估计' : 'Open analytic target',
+      conditional: lang === 'zh' ? '需使用命题中所列假设' : 'Conditional on the stated hypotheses'
+    }[gap.role];
+    const challenge = gap.challenge_only && !gap.claims_closed && (lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID');
+    const context = [programName(programOf(gap)), role, challenge].filter(Boolean).join(' · ');
+    const detailChildren = [
+      identity,
+      element('h3', gap.plain_statement[lang]),
+      element('p', context, 'detail-context'),
+    ];
+    const hfBanner = renderHardFlagBanner(gap);
+    if (hfBanner) detailChildren.push(hfBanner);
+    detailChildren.push(
+      taskClaimMetrics(gap),
+      gap.answer_review
+        ? element('div', gap.question, 'detail-statement detail-question')
+        : element('pre', gap.statement, 'detail-statement')
+    );
+    dom.detailContent.replaceChildren(...detailChildren);
+
+    dom.detailContent.append(cutEvidence(gap));
+    const depBlock = dependencyEvidence(gap);
+    if (depBlock) dom.detailContent.append(depBlock);
+    if (gap.brief?.[lang]) dom.detailContent.append(element('p', gap.brief[lang], 'detail-context'));
+    if (gap.source) dom.detailContent.append(anchor(lang === 'zh' ? '阅读来源 ↗' : 'Read the source ↗', gap.source, 'evidence-link'));
+    if (canClaim(gap) && gap.parallel) dom.detailContent.append(element('p',
+      lang === 'zh' ? '此问题开放给多个参与者独立试证。' : 'This problem accepts independent proof attempts in parallel.', 'detail-context'));
+    if (gap.file) {
+      const file = element('p', undefined, 'detail-file');
+      file.append(element('strong', strings.file), element('code', gap.file));
+      dom.detailContent.append(file);
+    }
+    if (gap.latest) {
+      dom.detailContent.append(runLink(gap.latest, strings.latestRun));
+    }
+    const extraProofs = additionalProofEvidence(gap);
+    if (extraProofs) {
+      dom.detailContent.append(extraProofs);
+    }
+    if (gap.refutation && !canClaim(gap)) {
+      if (!gap.refutation.handle) {
+        const refPr = Number(gap.refutation.pr);
+        const refHead = typeof gap.refutation.head === 'string' && /^[a-f0-9]{40}$/.test(gap.refutation.head) ? gap.refutation.head : '';
+        const refHref = refPr > 0 ? repository + '/pull/' + refPr : (refHead ? repository + '/commit/' + refHead : '');
+        const refLabel = refPr > 0 ? status.label + ' · PR #' + refPr : (refHead ? status.label + ' · ' + refHead.slice(0, 8) : status.label);
+        if (refHref) dom.detailContent.append(anchor(refLabel, refHref, 'evidence-link'));
+      }
+      return;
+    }
+    if (!canClaim(gap)) {
+      const reason = gap.proved ? strings.alreadyVerified : gap.claims_closed ? closedClaimLabel(gap) : strings.occupied;
+      dom.detailContent.append(element('p', reason, 'detail-context'));
+      return;
+    }
+    if (gap.readiness === 'awaiting_premises') {
+      dom.detailContent.append(element('p', lang === 'zh'
+        ? '提示：此题已有活跃的拆题或静态归约前提正在推进，建议优先攻克未证子题。'
+        : 'Note: Active cut or static-reduction premises are already open for this target; consider proving the unresolved premises first.', 'detail-context'));
+    } else if (gap.readiness === 'blocked_refuted') {
+      dom.detailContent.append(element('p', lang === 'zh'
+        ? '提示：此题的上游依赖中有命题已被证伪；若要继续，建议寻找独立证明路径或检查命题本身是否可反证。'
+        : 'Note: An upstream prerequisite of this task has been refuted; consider an independent proof path or checking whether this task itself can be refuted.', 'detail-context'));
+    }
+    const join = element('div', undefined, 'detail-join');
+    const copy = element('button', strings.copyLemma, 'button button-primary');
+    copy.type = 'button';
+    const prompt = element('p', strings.lemmaPrompt(gap), 'join-prompt');
+    const announcement = element('span', undefined, 'join-feedback');
+    announcement.setAttribute('role', 'status');
+    bindPromptCopy(copy, prompt, announcement, undefined, 'copy-lemma-prompt');
+    join.append(copy, prompt, announcement);
+    dom.detailContent.append(join);
+    if (canHardFlag(gap)) {
+      dom.detailContent.append(renderHardFlagForm(gap));
+    }
+  } finally {
+    renderMathIn(dom.detailContent);
   }
 }
 
@@ -1471,6 +2555,7 @@ async function renderLemmas() {
     const maxPage = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
     const offset = (appState.lemmaPage - 1) * PAGE_SIZE;
     dom.lemmaRows.replaceChildren(...(data.gaps.length ? data.gaps.map(lemmaRow) : [messageRow(strings.empty)]));
+    renderMathIn(dom.lemmaRows, { inlineOnly: true });
     dom.pageRange.textContent = data.total ? strings.pageRange(offset + 1, offset + data.gaps.length, data.total) : strings.empty;
     dom.previousPage.disabled = appState.lemmaPage === 1;
     dom.nextPage.disabled = appState.lemmaPage === maxPage;
@@ -1520,6 +2605,7 @@ function initTasks() {
       previous.onclick = () => show(data.page - 1);
       next.onclick = () => show(data.page + 1);
       content.replaceChildren(...links, previous, next);
+      renderMathIn(content, { inlineOnly: true });
     });
     panel.addEventListener('toggle', () => { if (panel.open && !content.hasChildNodes()) show(1); });
   }
@@ -2091,6 +3177,7 @@ function renderActivityPage() {
   const slice = appState.activityItems.slice(start, start + ACTIVITY_PAGE_SIZE);
   dom.deskActivity.replaceChildren(...(slice.length
     ? slice.map(renderActivity) : [element('li', strings.noActivity, 'empty-state')]));
+  renderMathIn(dom.deskActivity, { inlineOnly: true });
   const current = appState.activityPage + 1;
   if (dom.activityFirst) dom.activityFirst.disabled = current <= 1;
   if (dom.activityPrev) dom.activityPrev.disabled = current <= 1;
@@ -2131,6 +3218,7 @@ function renderResults(results) {
     return entry;
   });
   dom.verificationLog.replaceChildren(...(entries.length ? entries : [element('p', strings.noRecords, 'empty-state')]));
+  renderMathIn(dom.verificationLog, { inlineOnly: true });
 }
 
 function syncRecordControls() {
@@ -2260,7 +3348,7 @@ function metrics(id, programName = null) {
 }
 const endpointId='L-goldbach-binary-pointwise-positivity';
 const tr=(zh,en)=>lang==='zh'?zh:en;
-const goalTitle=()=>topic?document.getElementById('page-title').textContent.trim():tr('强哥德巴赫猜想','Strong Goldbach conjecture');
+const goalTitle=()=>topic?plainTextOf(document.getElementById('page-title')).trim():tr('强哥德巴赫猜想','Strong Goldbach conjecture');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const palette={foundation:'#a0c6a1',grh:'#9ab9d7',correlation:'#ebc883',exceptions:'#c4acd7'},roleName=lang==='zh'?{target:'待突破',conditional:'条件归约',lemma:'支撑引理',endpoint:'终点'}:{target:'Open target',conditional:'Conditional',lemma:'Supporting lemma',endpoint:'Target'},distance=new Map();
 function dist(id,seen=new Set()){if(distance.has(id))return distance.get(id);if(seen.has(id))throw Error('路线存在循环依赖');let next=new Set(seen);next.add(id);let out=T.get(id).feeds||[],d=out.length?1+Math.max(...out.map(x=>dist(x,next))):0;distance.set(id,d);return d}
@@ -2275,7 +3363,7 @@ function scrollRestore(){requestAnimationFrame(()=>{window.scrollTo({top:savedSc
 function enterTrack(id,gap){if(!groups.has(id))return;if(!currentTrack)savedScrollY=window.scrollY;pendingGap=gap||null;if(location.hash===`#route=${encodeURIComponent(id)}`){renderRoute();return}location.hash=`route=${encodeURIComponent(id)}`}
 function goOverview(){if(currentTrack)location.hash='';else renderRoute()}
 function renderRoute(){let wasTrack=currentTrack;let m=location.hash.match(/^#route=(.+)$/),id=m?decodeURIComponent(m[1]):null;if(id&&!groups.has(id))id=null;currentTrack=id;observer?.disconnect();root.classList.add('rm-entering');clearTimeout(enterTimer);enterTimer=setTimeout(()=>root.classList.remove('rm-entering'),1200);if(id){localFilter='all';localSearch='';indexMode=false;expanded=pendingGap;pendingGap=null;trackPage=1;trackData=null;root.querySelector('#map-overview').hidden=true;root.querySelector('#map-route-view').hidden=false;root.querySelector('#map-route-view').replaceChildren(element('p', tr('正在加载路线…','Loading route…')));root.querySelector('#map-focusbar').hidden=true;refreshTrack({focus: expanded});root.scrollIntoView({block:'start',behavior:'instant'});if(expanded)requestAnimationFrame(()=>root.querySelector(`[data-item="${CSS.escape(expanded)}"]`)?.scrollIntoView({block:'center'}));}else{root.querySelector('#map-overview').hidden=false;root.querySelector('#map-route-view').hidden=true;root.querySelector('#map-route-view').innerHTML='';renderBoard();renderFocus();if(wasTrack)scrollRestore()}}
-function renderBoard(){let html='';let active=focus||hover,sets=active?trackSets(active):null,board=root.querySelector('#rm-board'),isHorizontal=horizontal&&window.innerWidth>640;board.classList.toggle('horizontal',isHorizontal);board.classList.toggle('chain-horizontal',isHorizontal&&onlyChain&&!!focus);for(let d=0;d<=Math.max(...distance.values());d++){let list=tracks.filter(t=>dist(t.id)===d).filter(t=>!onlyChain||!focus||sets.up.has(t.id)||sets.down.has(t.id)).filter(t=>metrics(t.id, field)[globalFilter==='all'?'total':globalFilter==='target'?'open_target':'open'] > 0).sort((a,b)=>Number(b.id.startsWith('frontier-'))-Number(a.id.startsWith('frontier-'))||a.title[lang].localeCompare(b.title[lang],locale));if(!list.length)continue;html+=`<section class="level" data-depth="${d}"><h3>${lang==='zh'?'第 '+(d+1)+' 层':'Layer '+(d+1)} · ${d===0?tr('无已登记的下游路线','No listed downstream routes'):`${tr('研究链长度','Research chain length')} ${d}`}</h3><div class="grid count-${Math.min(list.length,4)}">`;for(const t of list){let c=metrics(t.id, field),n=c.open_target,muted=active&&!sets.up.has(t.id)&&!sets.down.has(t.id);html+=`<div class="track ${compact?'compact':'full'} ${focus===t.id?'selected':''} ${muted?'dim':''}" data-track="${esc(t.id)}" style="--c:${palette[Object.keys(routeMetrics[t.id] || {}).sort((a,b)=>metrics(t.id,b).total-metrics(t.id,a).total)[0]] || palette.foundation}" tabindex="0" role="button" aria-label="${tr('聚焦','Focus')} ${esc(t.title[lang])}" title="${esc(t.description[lang])}"><div class="track-title"><strong>${esc(t.title[lang])}</strong>${n?`<span class="target-badge">${lang==='zh'?`${n} 待突破`:`${n} open target${n===1?'':'s'}`}</span>`:''}</div>${compact?'':`<span class="description">${esc(t.description[lang])}</span>`}<span class="stats">${tr('已核查 / 全部','Verified / Total')}：${c.verified} / ${c.total}</span><span class="bar"><i style="width:${c.pct}%"></i></span><button class="enter-small" data-enter="${esc(t.id)}">${tr('查看','View')} ${c.total} ${tr('条引理','lemmas')} →</button></div>`}html+='</div></section>'}root.querySelector('#rm-levels').innerHTML=html;if(!boardRevealed&&motionOK()&&'IntersectionObserver' in window){boardRevealed=true;board.classList.add('rm-pending');let reveal=new IntersectionObserver(es=>{if(es.some(e=>e.isIntersecting)){board.classList.remove('rm-pending');reveal.disconnect()}},{threshold:.12});reveal.observe(board)}requestAnimationFrame(drawBoard)}
+function renderBoard(){let html='';let active=focus||hover,sets=active?trackSets(active):null,board=root.querySelector('#rm-board'),isHorizontal=horizontal&&window.innerWidth>640;board.classList.toggle('horizontal',isHorizontal);board.classList.toggle('chain-horizontal',isHorizontal&&onlyChain&&!!focus);for(let d=0;d<=Math.max(...distance.values());d++){let list=tracks.filter(t=>dist(t.id)===d).filter(t=>!onlyChain||!focus||sets.up.has(t.id)||sets.down.has(t.id)).filter(t=>metrics(t.id, field)[globalFilter==='all'?'total':globalFilter==='target'?'open_target':'open'] > 0).sort((a,b)=>Number(b.id.startsWith('frontier-'))-Number(a.id.startsWith('frontier-'))||a.title[lang].localeCompare(b.title[lang],locale));if(!list.length)continue;html+=`<section class="level" data-depth="${d}"><h3>${lang==='zh'?'第 '+(d+1)+' 层':'Layer '+(d+1)} · ${d===0?tr('无已登记的下游路线','No listed downstream routes'):`${tr('研究链长度','Research chain length')} ${d}`}</h3><div class="grid count-${Math.min(list.length,4)}">`;for(const t of list){let c=metrics(t.id, field),n=c.open_target,muted=active&&!sets.up.has(t.id)&&!sets.down.has(t.id);html+=`<div class="track ${compact?'compact':'full'} ${focus===t.id?'selected':''} ${muted?'dim':''}" data-track="${esc(t.id)}" style="--c:${palette[Object.keys(routeMetrics[t.id] || {}).sort((a,b)=>metrics(t.id,b).total-metrics(t.id,a).total)[0]] || palette.foundation}" tabindex="0" role="button" aria-label="${tr('聚焦','Focus')} ${esc(t.title[lang])}" title="${esc(t.description[lang])}"><div class="track-title"><strong>${esc(t.title[lang])}</strong>${n?`<span class="target-badge">${lang==='zh'?`${n} 待突破`:`${n} open target${n===1?'':'s'}`}</span>`:''}</div>${compact?'':`<span class="description">${esc(t.description[lang])}</span>`}<span class="stats">${tr('已核查 / 全部','Verified / Total')}：${c.verified} / ${c.total}</span><span class="bar"><i style="width:${c.pct}%"></i></span><button class="enter-small" data-enter="${esc(t.id)}">${tr('查看','View')} ${c.total} ${tr('条引理','lemmas')} →</button></div>`}html+='</div></section>'}root.querySelector('#rm-levels').innerHTML=html;renderMathIn(root.querySelector('#rm-levels'),{inlineOnly:true});if(!boardRevealed&&motionOK()&&'IntersectionObserver' in window){boardRevealed=true;board.classList.add('rm-pending');let reveal=new IntersectionObserver(es=>{if(es.some(e=>e.isIntersecting)){board.classList.remove('rm-pending');reveal.disconnect()}},{threshold:.12});reveal.observe(board)}requestAnimationFrame(drawBoard)}
 function drawBoard(){if(currentTrack)return;let board=root.querySelector('#rm-board'),svg=root.querySelector('#rm-board-svg');if(!board||!svg)return;let rect=board.getBoundingClientRect();svg.setAttribute('viewBox',`0 0 ${rect.width} ${rect.height}`);let isHorizontal=board.classList.contains('horizontal'),center=el=>{let r=el.getBoundingClientRect();return{x:r.left-rect.left+r.width/2,y:r.top-rect.top+r.height/2,left:r.left-rect.left,right:r.right-rect.left,top:r.top-rect.top,bottom:r.bottom-rect.top}},nodes=new Map([...board.querySelectorAll('[data-track]')].map(x=>[x.dataset.track,center(x)])),paths='';function edge(a,b,gold,op,from,to){let d;if(isHorizontal){let x1=a.right,x2=b.left-2,span=Math.max(0,x2-x1),lead=Math.min(12,Math.max(6,span*.22)),ex=x2-lead,dx=Math.max(8,(ex-x1)*.5);d=`M ${x1} ${a.y} C ${x1+dx} ${a.y}, ${ex-dx} ${b.y}, ${ex} ${b.y} L ${x2} ${b.y}`}else{let y1=a.top,y2=b.bottom+2,span=Math.max(0,y1-y2),lead=Math.min(12,Math.max(6,span*.22)),ey=y2+lead,dy=Math.max(10,(y1-ey)*.5);d=`M ${a.x} ${y1} C ${a.x} ${y1-dy}, ${b.x} ${ey+dy}, ${b.x} ${ey} L ${b.x} ${y2}`}paths+=`<path data-from="${esc(from)}" data-to="${esc(to)}" d="${d}"/>`}
 for (const track of tracks) {
   if (!nodes.has(track.id)) continue;
@@ -2286,7 +3374,7 @@ for (const track of tracks) {
 svg.innerHTML=`<defs><marker id="arr-gold" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#e3c580"/></marker><marker id="arr-mint" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#a0c6a1"/></marker></defs>${paths}`;paintBoard()}
 function paintBoard(){let board=root.querySelector('#rm-board'),svg=root.querySelector('#rm-board-svg');if(!board||!svg||currentTrack)return;let active=focus||hover,sets=active?trackSets(active):null;svg.classList.toggle('has-active',!!active);for(const p of svg.querySelectorAll('path[data-from]')){let a=p.dataset.from,b=p.dataset.to,down=!!active&&sets.down.has(a)&&sets.down.has(b),up=!!active&&sets.up.has(a)&&sets.up.has(b);p.classList.toggle('on',down||up);p.classList.toggle('on-down',down)}for(const el of board.querySelectorAll('[data-track]')){el.classList.toggle('selected',focus===el.dataset.track);el.classList.toggle('dim',!!active&&!sets.up.has(el.dataset.track)&&!sets.down.has(el.dataset.track))}if(pendingChalk){pendingChalk=false;if(motionOK())for(const p of svg.querySelectorAll('path.on')){let len=p.getTotalLength();if(len)p.animate([{strokeDasharray:`${len} ${len}`,strokeDashoffset:len},{strokeDasharray:`${len} ${len}`,strokeDashoffset:0}],{duration:600,easing:'cubic-bezier(.3,0,.1,1)'})}}}
 function setFocus(id){let rebuild=onlyChain;focus=id;hover=null;pendingChalk=!!id;if(!id)onlyChain=false;if(rebuild)renderBoard();else paintBoard();renderFocus()}
-function renderFocus(){let bar=root.querySelector('#map-focusbar'),wasHidden=bar.hidden;bar.hidden=!focus||!!currentTrack;if(bar.hidden)return;if(wasHidden)settle(bar,0,200,{opacity:0,transform:`translateY(${window.innerWidth<=640?8:-8}px)`});let t=T.get(focus),up=upstream.get(focus)||[],down=t.feeds||[],buttons=a=>a.map(x=>`<button class="flow-focus" data-focus="${esc(x)}">${esc(T.get(x).title[lang])}</button>`).join('、'),summarize=a=>a.length>3?`${buttons(a.slice(0,3))} ${lang==='zh'?'等 '+a.length+' 条':'and '+a.length+' total'}`:buttons(a);bar.innerHTML=`<div class="focus-inner"><div class="focus-copy"><div class="flowline">${up.length?`${summarize(up)} → `:''}<b>${lang==='zh'?`【当前：${esc(t.title[lang])}】`:`Current: ${esc(t.title[lang])}`}</b>${down.length?` → ${summarize(down)}`:''}</div></div><div class="focus-actions"><button id="chain-toggle" aria-pressed="${onlyChain}">${onlyChain?tr('显示全部路线','Show all routes'):tr('仅看相关链路','Related routes only')}</button><button data-enter="${esc(focus)}" class="primary">${tr('查看','View')} ${metrics(focus).total} ${tr('条引理','lemmas')} →</button><button id="clear-focus">${tr('取消聚焦','Clear focus')}</button></div></div>`}
+function renderFocus(){let bar=root.querySelector('#map-focusbar'),wasHidden=bar.hidden;bar.hidden=!focus||!!currentTrack;if(bar.hidden)return;if(wasHidden)settle(bar,0,200,{opacity:0,transform:`translateY(${window.innerWidth<=640?8:-8}px)`});let t=T.get(focus),up=upstream.get(focus)||[],down=t.feeds||[],buttons=a=>a.map(x=>`<button class="flow-focus" data-focus="${esc(x)}">${esc(T.get(x).title[lang])}</button>`).join('、'),summarize=a=>a.length>3?`${buttons(a.slice(0,3))} ${lang==='zh'?'等 '+a.length+' 条':'and '+a.length+' total'}`:buttons(a);bar.innerHTML=`<div class="focus-inner"><div class="focus-copy"><div class="flowline">${up.length?`${summarize(up)} → `:''}<b>${lang==='zh'?`【当前：${esc(t.title[lang])}】`:`Current: ${esc(t.title[lang])}`}</b>${down.length?` → ${summarize(down)}`:''}</div></div><div class="focus-actions"><button id="chain-toggle" aria-pressed="${onlyChain}">${onlyChain?tr('显示全部路线','Show all routes'):tr('仅看相关链路','Related routes only')}</button><button data-enter="${esc(focus)}" class="primary">${tr('查看','View')} ${metrics(focus).total} ${tr('条引理','lemmas')} →</button><button id="clear-focus">${tr('取消聚焦','Clear focus')}</button></div></div>`;renderMathIn(bar,{inlineOnly:true})}
 function gapGraph(id){let all=groups.get(id),set=new Set(all.map(g=>g.id)),parents=new Map(all.map(g=>[g.id,[]])),depths=new Map();for(const g of all)for(const d of g.depends_on||[])if(set.has(d))parents.get(d).push(g.id);function depth(g,seen=new Set()){if(depths.has(g.id))return depths.get(g.id);if(seen.has(g.id))return 0;let ns=new Set(seen);ns.add(g.id);let ds=(g.depends_on||[]).filter(x=>set.has(x)).map(x=>depth(G.get(x),ns));let n=ds.length?1+Math.max(...ds):0;depths.set(g.id,n);return n}all.forEach(g=>depth(g));return {set,parents,depths,hasEdges:all.some(g=>(g.depends_on||[]).some(x=>set.has(x)))}}
 function gapRelated(id,graph){if(!id)return new Set();let a=closure(id,x=>(G.get(x)?.depends_on||[]).filter(d=>graph.set.has(d))),b=closure(id,x=>graph.parents.get(x)||[]);return new Set([...a,...b])}
 function ordered(id,graph){let rank=g=>g.role==='target'?2:g.role==='conditional'?1:0;return [...groups.get(id)].sort((a,b)=>rank(b)-rank(a)||graph.depths.get(b.id)-graph.depths.get(a.id)||a.id.localeCompare(b.id,undefined,{numeric:true}))}
@@ -2296,7 +3384,7 @@ function details(g) {
 }
 
 function refutationBadgeHtml(g){if(!g.refutation)return '';const pr=Number(g.refutation.pr),head=typeof g.refutation.head==='string'&&/^[a-f0-9]{40}$/.test(g.refutation.head)?g.refutation.head:'';if(pr>0)return ` <a href="${repository}/pull/${pr}">${statusText(g)} · PR #${pr}</a>`;if(head)return ` <a href="${repository}/commit/${head}">${statusText(g)} · ${head.slice(0,8)}</a>`;return ''}
-function resolvedDetails(g){const curProb=topic||'goldbach',nodes=g.dependency_nodes||{},parents=g.dependents||[],renderRef=id=>{const n=nodes[id],mark=n?.refuted?'✗ ':((n?.proved||n?.resolved)?'✓ ':'');if(n?.problem&&n.problem!==curProb)return `<a href="${esc(taskHref(id,n.problem))}">${mark}${esc(id)} [${esc(n.problem)}]</a>`;return `<button data-gap-jump="${esc(id)}">${mark}${esc(id)}</button>`},links=ids=>ids.length?ids.map(renderRef).join(' · '):tr('无','None');return `<div class="detail-inline"><div class="detail-title"><b>${esc(g.id)}</b><span class="state ${status(g)}">● ${statusText(g)} ${esc(reportLabel(g))}</span><span class="role">${esc(roleName[g.role]||tr('命题','Statement'))}</span></div><p>${esc(g.plain_statement?.[lang]||tr('无中文说明','No statement available'))}</p>${g.brief?.[lang]?`<p class="muted">${esc(g.brief[lang])}</p>`:''}${taskClaimMetrics(g).outerHTML}<div class="related"><b>${tr('上游依赖：','Prerequisites: ')}</b>${links(g.depends_on||[])}<br><b>${tr('下游影响：','Supports: ')}</b>${links(parents)}</div><p class="muted">${tr('文件路径：','File: ')}${esc(g.file||tr('未指定','Not specified'))}</p><b>${tr('Lean 表述','Lean statement')}</b>${g.latest?runLink(g.latest,strings.latestRun).outerHTML:''}${refutationBadgeHtml(g)}${g.source && /^https?:\/\//i.test(g.source)?` <a href="${esc(g.source)}" rel="noopener noreferrer">${tr('阅读来源 ↗','Read source ↗')}</a>`:''}<pre>${esc(g.statement||tr('未提供','Not provided'))}</pre>${cutEvidence(g).outerHTML}</div>`}
+function resolvedDetails(g){const curProb=topic||'goldbach',nodes=g.dependency_nodes||{},parents=g.dependents||[],renderRef=id=>{const n=nodes[id],mark=n?.refuted?'✗ ':((n?.proved||n?.resolved)?'✓ ':'');if(n?.problem&&n.problem!==curProb)return `<a href="${esc(taskHref(id,n.problem))}">${mark}${esc(id)} [${esc(n.problem)}]</a>`;return `<button data-gap-jump="${esc(id)}">${mark}${esc(id)}</button>`},links=ids=>ids.length?ids.map(renderRef).join(' · '):tr('无','None'),statementBlock=g.answer_review&&g.question?`<div class="detail-statement detail-question">${esc(g.question)}</div>`:`<pre>${esc(g.statement||tr('未提供','Not provided'))}</pre>`;return `<div class="detail-inline"><div class="detail-title"><b>${esc(g.id)}</b><span class="state ${status(g)}">● ${statusText(g)} ${esc(reportLabel(g))}</span><span class="role">${esc(roleName[g.role]||tr('命题','Statement'))}</span></div><p>${esc(g.plain_statement?.[lang]||tr('无中文说明','No statement available'))}</p>${g.brief?.[lang]?`<p class="muted">${esc(g.brief[lang])}</p>`:''}${taskClaimMetrics(g).outerHTML}<div class="related"><b>${tr('上游依赖：','Prerequisites: ')}</b>${links(g.depends_on||[])}<br><b>${tr('下游影响：','Supports: ')}</b>${links(parents)}</div><p class="muted">${tr('文件路径：','File: ')}${esc(g.file||tr('未指定','Not specified'))}</p><b>${tr('Lean 表述','Lean statement')}</b>${g.latest?runLink(g.latest,strings.latestRun).outerHTML:''}${refutationBadgeHtml(g)}${g.source && /^https?:\/\//i.test(g.source)?` <a href="${esc(g.source)}" rel="noopener noreferrer">${tr('阅读来源 ↗','Read source ↗')}</a>`:''}${statementBlock}${cutEvidence(g).outerHTML}</div>`}
 async function refreshTrack({ focus: task = null, preserve = false } = {}) {
   if (!currentTrack) return;
   const route = currentTrack;
@@ -2353,11 +3441,18 @@ if (focused) {
   input.focus({preventScroll:true});
   if (caret !== null) input.setSelectionRange(caret, caret);
 }
+renderMathIn(root.querySelector('.backbar'), { inlineOnly: true });
+renderMathIn(root.querySelector('.track-header'));
+renderMathIn(root.querySelector('.track-content'), { inlineOnly: true });
 const detailTarget = root.querySelector('[data-task-detail]');
 if (detailTarget) {
   const summary = G.get(expanded);
-  loadDisclosure(detailTarget, () => loadTaskDetail(summary.id),
-    detail => { detailTarget.outerHTML = resolvedDetails({ ...summary, ...detail }); });
+  loadDisclosure(detailTarget, () => loadTaskDetail(summary.id), detail => {
+    const parent = detailTarget.parentElement;
+    detailTarget.outerHTML = resolvedDetails({ ...summary, ...detail });
+    const inlineDetail = parent?.querySelector('.detail-inline');
+    if (inlineDetail) renderMathIn(inlineDetail);
+  });
 }
 if(graph.hasEdges&&shown.length&&!indexMode){let container=root.querySelector('.items');observer=new ResizeObserver(()=>drawRail(id));observer.observe(container);for(const item of container.children)observer.observe(item);requestAnimationFrame(()=>drawRail(id))}}
 function drawRail(id){if(id!==currentTrack)return;let rail=root.querySelector('.rail'),svg=rail?.querySelector('svg'),container=root.querySelector('.items');if(!svg||!container)return;let graph=gapGraph(id),items=[...container.querySelectorAll('.item')],map=new Map(items.map((it,i)=>{let row=it.querySelector('.row').getBoundingClientRect(),base=rail.getBoundingClientRect();return [it.dataset.item,{y:row.top+row.height/2-base.top,index:i}]})),w=rail.clientWidth,h=container.offsetHeight+(container.getBoundingClientRect().top-rail.getBoundingClientRect().top),orderedAll=ordered(id,graph),assigned=new Map(),xFor=i=>12+(w-28)*i/4;for(const [i,g] of orderedAll.entries()){let ps=graph.parents.get(g.id)||[],parent=ps.find(x=>assigned.has(x)),siblings=parent?(G.get(parent).depends_on||[]).filter(x=>graph.set.has(x)):[],j=siblings.indexOf(g.id);assigned.set(g.id,g.role==='target'||g.role==='endpoint'?4:parent&&j===0?assigned.get(parent):(graph.depths.get(g.id)+Math.max(0,j)+i)%4)}for(const [id,n] of map)n.x=xFor(assigned.get(id));let rel=gapRelated(expanded,graph),paths='';for(const [key,n] of map)for(const dep of G.get(key).depends_on||[])if(map.has(dep)){let a=map.get(dep),b=n,mid=(a.y+b.y)/2,on=rel.has(key)&&rel.has(dep);paths+=`<path data-from="${esc(dep)}" data-to="${esc(key)}" d="M${a.x} ${a.y} L${a.x} ${mid} C${a.x} ${mid-10},${b.x} ${mid+10},${b.x} ${mid} L${b.x} ${b.y}" stroke="${on?'#e3c580':'#a4b9a5'}" stroke-opacity="${expanded&&!on?.2:.75}" stroke-width="${on?2:1}" fill="none"/>`}
@@ -2426,6 +3521,7 @@ root.addEventListener('input', e => {
         };
         box.append(more);
       }
+      renderMathIn(box, { inlineOnly: true });
     } catch {
       if (request === globalSearchRequest) box.textContent = strings.failure;
     }
@@ -2443,6 +3539,7 @@ function update(incoming, counts, total) {
  upstream=new Map(tracks.map(t=>[t.id,[]]));for(const t of tracks)for(const f of t.feeds||[])upstream.get(f)?.push(t.id);distance.clear();tracks.forEach(t=>dist(t.id));
  const goal=root.querySelector('#rm-goal');
  goal.innerHTML=topic?`<strong>${esc(goalTitle())}</strong>`:`<strong>${esc(tr('强哥德巴赫猜想 · 每个偶数 n ≥ 4 可表为 p + q','Strong Goldbach conjecture · every even n ≥ 4 is p + q'))}</strong><small>${tracks.length} ${tr('条研究路线','research routes')} · ${totalTasks} ${tr('条命题','statements')}</small><button class="goal-core" data-enter="__core">${tr('核心主干引理','Core lemmas')} (${metrics('__core').total}) ↗</button>`;
+ renderMathIn(goal, { inlineOnly: true });
  if(!topic){goal.dataset.goal='1';goal.tabIndex=0}
  if(!initialized){initialized=true;renderRoute();return}
  if(currentTrack) {
@@ -3272,6 +4369,7 @@ async function loadStatus() {
 }
 
 function bootstrap() {
+  initLatexAssets();
   initDomRefs();
   initNavMenu();
   initTasks();
@@ -3285,6 +4383,18 @@ function bootstrap() {
   scheduleSponsorMarquee();
   initDesktopChrome();
   initClickTracker();
+  for (const el of document.querySelectorAll('.topic-formula, .problem-formula')) {
+    renderMathIn(el, { wholeFormula: true });
+  }
+  for (const el of document.querySelectorAll('body[data-problem] .brand .wordmark')) {
+    renderMathIn(el, { wholeFormula: true, inlineOnly: true });
+  }
+  for (const sel of ['.hero', '.method-note', '#roadmap']) {
+    for (const el of document.querySelectorAll(sel)) renderMathIn(el);
+  }
+  for (const el of document.querySelectorAll('.map-programs')) {
+    renderMathIn(el, { inlineOnly: true });
+  }
 
   loadStatus();
   window.setInterval(loadStatus, 120000);

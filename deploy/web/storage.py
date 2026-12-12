@@ -59,6 +59,9 @@ ASSETS = {
     "/discussion.js": "text/javascript",
     "/presence.js": "text/javascript",
     "/goldbach-icon.svg": "image/svg+xml",
+    "/katex.css": "text/css",
+    "/katex.js": "text/javascript",
+    "/latex-boot.js": "text/javascript",
     "/site.css": "text/css",
     "/site.js": "text/javascript",
     "/theme.js": "text/javascript",
@@ -73,7 +76,7 @@ COMMUNITY_TEMPLATES = {"zh": "community-zh.html", "en": "community-en.html"}
 VERSIONED_ASSETS = (
     "site.css", "site.js", "theme.js", "agent-icons.svg", "presence.js",
     "discussion.js", "goldbach-icon.svg", "wechat.svg", "stage-results.png", "share-card.css", "share-card.js",
-    "participation-github-star.jpg",
+    "participation-github-star.jpg", "katex.css", "katex.js", "latex-boot.js",
 )
 
 
@@ -295,7 +298,7 @@ def version_assets(asset_versions, page, prefix="", host=""):
                 if host != "www.goldbach.tech":
                     url = None
             target = url or f"{prefix}{name}?v={version}"
-            if url and name in ("site.js", "share-card.js"):
+            if url and name in ("site.js", "share-card.js", "latex-boot.js"):
                 page = page.replace(f'<script src="{prefix}{name}"',
                                     f'<script src="{url}" data-site-script="{prefix}{name}"')
             else:
@@ -307,6 +310,6 @@ def version_assets(asset_versions, page, prefix="", host=""):
     return page
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def compressed_asset(content):
     return gzip.compress(content, compresslevel=6, mtime=0)

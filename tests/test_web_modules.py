@@ -193,6 +193,17 @@ class WebModulesTests(unittest.TestCase):
         self.assertFalse(accepts_gzip("gzip;q=0"))
         self.assertIn("has_manifest", verdict_summary(manifest=True))
         self.assertIn("<math>", problem_formula({"formula": "c < K_ε rad(abc)^(1+ε)"}))
+        from types import SimpleNamespace
+        from web.pages import directory_page
+        dir_app = SimpleNamespace(
+            PROBLEMS={"demo": {"title": {"zh": r"黎曼 $\zeta(s)$", "en": r"Riemann $\zeta(s)$"},
+                               "question": {"zh": "测试", "en": "Test"},
+                               "formula": r"$\zeta(s) = 0$"}},
+            site_dock=lambda lang, prefix: "",
+        )
+        dir_html = directory_page(dir_app, "zh")
+        self.assertIn('<script src="../latex-boot.js" defer></script>', dir_html)
+        self.assertIn(r"$\zeta(s) = 0$", dir_html)
         self.assertEqual(RANKINGS_PAGE_SIZE, 12)
         self.assertGreaterEqual(len(SHARE_SITES), 2)
         self.assertTrue(hasattr(AuthAndSponsorMixin, "zhihu_request"))
@@ -632,8 +643,9 @@ class WebModulesTests(unittest.TestCase):
         builder = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(builder)
         self.assertEqual(builder.main(["--check"]), 0)
-        for rel_src, module_names, _, _ in builder.BUNDLES:
-            self.assertGreaterEqual(len(module_names), 9)
+        for rel_src, module_names, _, mode in builder.BUNDLES:
+            min_modules = 2 if mode == "js-esm-lite" else 9
+            self.assertGreaterEqual(len(module_names), min_modules)
             for mod_name in module_names:
                 part = ROOT / rel_src / mod_name
                 self.assertTrue(part.is_file(), f"Missing modular source {part}")
@@ -676,7 +688,7 @@ class WebModulesTests(unittest.TestCase):
             self.assertIn(required_token, no_comments)
         # Ensure all JS source files are genuine ES Modules with explicit exports.
         js_sources = sorted((ROOT / "deploy/src/js").glob("*.mjs"))
-        self.assertEqual(len(js_sources), 14)
+        self.assertEqual(len(js_sources), 16)
         for js_file in js_sources:
             self.assertIn("export ", js_file.read_text(encoding="utf-8"), f"{js_file.name} missing ES Module export")
 
