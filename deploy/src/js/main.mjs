@@ -17,6 +17,7 @@ import {
 import { OVERVIEW_MIN_INTERVAL, lang, locale, repository, strings, topic } from './config.mjs';
 import { anchor, messageRow } from './dom.mjs';
 import { initDonations } from './donations.mjs';
+import { initLatexAssets, renderMathIn } from './latex.mjs';
 import { scheduleSponsorMarquee } from './marquee.mjs';
 import { setLive } from './motion.mjs';
 import { initRankings } from './rankings.mjs';
@@ -100,6 +101,7 @@ export async function loadStatus() {
 }
 
 export function bootstrap() {
+  initLatexAssets();
   initDomRefs();
   initNavMenu();
   initTasks();
@@ -113,6 +115,12 @@ export function bootstrap() {
   scheduleSponsorMarquee();
   initDesktopChrome();
   initClickTracker();
+  for (const sel of ['.hero', '.method-note', '#roadmap']) {
+    for (const el of document.querySelectorAll(sel)) renderMathIn(el);
+  }
+  for (const sel of ['.map-programs', '.brand .wordmark']) {
+    for (const el of document.querySelectorAll(sel)) renderMathIn(el, { inlineOnly: true });
+  }
 
   loadStatus();
   window.setInterval(loadStatus, 120000);
