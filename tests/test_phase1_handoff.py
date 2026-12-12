@@ -5,12 +5,12 @@ from pathlib import Path
 import socket
 import sqlite3
 from tempfile import TemporaryDirectory
-from threading import Event, RLock
+from threading import Barrier, Event, RLock
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from ops.phase1_handoff import Handoff, public_scope, snapshot_key
+from ops.phase1_handoff import Handoff, ScopeGuard, public_scope, snapshot_key
 
 
 class HandoffTests(unittest.TestCase):
@@ -62,6 +62,35 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(callback.result(2), 'live')
         self.gate.current.assert_called_once()
         self.assertEqual(self.writer.call_count, 2)
+
+    def test_probe_limit_leaves_snapshot_workers_available(self):
+        for _ in range(4):
+            self.assertTrue(self.transfer.probes.acquire(blocking=False))
+        try:
+            self.assertEqual(self.request(b'GET /health'), 'refused')
+            self.assertEqual(self.request(b'GET /'), 'snapshot')
+        finally:
+            self.ready.set()
+        self.assertTrue(self.transfer.ready.wait(2))
+
+    def test_queued_reads_share_a_fresh_scope_check_and_fail_closed(self):
+        scope = ScopeGuard('work', 'visible')
+        barrier = Barrier(8, timeout=3)
+        acquire = scope.query.acquire
+
+        def queued(**kwargs):
+            barrier.wait()
+            return acquire(**kwargs)
+
+        with patch('ops.phase1_handoff.public_scope', side_effect=['visible', 'private', OSError]) as query:
+            with patch.object(scope, 'query', Mock(wraps=scope.query, acquire=queued)):
+                with ThreadPoolExecutor(8) as workers:
+                    reads = [workers.submit(scope) for _ in range(8)]
+                    self.assertTrue(all(read.result(5) for read in reads))
+            query.assert_called_once_with('work')
+            self.assertFalse(scope())
+            self.assertFalse(scope())
+            self.assertEqual(query.call_count, 3)
 
     def test_failed_promotion_cannot_serve_preview_or_write(self):
         self.gate.current.side_effect = None

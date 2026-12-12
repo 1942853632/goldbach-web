@@ -1,4 +1,5 @@
 """Serve only approved public snapshots while the exclusive writer changes hands."""
+from concurrent.futures import Future
 from contextlib import closing
 import json
 import re
@@ -28,6 +29,33 @@ def public_scope(work):
                     json_build_array(d.slug,t.id,t.task_rev)::text, ',' ORDER BY d.slug,t.id
                 ), ''), 'UTF8'))""" + tables).fetchone()[0]
         return frozenset(tuple(row) for row in db.execute("SELECT d.slug,t.id,t.task_rev" + tables))
+
+
+class ScopeGuard:
+    """Batch queued readers into one fresh visibility query after they arrive."""
+    def __init__(self, work, expected):
+        self.work = work
+        self.expected = expected
+        self.lock = Lock()
+        self.query = Lock()
+        self.next_batch = Future()
+
+    def __call__(self):
+        with self.lock:
+            batch = self.next_batch
+        if not self.query.acquire(timeout=3):
+            return False
+        try:
+            if not batch.done():
+                with self.lock:
+                    self.next_batch = Future()
+                try:
+                    batch.set_result(public_scope(self.work) == self.expected)
+                except Exception:
+                    batch.set_result(False)
+            return batch.result()
+        finally:
+            self.query.release()
 
 
 def snapshot_key(target):
@@ -110,6 +138,7 @@ class Handoff:
         # Keep workers available for public reads and the publisher's health check.
         self.waiters = BoundedSemaphore(24)
         self.callbacks = BoundedSemaphore(8)
+        self.probes = BoundedSemaphore(4)
 
     def start(self, guard):
         with self.lock:
@@ -140,15 +169,15 @@ class Handoff:
                 return self.snapshot(request, address, server)
             if method in (b'GET', b'HEAD') and path == '/health':
                 # The live health probe must see the actual writer, never standby success.
-                self.ready.wait(120)
+                slots, timeout = self.probes, 120
             else:
                 callback = method == b'POST' and path in ('/api/v1/ci-v4/events', '/api/v1/ci-v4/archived')
-                slots = self.callbacks if callback else self.waiters
-                if slots.acquire(blocking=False):
-                    try:
-                        self.ready.wait(25 if callback else 2)
-                    finally:
-                        slots.release()
+                slots, timeout = (self.callbacks, 25) if callback else (self.waiters, 2)
+            if slots.acquire(blocking=False):
+                try:
+                    self.ready.wait(timeout)
+                finally:
+                    slots.release()
         if not self.ready.is_set() or self.result is not gate.writer:
             return gate.refused_request(request, address, server)
         # Writer.__call__ revalidates route, hold and grant under its normal drain protocol.

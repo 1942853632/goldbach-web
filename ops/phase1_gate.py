@@ -21,10 +21,10 @@ import uuid
 
 if __package__:
     from . import phase1_writer as writer
-    from .phase1_handoff import Handoff, public_scope, snapshot_key
+    from .phase1_handoff import Handoff, ScopeGuard, snapshot_key
 else:
     import phase1_writer as writer
-    from phase1_handoff import Handoff, public_scope, snapshot_key
+    from phase1_handoff import Handoff, ScopeGuard, snapshot_key
 
 OPS = Path(__file__).resolve().parent
 WEB = OPS.parent / 'deploy'
@@ -436,6 +436,7 @@ class Gate:
                 or writer.key_digest(self.binding.parent) != key_digest):
             raise ValueError('Working set changed during standby validation')
         expires = time.monotonic() + 180
+        scope_valid = ScopeGuard(root / 'work', scope)
 
         def valid_snapshot():
             try:
@@ -444,8 +445,9 @@ class Gate:
                         and writer.read_binding(self.binding, self.env) == doc
                         and writer.file_identity(root, doc) == checked
                         and writer.key_digest(self.binding.parent) == key_digest
-                        and public_scope(root / 'work') == scope
-                        and self.active() and not os.path.lexists(self.hold))
+                        and scope_valid() and self.active() and not os.path.lexists(self.hold)
+                        and self.handoff is not None and self.handoff.snapshot is standby.transfer
+                        and not self.handoff.ready.is_set())
             except Exception:
                 return False
 
