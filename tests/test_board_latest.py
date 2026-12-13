@@ -138,6 +138,45 @@ class LatestBoardTests(unittest.TestCase):
     def test_postgres_reads_one_public_manifest(self):
         self.check_manifest(postgres=True)
 
+    def check_visibility(self, *, postgres=False):
+        with database(self.work / "goldbach.sqlite3") as db:
+            owners = ["a", "aa", "middle", "z"]
+            if not postgres:
+                # Simulate a legacy copy containing an orphaned task.
+                db.execute("PRAGMA foreign_keys=OFF")
+                owners.append("missing")
+            db.executemany("INSERT INTO desks(slug,title_zh,title_en,created_at,visibility) VALUES(?,'','',0,?)",
+                           [("a", "reserve"), ("aa", "public"), ("middle", "reserve"),
+                            ("unused", "public"), ("z", "reserve")])
+            for owner in owners:
+                for visibility in ("hidden", "public", "reserve"):
+                    tid = f"{owner}-{visibility}"
+                    db.execute("""INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,visibility,
+                                  opened_at,created_at,updated_at) VALUES(?,?,?,?,'','',?,0,0,0)""",
+                               (tid, owner, tid, tid, visibility))
+        if postgres:
+            self.configure_postgres()
+        desk = Desk.from_three_db(self.work, [dict(id="g", statement="g")], b"test")
+        with desk.transaction() as conn:
+            original = conn._db.execute("""
+                SELECT t.id FROM main.tasks t LEFT JOIN main.desks d ON d.slug=t.desk
+                WHERE t.visibility IS NOT 'public' OR d.visibility IS NOT 'public'
+            """)
+            hidden = conn.hidden_task_ids()
+            self.assertEqual(hidden, frozenset(row[0] for row in original))
+            self.assertNotIn("aa-public", hidden)
+            self.assertIn("a-public", hidden)
+            self.assertIn("z-public", hidden)
+            if not postgres:
+                self.assertIn("missing-public", hidden)
+
+    def test_sqlite_global_visibility(self):
+        self.check_visibility()
+
+    @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
+    def test_postgres_global_visibility(self):
+        self.check_visibility(postgres=True)
+
     def test_sqlite_keeps_ordered_query(self):
         self.check_history()
 

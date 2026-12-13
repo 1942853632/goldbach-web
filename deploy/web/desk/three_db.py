@@ -172,9 +172,23 @@ class DeskConnection:
 
     def hidden_task_ids(self):
         """Exclude explicitly hidden IDs anywhere, including old verdicts on a previous desk."""
+        # idx_tasks_visibility starts with (visibility, desk). Seek to the
+        # next owner of public tasks instead of joining every public task.
+        # Both columns are NOT NULL. The two ranges skip the public key, and
+        # the LEFT JOIN also hides tasks whose owner is missing.
         return frozenset(row[0] for row in self._db.execute("""
-            SELECT t.id FROM main.tasks t LEFT JOIN main.desks d ON d.slug=t.desk
-            WHERE t.visibility IS NOT 'public' OR d.visibility IS NOT 'public'
+            WITH RECURSIVE owners(slug) AS (
+                SELECT MIN(desk) FROM main.tasks WHERE visibility='public'
+                UNION ALL
+                SELECT (SELECT MIN(desk) FROM main.tasks WHERE visibility='public' AND desk>o.slug)
+                FROM owners o WHERE o.slug IS NOT NULL
+            )
+            SELECT id FROM main.tasks WHERE visibility<'public' OR visibility>'public'
+            UNION ALL
+            SELECT id FROM main.tasks WHERE visibility='public' AND desk IN (
+                SELECT o.slug FROM owners o LEFT JOIN main.desks d ON d.slug=o.slug
+                WHERE o.slug IS NOT NULL AND d.visibility IS NOT 'public'
+            )
         """))
 
     def public_verdict_manifest(self, run_id, attempt):
