@@ -32,6 +32,24 @@ from .protocol import (
 )
 
 
+# Keep the two expiry ranges disjoint. Both can use the partial indexes for
+# unfinished leases, including expired pool submissions that still await CI.
+_ACTIVE_ASSIGNMENTS = """
+    SELECT gap, CASE WHEN COUNT(run_id) > 0 THEN 'checking'
+                     WHEN COUNT(submitted_at) > 0 THEN 'submitted'
+                     ELSE 'working' END AS phase, COUNT(*) AS active
+    FROM (
+        SELECT gap, submitted_at, run_id FROM goldbach_leases
+        WHERE released_at IS NULL AND finished_at IS NULL AND expires_at > ?
+        UNION ALL
+        SELECT gap, submitted_at, run_id FROM goldbach_leases
+        WHERE released_at IS NULL AND finished_at IS NULL AND expires_at <= ?
+          AND reward_pool_id IS NOT NULL AND received_at IS NOT NULL
+    ) AS live_leases
+    GROUP BY gap
+"""
+
+
 class VerdictsMixin:
     @staticmethod
     def proved_gaps(conn):
@@ -601,14 +619,24 @@ class VerdictsMixin:
 
     @staticmethod
     def active_assignments(conn, now):
-        return dict(conn.execute("""
-            SELECT gap, CASE WHEN MAX(run_id IS NOT NULL) THEN 'checking'
-                             WHEN MAX(submitted_at IS NOT NULL) THEN 'submitted'
-                             ELSE 'working' END
-            FROM goldbach_leases
-            WHERE (expires_at > ? OR (reward_pool_id IS NOT NULL AND received_at IS NOT NULL))
-              AND released_at IS NULL AND finished_at IS NULL GROUP BY gap
-        """, (now,)))
+        return {gap: phase for gap, phase, _ in conn.execute(_ACTIVE_ASSIGNMENTS, (now, now))}
+
+    @staticmethod
+    def _assignment_summary(conn, now):
+        # Count sessions in the same snapshot, even when no leases are active.
+        rows = conn.execute(f"""
+            WITH assigned AS ({_ACTIVE_ASSIGNMENTS})
+            SELECT totals.sessions, a.gap, a.phase, a.active
+            FROM (SELECT COUNT(*) AS sessions FROM goldbach_leases) AS totals
+            LEFT JOIN assigned a ON 1=1
+        """, (now, now))
+        sessions = active = 0
+        assignments = {}
+        for sessions, gap, phase, count in rows:
+            if gap is not None:
+                assignments[gap] = phase
+                active += count
+        return sessions, active, assignments
 
     def progress_snapshot(self):
         with self.transaction() as conn:

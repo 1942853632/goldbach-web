@@ -279,14 +279,7 @@ class ScoringMixin:
     def public_status(self):
         now = int(time.time())
         with self.transaction() as conn:
-            sessions, active = conn.execute("""
-                SELECT COUNT(*), COALESCE(SUM(
-                    (expires_at > ? OR (reward_pool_id IS NOT NULL AND received_at IS NOT NULL))
-                    AND released_at IS NULL AND finished_at IS NULL
-                ), 0)
-                FROM goldbach_leases
-            """, (now,)).fetchone()
-            assignments = self.active_assignments(conn, now)
+            sessions, active, assignments = self._assignment_summary(conn, now)
             # Preserve the seven UNION branches' historical order at second-resolution
             # ties. The scoped connection exposes the old lease cursor as rowid.
             activities = [
