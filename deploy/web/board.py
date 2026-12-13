@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from contextlib import closing
+from copy import deepcopy
 from functools import lru_cache
 import gzip
 import hashlib
@@ -635,12 +636,14 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                 if cached_verdicts is not None:
                     results, latest, attempts = cached_verdicts
                 else:
-                    projection = verdict_summary() if board else "body"
-                    results = [json.loads(body) for (body,) in conn.execute(
-                        f"SELECT {projection} FROM {source} ORDER BY run_id DESC, attempt DESC LIMIT ?",
-                        (*hidden, 1 if board else 12),
-                    )]
-                    if index and hasattr(conn, "indexed_verdicts"):
+                    scoped_index = index and hasattr(conn, "indexed_verdicts")
+                    if not (board and scoped_index):
+                        projection = verdict_summary() if board else "body"
+                        results = [json.loads(body) for (body,) in conn.execute(
+                            f"SELECT {projection} FROM {source} ORDER BY run_id DESC, attempt DESC LIMIT ?",
+                            (*hidden, 1 if board else 12),
+                        )]
+                    if scoped_index:
                         rows = conn.indexed_verdicts(hidden)
                     else:
                         payload = "json_remove(CAST(v.body AS TEXT), '$.manifest')" if compact else "v.body"
@@ -668,6 +671,12 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                     for lemma, body, proved, count in rows:
                         latest[lemma] = (json.loads(body), bool(proved))
                         attempts += count
+                    if board and scoped_index and latest:
+                        # The newest visible run is also the newest for its lemma.
+                        # The scoped index takes both numeric keys from the SQL row.
+                        newest = max((item for item, _ in latest.values()),
+                                     key=lambda item: (item["run_id"], item["run_attempt"]))
+                        results = [deepcopy(newest)]
                     if not board:
                         desk.annotate_verdicts(results, conn)
                     if not index:
