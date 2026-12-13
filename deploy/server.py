@@ -32,22 +32,15 @@ try:
 except Exception:
     pass
 
-from desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_catalog_payload
-import donations
-from github_identity import GithubDeviceAuth, GithubProofError
-from landau import BASELINE, exponent_record
-from presence import SitePresence
-import qr
-import reductions
-import sponsors
-from zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
-
-
-@lru_cache(maxsize=16)
-def _gzip_task_listing(body):
-    return gzip.compress(body, compresslevel=3, mtime=0)
-
-try:
+# Keep each site in one import namespace. Mixed imports duplicate dependency
+# indexes, exception classes, connection pools and process-level locks.
+if __package__:
+    from . import donations, qr, reductions, sponsors
+    from .desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_catalog_payload
+    from .github_identity import GithubDeviceAuth, GithubProofError
+    from .landau import BASELINE, exponent_record
+    from .presence import SitePresence
+    from .zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
     from .web import (
         core_postgres as _core_postgres,
         analytics as _analytics,
@@ -66,7 +59,16 @@ try:
         share as _share,
         storage as _storage,
     )
-except ImportError:
+else:
+    from desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_catalog_payload
+    import donations
+    from github_identity import GithubDeviceAuth, GithubProofError
+    from landau import BASELINE, exponent_record
+    from presence import SitePresence
+    import qr
+    import reductions
+    import sponsors
+    from zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
     from web import (
         core_postgres as _core_postgres,
         analytics as _analytics,
@@ -85,6 +87,12 @@ except ImportError:
         share as _share,
         storage as _storage,
     )
+
+
+@lru_cache(maxsize=16)
+def _gzip_task_listing(body):
+    return gzip.compress(body, compresslevel=3, mtime=0)
+
 
 # Re-exported constants and pure helpers for backward compatibility.
 ADMIN_ASSETS = _storage.ADMIN_ASSETS
@@ -177,7 +185,10 @@ catalogue_openings = lambda: _storage.catalogue_openings(CATALOGUE_ROOT, RELEASE
 OPENINGS = catalogue_openings()
 PROBLEM_FILE = CATALOGUE_ROOT / "problems.json"
 if THREE_DB_DIR:
-    from web.desk.three_db_lifecycle import Lifecycle
+    if __package__:
+        from .web.desk.three_db_lifecycle import Lifecycle
+    else:
+        from web.desk.three_db_lifecycle import Lifecycle
     _DESK_WORKSPACE = Lifecycle(THREE_DB_DIR)
     GOLDBACH_CATALOGUE = MERGED_CATALOGUES["goldbach"]
     PROBLEMS = {slug: doc for slug, doc in MERGED_CATALOGUES.items() if slug != "goldbach"}

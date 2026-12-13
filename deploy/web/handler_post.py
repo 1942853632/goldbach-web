@@ -10,13 +10,13 @@ from .three_db_guard import connect_service
 import time
 from urllib.parse import urlsplit
 
-try:
+if __package__ and __package__.startswith("deploy."):
+    from .. import donations, reductions
+    from ..zhihu_oauth import BASE as ZHIHU_PATH
+else:
     import donations
     import reductions
     from zhihu_oauth import BASE as ZHIHU_PATH
-except ImportError:
-    from .. import donations, reductions
-    from ..zhihu_oauth import BASE as ZHIHU_PATH
 
 from .desk.protocol import submission_files_digest, verify_contributor_pass, verify_upload_ticket
 from .desk.schema import ensure_verdicts_table

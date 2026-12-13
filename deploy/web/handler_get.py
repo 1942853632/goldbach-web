@@ -8,15 +8,15 @@ import time
 import traceback
 from urllib.parse import parse_qs, urlsplit
 
-try:
+if __package__ and __package__.startswith("deploy."):
+    from ..desk import WORKBENCH_WINDOW, model_catalog_payload
+    from .. import donations, sponsors
+    from ..zhihu_oauth import BASE as ZHIHU_PATH
+else:
     from desk import WORKBENCH_WINDOW, model_catalog_payload
     import donations
     import sponsors
     from zhihu_oauth import BASE as ZHIHU_PATH
-except ImportError:
-    from ..desk import WORKBENCH_WINDOW, model_catalog_payload
-    from .. import donations, sponsors
-    from ..zhihu_oauth import BASE as ZHIHU_PATH
 
 from . import community_showcase, core_postgres, static_release
 from .board import accepts_gzip, desk_has_task, public_verdicts, verdict_summary

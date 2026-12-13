@@ -7,9 +7,9 @@ import time
 
 from . import image_cdn
 
-try:
+if __package__ and __package__.startswith("deploy."):
     from .. import qr
-except ImportError:
+else:
     import qr
 
 

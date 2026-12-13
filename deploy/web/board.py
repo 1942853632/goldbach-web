@@ -12,14 +12,14 @@ import sqlite3
 from threading import BoundedSemaphore, Event, Lock, Thread
 import time
 
-try:
-    from desk import QUEUE_BATCH
-    from landau import exponent_record
-    import reductions
-except ImportError:
+if __package__ and __package__.startswith("deploy."):
     from ..desk import QUEUE_BATCH
     from ..landau import exponent_record
     from .. import reductions
+else:
+    from desk import QUEUE_BATCH
+    from landau import exponent_record
+    import reductions
 
 from .dep_overlay import _reaches
 from .share import RANKINGS_PAGE_SIZE, _store_rankings_snapshot, attach_zhihu_profiles

@@ -6,16 +6,16 @@ from urllib.parse import parse_qs, urlsplit
 from . import community_submissions, image_cdn
 from .metrics import read_body_chunk
 
-try:
-    from desk import canonical_handle
-    from github_identity import GithubProofError
-    import sponsors
-    from zhihu_oauth import BASE as ZHIHU_PATH
-except ImportError:
+if __package__ and __package__.startswith("deploy."):
     from ..desk import canonical_handle
     from ..github_identity import GithubProofError
     from .. import sponsors
     from ..zhihu_oauth import BASE as ZHIHU_PATH
+else:
+    from desk import canonical_handle
+    from github_identity import GithubProofError
+    import sponsors
+    from zhihu_oauth import BASE as ZHIHU_PATH
 
 
 class AuthAndSponsorMixin:

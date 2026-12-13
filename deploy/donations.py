@@ -670,10 +670,10 @@ def _panel_html(data, T, *, tab, search=""):
 def _logo():
     """Afdian's mark, shared with the sponsor tip card; absent in standalone ops runs."""
     try:
-        try:
-            import sponsors
-        except ImportError:
+        if __package__:
             from . import sponsors
+        else:
+            import sponsors
         return sponsors.AFDIAN_LOGO.replace('class="tip-logo"', 'class="mark"')
     except Exception:
         return ""

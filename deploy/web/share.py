@@ -5,11 +5,11 @@ import sqlite3
 from threading import Thread
 import time
 
-try:
+if __package__ and __package__.startswith("deploy."):
+    from .. import qr, reductions
+else:
     import qr
     import reductions
-except ImportError:
-    from .. import qr, reductions
 
 RANKINGS_PAGE_SIZE = 12
 RANKINGS_TTL = 10
