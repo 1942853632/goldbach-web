@@ -76,6 +76,46 @@ class PublicObservationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             perf.report([second, first])
 
+    def test_slow_mean_bounds_use_disjoint_buckets_and_round_outwards(self):
+        buckets = dict(zip(perf.BUCKETS, (533, 917, 1614, 2246, 240)))
+        bounds = perf._slow_mean_bounds(buckets, 5550, 30660347.10)
+        self.assertEqual(bounds["min"], 116834)
+        self.assertEqual(bounds["max"], 125506)
+        self.assertIsNone(perf._slow_mean_bounds(buckets, 5549, 30660347.10))
+        self.assertIsNone(perf._slow_mean_bounds(buckets, 5550, 5))
+        self.assertIsNone(perf._slow_mean_bounds({**buckets, ">1000": 0}, 5310, 30660347.10))
+
+    def test_contiguous_windows_keep_only_fixed_slow_groups_and_valid_deltas(self):
+        m = perf.Metrics()
+
+        def take(minute):
+            data = m.snapshot()
+            data["latency_ms"]["by_route_group"]["private"] = {"slow": {"private": 1}, "buckets": {">1000": 1}}
+            row = sample(minute, 0)
+            row["metrics"] = perf.project("metrics", data)
+            self.assertNotIn("private", json.dumps(row))
+            return row
+
+        start = take(0)
+        m.record("GET", "/api/tasks?private", 200, 1200, headers_ms=50, body_ms=0)
+        first = take(1)
+        m.record("GET", "/api/tasks", 200, 500)
+        m.record("POST", "/api/v1/ci-v4/events", 200, 62500, headers_ms=250, body_ms=500)
+        second = take(2)
+        end = take(20)
+        self.assertNotIn("web_windows", perf.report([start, first]))
+        r = perf.report([start, first, second, end], include_windows=True)
+        self.assertEqual(r["breaks"], {"gap": 1})
+        one, two = r["web_windows"]
+        self.assertEqual(one["slow_by_route_group"]["tasks"]["handler_ms"], 1150)
+        self.assertEqual(set(two["slow_by_route_group"]), {"ci_callback"})
+        self.assertEqual(two["slow_by_route_group"]["ci_callback"]["handler_ms"], 61750)
+        self.assertEqual(two["slow_by_route_group"]["ci_callback"]["over_60s"], 1)
+        self.assertEqual(len(r["web_spans"][0]["slow_by_route_group"]), 2)
+        # Missing coverage in an old sample cannot stand in for a zero baseline.
+        first["metrics"]["slow"] = {}
+        self.assertEqual(perf.report([first, second])["web_spans"][0]["slow_by_route_group"], {})
+
     def test_bucket_is_an_upper_bound_with_an_open_ended_final_bin(self):
         histogram = dict.fromkeys(perf.BUCKETS, 0)
         histogram["<=200"] = 95

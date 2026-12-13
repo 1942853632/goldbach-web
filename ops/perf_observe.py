@@ -3,6 +3,7 @@
 
 python ops/perf_observe.py sample --append observations.ndjson
 python ops/perf_observe.py report observations.ndjson
+python ops/perf_observe.py report observations.ndjson --windows
 
 No credentials, persistent process, or load generator. Only the fixed public
 endpoints below are contacted. The offline report never makes a network call.
@@ -40,6 +41,7 @@ CACHE = (
     "claim_counts_hits", "claim_counts_misses",
 )
 POOL = ("opened", "reused", "discarded", "timeouts", "wait_ms")
+SLOW_FIELDS = ("sum_ms", "over_10s", "over_60s", "timed", "headers_ms", "body_ms", "handler_ms")
 CI = (
     "jobs_24h_total", "jobs_24h_accepted", "jobs_24h_rejected", "jobs_24h_error",
     "median_total_ms_24h", "p95_total_ms_24h", "regular_median_ms_24h", "worker_hours_24h",
@@ -76,6 +78,7 @@ def project(name, value):
             **numbers(cp, ("ci_v4_inflight",)),
         }
     requests, latency = value["requests"], value["latency_ms"]
+    groups = latency.get("by_route_group", {})
     return {
         "started_at": numbers(value, ("started_at",))["started_at"],
         "requests": numbers(requests, ("total",))["total"],
@@ -83,6 +86,12 @@ def project(name, value):
         "errors": numbers(value["errors"], ("client", "server")),
         "latency": numbers(latency, ("count", "sum_ms")),
         "buckets": numbers(latency["buckets"], BUCKETS),
+        "slow": {
+            name: {**numbers(row["slow"], SLOW_FIELDS), "count": row["buckets"][">1000"]}
+            for name, row in groups.items()
+            if name in Metrics.ROUTE_GROUPS and "slow" in row
+            and type(row.get("buckets", {}).get(">1000")) is int
+        },
         "cache": numbers(value.get("cache", {}), CACHE),
         "pool": numbers(value.get("db", {}).get("postgres_pool", {}), POOL),
     }
@@ -121,6 +130,41 @@ def _bucket95(buckets, count):
             return label
 
 
+def _slow_mean_bounds(buckets, count, elapsed_ms):
+    """Conservative bounds for the mean of requests over a second, even on older servers."""
+    if not buckets.get(">1000") or elapsed_ms is None or _bucket95(buckets, count) is None:
+        return None
+    # The two cumulative totals each have up to .005 ms of rounding error.
+    # Subtract the largest/smallest possible cost of the four closed buckets.
+    fast_min = fast_max = previous = 0
+    for label, bound in Metrics.LATENCY_BOUNDS:
+        fast_min += buckets[label] * previous
+        fast_max += buckets[label] * bound
+        previous = bound
+    n = buckets[">1000"]
+    lower = max(previous, (elapsed_ms - 0.01 - fast_max) / n)
+    upper = (elapsed_ms + 0.01 - fast_min) / n
+    if upper < lower:
+        return None
+    return {"min": math.floor(lower), "max": math.ceil(upper)}
+
+
+def _slow_groups(a, b):
+    if any("slow" not in s or s["buckets"].get(">1000") != sum(v["count"] for v in s["slow"].values())
+           for s in (a, b)):
+        return {}
+    # Servers omit groups until their first slow request. An old sample without
+    # any slow timing support must never be taken as a zero-valued baseline.
+    zero = dict.fromkeys((*SLOW_FIELDS, "count"), 0)
+    rows = {}
+    for name in Metrics.ROUTE_GROUPS:
+        if name in b["slow"]:
+            diff = _delta(a["slow"].get(name, zero), b["slow"][name], zero)
+            if diff.get("count") and len(diff) == len(zero):
+                rows[name] = {k: round(v, 2) for k, v in diff.items()}
+    return rows
+
+
 def _span(start, end, seconds):
     a, b = start["metrics"], end["metrics"]
     n = b["requests"] - a["requests"]
@@ -136,15 +180,18 @@ def _span(start, end, seconds):
         "latency_samples": count,
         "avg_ms": round(latency["sum_ms"] / count, 2) if count and "sum_ms" in latency else None,
         "p95_bucket_ms": _bucket95(buckets, count),
+        "slow_mean_ms_bounds": _slow_mean_bounds(buckets, count, latency.get("sum_ms")),
+        "slow_by_route_group": _slow_groups(a, b),
         "buckets": buckets,
         "cache": _delta(a["cache"], b["cache"], CACHE),
         "pool": _delta(a["pool"], b["pool"], POOL),
     }
 
 
-def report(samples, *, max_gap=600):
+def report(samples, *, max_gap=600, include_windows=False):
     """Only subtract contiguous web counters within the same process and revision."""
     spans, breaks, versions, observed = [], Counter(), Counter(), Counter()
+    windows = []
     start = prev = last_ci = last_web = None
     first_time = prev_time = None
     total = 0
@@ -172,6 +219,8 @@ def report(samples, *, max_gap=600):
                 reason = "restart"
             elif (at - prev_time).total_seconds() > max_gap:
                 reason = "gap"
+            elif include_windows:
+                windows.append(_span(prev, row, (at - prev_time).total_seconds()))
         if reason:
             breaks[reason] += 1
             if start is not None and start is not prev:
@@ -184,6 +233,7 @@ def report(samples, *, max_gap=600):
         spans.append(_span(start, prev, (prev_time - first_time).total_seconds()))
     return {
         "samples": total, "observed": dict(observed), "breaks": dict(breaks), "web_spans": spans,
+        **({"web_windows": windows} if include_windows else {}),
         "ci_versions": dict(versions),
         "latest_ci": {"at": last_ci["at"], **last_ci["ci"]} if last_ci else None,
         "latest_health": {"at": last_web["at"], **last_web["health"]} if last_web else None,
@@ -196,6 +246,7 @@ if __name__ == "__main__":
     commands.add_parser("sample").add_argument("--append", type=Path)
     offline = commands.add_parser("report")
     offline.add_argument("path", type=Path)
+    offline.add_argument("--windows", action="store_true", help="also show each contiguous sample interval")
     args = parser.parse_args()
     if args.action == "sample":
         line = json.dumps(collect(), separators=(",", ":"), allow_nan=False)
@@ -206,4 +257,5 @@ if __name__ == "__main__":
             print(line)
     else:
         with args.path.open(encoding="utf-8-sig") as file:
-            print(json.dumps(report(json.loads(line) for line in file if line.strip()), indent=2, allow_nan=False))
+            rows = (json.loads(line) for line in file if line.strip())
+            print(json.dumps(report(rows, include_windows=args.windows), indent=2, allow_nan=False))
