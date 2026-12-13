@@ -36,9 +36,11 @@ const percent = (n: number, total: number) => total ? (100 * n / total).toFixed(
 const revision = (value?: string) => value
   ? <span className="actions"><span className="mono" title={value}>{value.slice(0,12)}</span><CopyButton value={value}/></span> : '—'
 const duration = (seconds: number) => {
+  if (seconds < 60) return Math.floor(seconds) + ' 秒'
   const hours = Math.floor(seconds / 3600)
   if (hours >= 24) return Math.floor(hours / 24) + ' 天 ' + hours % 24 + ' 小时'
-  return hours ? hours + ' 时 ' + Math.floor(seconds / 60) % 60 + ' 分' : Math.floor(seconds / 60) + ' 分钟'
+  const minutes = Math.floor(seconds / 60) % 60
+  return hours ? hours + ' 时 ' + minutes + ' 分' : minutes + ' 分 ' + Math.floor(seconds) % 60 + ' 秒'
 }
 function Info({title,items,tag}: {title:string; items:[string,ReactNode][]; tag?:ReactNode}) {
   return <section className="panel">
@@ -156,9 +158,48 @@ function Bars({title, data, total, unit='次'}: {title:string; data:Counts; tota
   </section>
 }
 
+function gatewayLoad(g: Counts, previous?: Counts) {
+  const fields = ['uptime_seconds','busy_ms','pending_ms','saturated_ms','started','cancelled','rejected','wait_ms','over_1s']
+  if (!(g.workers > 0) || fields.some(k=>!Number.isFinite(g[k]) || g[k]<0)) return
+  if (previous && (g.workers !== previous.workers || fields.some(k=>!Number.isFinite(previous[k]) || g[k]<previous[k]))) return
+  const delta = (key:string) => g[key] - (previous?.[key] ?? 0)
+  const elapsed = delta('uptime_seconds') * 1000
+  const busy = delta('busy_ms'), full = delta('saturated_ms')
+  if (elapsed<=0 || full>elapsed+.01 || busy>g.workers*elapsed+.01 || busy+.01<g.workers*(full-.01)) return
+  return {
+    elapsed, full, waiting: delta('pending_ms')/elapsed,
+    utilization: Math.min(1,busy/(elapsed*g.workers)), saturated: Math.min(1,full/elapsed),
+  }
+}
+
+function GatewayLoad({gateway:g}: {gateway: Counts}) {
+  // Keep only the last two successful samples. Navigating away or replacing
+  // the application process starts a new series without an extra request.
+  const [pair, setPair] = useState<{latest:Counts; prior?:Counts}>({latest:g})
+  if (pair.latest !== g) setPair({latest:g, prior:pair.latest})
+  const total = gatewayLoad(g)
+  if (!total) return null
+  const recent = pair.prior && gatewayLoad(g,pair.prior)
+  const row = (label:string, load:NonNullable<typeof total>) => <tr>
+    <td>{label}</td>
+    <td>{load.elapsed >= 60000 ? duration(load.elapsed/1000) : meanTime(load.elapsed,1)}</td>
+    <td><div className="op-load"><div><i style={{width:percent(load.utilization,1)}}/></div>{percent(load.utilization,1)}</div></td>
+    <td>{num(load.waiting)}</td>
+    <td>{meanTime(load.full,1)}</td>
+    <td><div className="op-load full"><div><i style={{width:percent(load.saturated,1)}}/></div>{percent(load.saturated,1)}</div></td>
+  </tr>
+  return <>
+    <div className="table-wrap"><table aria-label="网关负载">
+      <thead><tr><th>统计区间</th><th>时长</th><th>线程利用率</th><th>平均等待连接数</th><th>满载时长</th><th>满载占比</th></tr></thead>
+      <tbody>{recent && row('上次刷新后',recent)}{row('网关启动以来',total)}</tbody>
+    </table></div>
+    <p className="muted op-stage-note">满载表示全部工作线程同时忙碌。等待连接数包含路由检查和排队中的连接。</p>
+  </>
+}
+
 function GatewayStats({gateway:g}: {gateway:Counts}) {
   return <section className="panel">
-    <div className="panel-head"><h2>网关连接</h2>
+    <div className="panel-head"><h2>{g.busy_ms == null ? '网关连接' : '网关连接与负载'}</h2>
       <small className="muted">按当前槽位的连接统计，过载拒绝发生在应用接收请求前</small>
     </div>
     <div className="table-wrap"><table aria-label="网关连接">
@@ -170,6 +211,7 @@ function GatewayStats({gateway:g}: {gateway:Counts}) {
         <td>{num(g.cancelled)}</td>
       </tr></tbody>
     </table></div>
+    <GatewayLoad gateway={g}/>
   </section>
 }
 
@@ -239,7 +281,7 @@ export function Runtime({health}: {health: ReturnType<typeof useQuery<Health>>})
         <Bars title="响应时间分布" data={m.latency_ms.buckets} total={m.latency_ms.count}/></>}
     </div>
     {m && <RouteTimes metrics={m}/>}
-    {m?.gateway && <GatewayStats gateway={m.gateway}/>}
+    {m?.gateway && <GatewayStats key={m.started_at} gateway={m.gateway}/>}
     {cache && <SnapshotTimes cache={cache}/>}
     {m && <section className="panel padded"><Details title="完整进程指标" value={m}/></section>}
     <Tools/>

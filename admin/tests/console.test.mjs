@@ -165,10 +165,20 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       await gateway.getByRole('cell',{name:'7 / 64'}).waitFor()
       await gateway.getByRole('cell',{name:'3.9 ms'}).waitFor()
       await gateway.getByRole('columnheader',{name:'过载拒绝'}).waitFor()
+      const load = page.getByRole('table',{name:'网关负载'})
+      const recent = load.getByRole('row').filter({hasText:'上次刷新后'})
+      await load.getByRole('cell',{name:'25.0%'}).waitFor()
+      assert.equal(await recent.count(),0)
       const snapshots = page.getByRole('table',{name:'研究桌快照'})
       await snapshots.getByRole('cell',{name:'前台请求'}).waitFor()
       await snapshots.getByRole('cell',{name:'后台预热'}).waitFor()
       assert.equal(requests.slice(before).filter(p=>p==='/health').length,1)
+      await page.route(fixture.url+'/api/metrics',async route=>{
+        const metrics = await (await route.fetch()).json()
+        Object.assign(metrics.gateway,{uptime_seconds:150,busy_ms:3200000,pending_ms:153900,saturated_ms:7000,
+          started:1512,wait_ms:153900})
+        await route.fulfill({json:metrics})
+      }, {times:1})
       const refresh = requests.length
       await Promise.all([
         page.waitForResponse(fixture.url+'/health'), page.waitForResponse(fixture.url+'/api/metrics'),
@@ -176,19 +186,30 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       ])
       await page.waitForFunction(()=>!document.querySelector('.page .spin'))
       assert.equal(requests.slice(refresh).filter(p=>p==='/health').length,1)
+      await recent.waitFor()
+      assert.deepEqual(await recent.getByRole('cell').allTextContents(),['上次刷新后','50 s','50.0%','3','5 s','10.0%'])
+      await load.getByText('2 分 30 秒',{exact:true}).waitFor()
+      await snap('runtime-gateway',true)
       await button(/^处理中 · /).click()
       for (const compatible of ['idle','legacy']) {
         await page.route(fixture.url+'/api/metrics', async route=>{
           const metrics = await (await route.fetch()).json()
           if (compatible==='idle') metrics.inflight = {}
-          else delete metrics.inflight
+          else {
+            delete metrics.inflight
+            delete metrics.gateway.busy_ms
+          }
           await route.fulfill({json:metrics})
         }, {times:1})
         await button('刷新数据').click()
         if (compatible==='idle') {
           await page.getByText('采样时没有正在处理的请求。').waitFor()
+          await load.waitFor()
+          assert.equal(await recent.count(),0)
         } else {
           await times.waitFor()
+          await gateway.waitFor()
+          assert.equal(await load.count(),0)
           assert.equal(await button(/^处理中 · /).count(),0)
           await button('全部请求').click()
         }

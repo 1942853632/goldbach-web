@@ -159,6 +159,7 @@ def main(preview=False):
             with ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
                 # Production obtains these counters from the Unix socket gateway.
                 server.gateway_stats = lambda: dict(workers=64, max_queued=256, busy=7, pending=0, started=1000,
+                                                     uptime_seconds=100, busy_ms=1600000, pending_ms=3900, saturated_ms=2000,
                                                      wait_ms=3900, max_wait_ms=1200, over_1s=1, rejected=2, cancelled=0)
                 thread = Thread(target=server.serve_forever, daemon=True)
                 thread.start()

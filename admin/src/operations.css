@@ -28,6 +28,10 @@
 .op-bar .op-kv4_retry {background:#f4a33d}
 .op-bar .op-kv4_dispatched {background:#5093e8}
 .op-bar .op-kv4_running {background:#11ac90}
+.op-load {display:flex; align-items:center; gap:10px; font-variant-numeric:tabular-nums}
+.op-load div {width:70px; height:6px; border-radius:3px; background:var(--soft); overflow:hidden}
+.op-load i {display:block; height:100%; background:var(--accent)}
+.op-load.full i {background:#d97706}
 .op-stage-bar {display:flex; min-width:90px; height:8px; border-radius:4px; overflow:hidden}
 .op-dot {display:inline-block; width:8px; height:8px; margin-right:6px; border-radius:50%}
 .op .headers_ms {background:#68a6ee}
