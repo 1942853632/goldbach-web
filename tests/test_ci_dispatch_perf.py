@@ -66,6 +66,47 @@ class StatementReplayTests(unittest.TestCase):
             self.assertNotIn("*", query)
         self.assertEqual(self.parent()["stage"], "compiled")
 
+    def test_retry_retains_newest_worker_milestone_and_terminal_result(self):
+        self.store._conn.execute("UPDATE jobs SET payload_json=? WHERE id='batch'",
+                                 (json.dumps(check_job(1)["payload"]),))
+
+        def send(key, kind, attempt, **fields):
+            return self.store.apply_ci_v4_event(dict(
+                event_id=key, event_type=kind, job_id="batch", attempt=attempt,
+                worker_id=f"worker-{attempt}", **fields,
+            ))
+
+        send("compiled", "phase", 2, phase="compiled")
+        for name, kind, attempt in (("old-start", "running", 1), ("late-start", "running", 2),
+                                    ("old-error", "completed", 1), ("old-cancel", "cancelled", 1)):
+            self.assertTrue(send(name, kind, attempt, phase="fetching_bundle")["ignored"])
+            self.assertTrue(send(name, kind, attempt, phase="fetching_bundle")["duplicate"])
+        job = self.parent()
+        self.assertEqual((job["state"], job["stage"], job["worker_id"]), ("running", "compiled", "worker-2"))
+        self.assertEqual((job["attempts"], job["ci_v4_attempts"]), (2, 0))
+        send("retry", "running", 3, phase="fetching_bundle")
+        self.assertEqual(self.parent()["stage"], "fetching_bundle")
+        self.assertTrue(send("older-phase", "phase", 2, phase="compiled")["ignored"])
+        self.assertEqual(send("done", "completed", 3, verdict="accepted")["verdict"], "accepted")
+        self.assertTrue(send("too-late", "phase", 4, phase="compiled")["ignored"])
+        self.assertEqual(self.parent()["attempts"], 3)
+        self.assertEqual(self.parent()["state"], "completed")
+
+    def test_terminal_can_arrive_before_progress(self):
+        self.store._conn.execute("UPDATE jobs SET payload_json=? WHERE id='batch'",
+                                 (json.dumps(check_job(1)["payload"]),))
+        result = self.store.apply_ci_v4_event(dict(
+            event_id="done", event_type="completed", job_id="batch", attempt=2, verdict="rejected"
+        ))
+        self.assertEqual(result["verdict"], "rejected")
+        self.assertEqual(self.parent()["attempts"], 2)
+
+    def test_sibling_attempts_are_independent(self):
+        self.event("retry", 0, "running", attempt=3, phase="checking_statement")
+        self.assertTrue(self.event("other", 1, "completed", attempt=1, verdict="accepted")["partial"])
+        self.assertEqual(self.event("done", 0, "completed", attempt=3, verdict="accepted")["checked"], 2)
+        self.assertEqual(self.event("end", 2, "completed", attempt=1, verdict="accepted")["verdict"], "accepted")
+
     def test_read_only_callbacks_preserve_counts_without_extending_expiry(self):
         self.enterContext(patch.object(ci, "get_ci_v4_token", return_value=""))
         clock = self.enterContext(patch("time.monotonic", return_value=100.0))

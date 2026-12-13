@@ -4415,6 +4415,20 @@ class PlatformStore:
             )
             recorded = True
 
+            phase = str(payload.get("phase") or event_type).strip()[:64]
+            child = job["kind"] == "check_statement" and sub_idx is not None
+            # CI leases count executions, not Web dispatch retries (ci_v4_attempts).
+            # Siblings have independent counters. Legacy events may omit attempt.
+            previous = job["attempts"]
+            attempt = payload.get("attempt")
+            if child or type(attempt) is not int or not 0 <= attempt <= 2**31 - 1:
+                attempt = previous
+            elif attempt < previous:
+                return {"ok": True, "ignored": True, "reason": "stale_attempt", "job_id": parent_job_id}
+            elif (attempt == previous and event_type in ("running", "phase")
+                  and ci_v4.progress_regresses(job["stage"], phase)):
+                return {"ok": True, "ignored": True, "reason": "stale_phase", "job_id": parent_job_id}
+
             # Terminal state monotonicity: never regress completed/failed/cancelled jobs,
             # EXCEPT when an operator re-queues a job previously cancelled by the legacy
             # `task_already_resolved` rule (so concurrent proofs in the 1h reward pool can finish).
@@ -4443,25 +4457,23 @@ class PlatformStore:
                 if not allow_requeued_recovery:
                     return {"ok": True, "ignored": True, "reason": "already_terminal", "job_id": parent_job_id}
 
-            phase = str(payload.get("phase") or event_type).strip()[:64]
             worker_id = str(payload.get("worker_id") or "").strip() or None
 
             if event_type in ("running", "phase"):
                 # A single child is not an acknowledgement of the whole
                 # batch. Its stable ID can be replayed if a later send fails.
-                child = job["kind"] == "check_statement" and sub_idx is not None
                 self._conn.execute(
                     """
                     UPDATE jobs
                     SET state = 'running',
-                        stage = ?,
+                        stage = ?, attempts = ?,
                         worker_id = COALESCE(?, worker_id),
                         started_at = COALESCE(started_at, ?),
                         ci_v4_dispatched_at = COALESCE(ci_v4_dispatched_at, ?),
                         ci_v4_subresults_json = COALESCE(ci_v4_subresults_json, ?)
                     WHERE id = ? AND state IN ('queued', 'running')
                     """,
-                    (phase, worker_id, now, None if child else now, "{}" if child else None, parent_job_id),
+                    (phase, attempt, worker_id, now, None if child else now, "{}" if child else None, parent_job_id),
                 )
                 if job["kind"] == "verify":
                     self._conn.execute(
@@ -4476,8 +4488,9 @@ class PlatformStore:
                 target_stage = "superseded" if is_superseded else "cancelled"
                 target_sub_state = "superseded" if is_superseded else "cancelled"
                 self._conn.execute(
-                    "UPDATE jobs SET state='cancelled', stage=?, finished_at=? WHERE id=? AND state IN ('queued', 'running')",
-                    (target_stage, now, parent_job_id),
+                    "UPDATE jobs SET state='cancelled', stage=?, attempts=?, finished_at=? "
+                    "WHERE id=? AND state IN ('queued', 'running')",
+                    (target_stage, attempt, now, parent_job_id),
                 )
                 if job["kind"] == "verify":
                     self._conn.execute(
@@ -4508,7 +4521,7 @@ class PlatformStore:
             elapsed_ms = int(metrics.get("total_ms") or 0)
 
             # Multi-statement check_statement batch aggregation
-            if job["kind"] == "check_statement" and sub_idx is not None:
+            if child:
                 job_payload = json.loads(job["payload_json"] or "{}")
                 total_stmts = len(job_payload.get("statements") or [])
                 subresults: dict[str, Any] = json.loads(job["ci_v4_subresults_json"] or "{}")
@@ -4556,8 +4569,9 @@ class PlatformStore:
                     "ci_v4_metrics": metrics,
                 }
             else:
-                if worker_id:
-                    self._conn.execute("UPDATE jobs SET worker_id = ? WHERE id = ?", (worker_id, parent_job_id))
+                if worker_id or attempt != previous:
+                    self._conn.execute("UPDATE jobs SET worker_id=COALESCE(?, worker_id), attempts=? WHERE id=?",
+                                       (worker_id, attempt, parent_job_id))
                 body = {
                     "verdict": verdict,
                     "diagnostic": diagnostic,

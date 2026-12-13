@@ -42,7 +42,18 @@ WEBHOOK_MAX_SKEW_S = 300
 DEFAULT_LOG_TAIL_BYTES = 32768
 _LOG_TIMEOUT_S = 2.5
 _LOG_CONCURRENCY = 4
+_PROGRESS_ORDER = {
+    "queued": 0, "running": 0, "fetching_bundle": 1, "fetching_cache": 2,
+    "compiling_deps": 3, "compiling": 4, "compiled": 5, "replaying": 6,
+    "checking_statement": 3,
+}
 _URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>]+")
+
+
+def progress_regresses(current: str, incoming: str) -> bool:
+    """Compare known phases within one CI lease. New phase names stay forward compatible."""
+    return (current in _PROGRESS_ORDER and incoming in _PROGRESS_ORDER
+            and _PROGRESS_ORDER[incoming] < _PROGRESS_ORDER[current])
 
 
 def sanitize_ci_log(text: str) -> str:
