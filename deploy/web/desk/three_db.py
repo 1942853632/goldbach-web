@@ -5,7 +5,7 @@ unqualified reads (including joins, windows and nested SELECTs) through TEMP
 views. Writes go to the physical table, preserving native rowcount, RETURNING,
 conflict handling and SAVEPOINT semantics. No global monkey patches.
 """
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, ExitStack
 from functools import lru_cache
 import re
 import sqlite3
@@ -384,20 +384,29 @@ def catalogue_bindings(desk, openings, *, sync):
 
 @contextmanager
 def transaction(lifecycle, desk, *, write=False):
-    """Set up views before acquiring the single writer lock."""
+    """Queue PostgreSQL writers before checkout. Build SQLite views before locking."""
     path, _ = _paths(lifecycle.core_path.parent)
     from ..core_postgres import connect
     from .postgres_scope import PostgresDesk
-    pg = connect(path, read_only=not write, pooled=True)
-    with closing(pg or sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)) as db:
+    with ExitStack() as stack:
+        def lock_writer():
+            # Match moderation_tx's lock order without tying up a pool slot.
+            stack.enter_context(db_write_lock(path))
+            if _paths(lifecycle.core_path.parent)[0] != path:
+                raise LifecycleError('工作副本路径已改变')
+
+        pg = connect(path, read_only=not write, pooled=True, before_checkout=lock_writer if write else None)
+        db = stack.enter_context(closing(pg or sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)))
         if lifecycle._identity(db) != lifecycle._workspace:
             raise LifecycleError('工作副本批次不匹配')
         db.row_factory = sqlite3.Row
         if pg is None:
             db.execute('PRAGMA synchronous=FULL')
             scope = scoped_connection(db, desk, write=write)
+            if write:
+                stack.enter_context(db_write_lock(path))
         else:
             scope = PostgresDesk(db, desk, write)
-        with db_write_lock(path) if write else nullcontext(), db:
+        with db:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             yield scope

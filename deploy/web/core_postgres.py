@@ -198,10 +198,14 @@ def raw_connection(path, target, *, read_only=False, platform=False, timeout=10)
 
 
 def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10, pooled=False,
-            require_active=False):
+            require_active=False, before_checkout=None):
     receipt = _receipt(path)
     if receipt is None:
         return None
+    if before_checkout is not None:
+        before_checkout()
+        if _receipt(path) != receipt:
+            raise ValueError("Workspace changed while waiting for PostgreSQL writer lock")
     target, preview = receipt
     check_authority = not preview and (require_active or not read_only)
     read_only = read_only or preview
