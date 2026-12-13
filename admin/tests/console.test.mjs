@@ -27,6 +27,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   const failures = []
   const requests = []
   const overviewViews = []
+  const dispatchViews = []
   page.on('pageerror',e=>failures.push(e.message))
   page.on('response',res=>{
     if (res.status()>=400 && ![401,403].includes(res.status())) failures.push(res.status()+' '+new URL(res.url()).pathname)
@@ -35,6 +36,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
     const url = new URL(req.url())
     requests.push(url.pathname)
     if (url.pathname==='/api/v1/console/overview') overviewViews.push(url.searchParams.get('view'))
+    if (url.pathname==='/api/v1/console/dispatch') dispatchViews.push(url.searchParams.get('view'))
     if (url.origin!==fixture.url || url.href.includes('gb_')) failures.push('Unexpected outgoing request')
     if (!url.pathname.startsWith('/api/v1/') && req.headers()['x-goldbach-token']) failures.push('Unexpected auth header')
   })
@@ -77,6 +79,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   assert.equal(overviewViews.at(-1),'dashboard')
   await visit('workers')
   await page.getByRole('heading',{name:'公开作业调度'}).waitFor()
+  await page.getByRole('table',{name:'未完成作业时长'}).waitFor()
   assert.equal(await page.getByText('全部作业调度').count(),0)
   for(const id of ['tokens','audit','permissions','records']) assert.equal(await nav(id).count(),0)
   await page.evaluate(()=>{location.hash='tokens'})
@@ -126,6 +129,11 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       for (const label of ['待派发','等待重试','已派发','运行中']) {
         await page.locator('.op-bar').getByText(label,{exact:true}).waitFor()
       }
+      const ages = page.getByRole('table',{name:'未完成作业时长'})
+      await ages.getByRole('columnheader',{name:'至少 24 小时'}).waitFor()
+      await ages.getByRole('cell',{name:'v4 待派发'}).waitFor()
+      await ages.getByRole('cell',{name:'v4 运行中'}).waitFor()
+      assert.equal(dispatchViews.at(-1),'active')
       assert.deepEqual(requests.slice(before).filter(p=>p.startsWith('/api/v1/')),['/api/v1/console/dispatch'])
     }
     if (id==='runtime') {

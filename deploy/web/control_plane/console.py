@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
 from typing import Any, Callable
 
 from ..desk.workbench import online_counts
+from . import ci_v4
 from ._queue_reads import (
+    DISPATCHABLE_V4, QUEUE_PHASES, queue_summary,
     _PUBLIC_JOB, _PUBLIC_JOBS_SCAN, _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN, _public_jobs_scan,
 )
 from .store import PlatformStore, StoreError, _conn_has_hard_flag_tables, has_admin_scope, has_super_admin_scope
@@ -30,9 +33,67 @@ def session(store: PlatformStore, actor: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def dispatch(store: PlatformStore, actor: dict[str, Any]) -> dict[str, Any]:
+def _active_jobs(db, public_only: bool, now: int) -> dict[str, Any]:
+    """Count active jobs and their ages in one snapshot, without reading job bodies."""
+    visibility = f"AND {_PUBLIC_JOB}" if public_only else ""
+    rows = db.execute(f"""
+        WITH active AS (
+            SELECT state, created_at,
+                   CASE WHEN ci_backend='v3' THEN 'v3_' || state
+                        WHEN ci_backend!='v4' THEN NULL
+                        WHEN state='running' THEN 'v4_running'
+                        WHEN ci_v4_dispatched_at IS NOT NULL THEN 'v4_dispatched'
+                        WHEN ci_v4_next_retry_at > ? THEN 'v4_retry'
+                        ELSE 'v4_ready' END AS phase,
+                   CASE WHEN state='running' AND {DISPATCHABLE_V4} THEN 1 END AS pending_batch
+            FROM jobs WHERE state IN ('queued','running') {visibility}
+        )
+        SELECT state, phase, COUNT(*), MIN(created_at),
+               COUNT(*) FILTER (WHERE created_at <= ?),
+               COUNT(*) FILTER (WHERE created_at <= ?), COUNT(pending_batch)
+        FROM active GROUP BY state, phase
+    """, (now, now - 3600, now - 86400))
+    jobs = {"queued": 0, "running": 0}
+    counts = dict.fromkeys(QUEUE_PHASES, 0)
+    ages = {}
+    pending_batches = 0
+    for state, phase, total, first, hour, day, partial in rows:
+        jobs[state] += total
+        if phase is None:
+            continue
+        pending_batches += partial
+        counts[phase] = total
+        ages[phase] = {
+            "under_1h": total - hour, "from_1h_to_24h": hour - day, "at_least_24h": day,
+            "oldest_created_at": first,
+        }
+    return {
+        "jobs": jobs, **queue_summary(counts), "job_ages": ages,
+        "pending_statement_batches": pending_batches, "generated_at": now,
+    }
+
+
+def dispatch(store: PlatformStore, actor: dict[str, Any], *, view: str = "") -> dict[str, Any]:
     """Combine the scope-specific queue summary with the worker roster."""
     public_only = not has_admin_scope(actor["scopes"])
+    if view == "active":
+        now = int(time.time())
+        with store._read_core() as db:
+            result = _active_jobs(db, public_only, now)
+            workers = [dict(row) for row in db.execute("""
+                SELECT worker_id, slots_total, slots_busy, cpu_count, mem_free_mb,
+                       capabilities_json, base_revision, last_seen_at FROM workers ORDER BY worker_id
+            """)]
+        for row in workers:
+            row["capabilities"] = json.loads(row.pop("capabilities_json") or "[]")
+            row["online"] = row["last_seen_at"] >= now - 180
+        return {
+            **result, "workers": workers, "public_only": public_only,
+            "ci_dispatch_mode": store.current_dispatch_mode(),
+            "ci_v4_configured": bool(ci_v4.get_ci_v4_token()),
+        }
+    if view:
+        raise StoreError("invalid_view", "view must be active")
     return {
         **store.overview(public_only=public_only),
         "workers": store.list_workers(),

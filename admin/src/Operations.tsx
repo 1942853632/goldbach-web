@@ -38,6 +38,7 @@ function Info({title,items,tag}: {title:string; items:[string,ReactNode][]; tag?
 }
 
 const labels:Record<string,string> = {
+  v3_queued:'v3 排队中', v3_running:'v3 运行中',
   v4_ready:'待派发', v4_retry:'等待重试', v4_dispatched:'已派发', v4_running:'运行中',
   '<=10':'≤ 10 ms', '<=50':'10–50 ms', '<=200':'50–200 ms', '<=1000':'200–1,000 ms', '>1000':'> 1,000 ms',
   '1xx':'1xx 信息', '2xx':'2xx 成功', '3xx':'3xx 重定向', '4xx':'4xx 客户端', '5xx':'5xx 服务端', other:'其他',
@@ -159,12 +160,43 @@ type Worker = {
   worker_id:string; online:boolean; slots_total:number; slots_busy:number; cpu_count:number
   mem_free_mb:number; capabilities:string[]; base_revision:string; last_seen_at:number
 }
+type JobAge = {under_1h:number; from_1h_to_24h:number; at_least_24h:number; oldest_created_at:number}
 type Dispatch = {
   ci_dispatch_mode:string; ci_v4_configured:boolean; ci_v4_inflight:number; ci_v3_inflight:number
   jobs: Counts; ci_queue:Counts; public_only:boolean; workers:Worker[]
+  job_ages?:Record<string,JobAge>; generated_at?:number; pending_statement_batches?:number
+}
+function JobAges({data}: {data:Dispatch}) {
+  const {job_ages:ages, generated_at:now, pending_statement_batches:pending} = data
+  if (!ages || !now) return null
+  const phases = ['v4_ready','v4_retry','v4_dispatched','v4_running','v3_queued','v3_running'].filter(k=>ages[k])
+  if (!phases.length) return null
+  const oldest = (created:number) => {
+    const seconds = Math.max(0,now-created)
+    return seconds < 60 ? '不足 1 分钟' : duration(seconds)
+  }
+  return <section className="panel">
+    <div className="panel-head"><h2>未完成作业时长</h2>
+      <small className="muted">从作业创建时算起，包含运行时间</small>
+    </div>
+    <div className="table-wrap"><table aria-label="未完成作业时长">
+      <thead><tr><th>阶段</th><th>作业数</th><th>不足 1 小时</th><th>1 至不足 24 小时</th><th>至少 24 小时</th><th>最长时长</th></tr></thead>
+      <tbody>{phases.map(phase=>{
+        const row = ages[phase]
+        return <tr key={phase}>
+          <td>{phase.startsWith('v4_') && 'v4 '}{labels[phase]}</td>
+          <td><b>{num(data.ci_queue[phase])}</b></td>
+          <td>{num(row.under_1h)}</td><td>{num(row.from_1h_to_24h)}</td>
+          <td>{row.at_least_24h ? <Badge tone="amber">{num(row.at_least_24h)}</Badge> : '0'}</td>
+          <td title={time(row.oldest_created_at)}>{oldest(row.oldest_created_at)}</td>
+        </tr>
+      })}</tbody>
+    </table></div>
+    {!!pending && <p className="padded muted">运行中的语句检查有 {num(pending)} 批仍在等待全部子任务确认派发。</p>}
+  </section>
 }
 export function Workers() {
-  const query = useQuery<Dispatch>('/api/v1/console/dispatch')
+  const query = useQuery<Dispatch>('/api/v1/console/dispatch?view=active')
   const d = query.data, queue = d?.ci_queue
   const all = d?.workers || []
   const active = all.filter(w=>w.online)
@@ -194,6 +226,7 @@ export function Workers() {
       }}/>
     </div>
     <small className="muted">排队数包含等待重试和已派发的作业。已派发表示 CI 收到作业后，控制平面仍在等待运行状态回传。</small>
+    <JobAges data={d}/>
     <section className="panel">
       <div className="panel-head"><h2>已注册节点</h2><div className="toolbar">
         <input aria-label="搜索节点" placeholder="搜索节点或能力" type="search" value={search} onChange={e=>setSearch(e.target.value)}/>

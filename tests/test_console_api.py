@@ -48,7 +48,7 @@ class ConsoleTests(unittest.TestCase):
     def test_all_reads_enforce_live_management_scopes(self):
         worker = self.store.issue_token("worker", ["submit", "worker", "priority_queue"])["token"]
         expired = self.store.issue_token("expired", ["admin"], ttl_seconds=-5)["token"]
-        for path in ("session", "overview", "overview?view=dashboard", "overview?view=progress",
+        for path in ("session", "overview", "overview?view=dashboard", "overview?view=progress", "dispatch?view=active",
                      "dispatch", "submissions", "audit", "jobs", "records?kind=bans", "services",
                      "/api/v1/routes?view=console", "/api/v1/tasks?view=console"):
             with self.subTest(path=path):
@@ -155,6 +155,53 @@ class ConsoleTests(unittest.TestCase):
                         "v4_retry": 1, "v4_dispatched": 0 if public else 1, "v4_running": 0,
                     })
                     self.assertNotIn("do not expose", json.dumps(data))
+
+    def test_active_dispatch_groups_creation_times_with_scoped_totals(self):
+        now = 1_800_123_456
+        self.seed(now)
+        with self.store._tx():
+            db = self.store._conn
+            db.execute("""INSERT INTO workers(worker_id, actor_id, capabilities_json, last_seen_at, meta_json)
+                          VALUES('node-a', 1, '["lean"]', ?, '{"do not expose": true}')""", (now - 180,))
+            db.execute("UPDATE jobs SET created_at=?", (now - 3600,))
+            db.execute("UPDATE jobs SET ci_v4_next_retry_at=? WHERE id='old'", (now + 1,))
+            db.execute("UPDATE jobs SET created_at=?,ci_v4_dispatched_at=? WHERE id='private'",
+                       (now - 86400, now))
+            db.executemany("""INSERT INTO jobs(id,kind,desk,target_id,payload_json,ci_backend,state,created_at)
+                              VALUES(?,'assembly','goldbach','a','{}',?,?,?)""", [
+                ("young", "v4", "queued", now - 3599),
+                ("day", "v4", "queued", now - 86400),
+                ("old-running", "v4", "running", now - 86399),
+                ("historic", "v4", "completed", 1),
+                ("legacy", "v3", "running", now - 90000),
+            ])
+            db.execute("""UPDATE jobs SET kind='check_statement',ci_v4_subresults_json='{}'
+                          WHERE id='old-running'""")
+        with patch("time.time", return_value=now):
+            for token in (self.member, self.admin, self.member):
+                expected = request(self.router, "dispatch", token)
+                with patch.object(self.store, "overview", side_effect=AssertionError("full overview")):
+                    live = request(self.router, "dispatch?view=active", token)
+                for key in ("ci_queue", "ci_v3_inflight", "ci_v4_inflight", "public_only"):
+                    self.assertEqual(live[key], expected[key])
+                self.assertEqual(live["jobs"], {"queued": 4 if token == self.member else 5, "running": 2})
+                ages = live["job_ages"]
+                self.assertEqual(ages["v4_ready"], {
+                    "oldest_created_at": now - 86400, "under_1h": 1, "from_1h_to_24h": 1, "at_least_24h": 1,
+                })
+                self.assertEqual("v4_dispatched" in ages, token == self.admin)
+                self.assertEqual(ages["v4_running"]["from_1h_to_24h"], 1)
+                self.assertEqual(ages["v3_running"]["at_least_24h"], 1)
+                self.assertEqual(live["pending_statement_batches"], 1)
+                self.assertEqual(live["workers"][0]["capabilities"], ["lean"])
+                self.assertTrue(live["workers"][0]["online"])
+                self.assertNotIn("do not expose", json.dumps(live))
+        with patch("time.time", return_value=now + 1):
+            live = request(self.router, "dispatch?view=active", self.member)
+            self.assertEqual(live["ci_queue"]["v4_retry"], 0)
+            self.assertFalse(live["workers"][0]["online"])
+            self.assertEqual(live["job_ages"]["v4_ready"]["under_1h"], 0)
+        request(self.router, "dispatch?view=unknown", self.member, 400)
 
     def test_scope_aware_counts_and_dense_trends(self):
         now = 1_800_123_456
@@ -541,6 +588,9 @@ class PostgresConsoleTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture)
         self.assertIn("v4_ready", dispatch["ci_queue"])
         self.assertIsInstance(dispatch["workers"], list)
         self.assertFalse(get("dispatch", "admin")["public_only"])
+        active = get("dispatch?view=active")
+        self.assertEqual(active["ci_queue"], dispatch["ci_queue"])
+        self.assertEqual(active["job_ages"], {})
         self.assertEqual(get("submissions?offset=1")["total"], 1)
         self.assertEqual(get("submissions?offset=1")["submissions"], [])
         self.assertEqual(get("jobs?id=" + created["job_id"])["total"], 1)

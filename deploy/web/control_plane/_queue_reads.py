@@ -47,6 +47,15 @@ _JOB_FIELDS = (
     "created_at", "started_at", "finished_at",
 )
 _LATEST_JOB = ("id", "state", "stage", "worker_id", "attempts")
+QUEUE_PHASES = ("v3_queued", "v3_running", "v4_ready", "v4_retry", "v4_dispatched", "v4_running")
+
+
+def queue_summary(counts: dict[str, int]) -> dict[str, Any]:
+    return {
+        "ci_queue": counts,
+        "ci_v3_inflight": counts["v3_queued"] + counts["v3_running"],
+        "ci_v4_inflight": counts["v4_ready"] + counts["v4_retry"] + counts["v4_dispatched"] + counts["v4_running"],
+    }
 
 
 def submission_row(db, submission_id: str, *, authenticated: bool):
@@ -134,7 +143,7 @@ def verified_proof_count(db) -> int:
 def overview_counts(db, *, public_only: bool, now: int) -> dict[str, Any]:
     task_filter = f"WHERE visibility='public' AND desk IN {_PUBLIC_DESKS}" if public_only else ""
     tasks = dict(db.execute(f"SELECT status, COUNT(*) FROM tasks {task_filter} GROUP BY status"))
-    queue = dict.fromkeys(("v3_queued", "v3_running", "v4_ready", "v4_retry", "v4_dispatched", "v4_running"), 0)
+    queue = dict.fromkeys(QUEUE_PHASES, 0)
     jobs, submissions = {}, {}
     for source, state, backend, n, sent, ready in _queue_counts(db, public_only=public_only, now=now):
         if source == "submission":
@@ -149,9 +158,7 @@ def overview_counts(db, *, public_only: bool, now: int) -> dict[str, Any]:
         SELECT COUNT(*), COUNT(CASE WHEN last_seen_at >= ? THEN 1 END) FROM workers
     """, (now - 180,)).fetchone()
     return {
-        "tasks": tasks, "submissions": submissions, "jobs": jobs, "ci_queue": queue,
-        "ci_v3_inflight": queue["v3_queued"] + queue["v3_running"],
-        "ci_v4_inflight": queue["v4_ready"] + queue["v4_retry"] + queue["v4_dispatched"] + queue["v4_running"],
+        "tasks": tasks, "submissions": submissions, "jobs": jobs, **queue_summary(queue),
         "verified_imports_count": verified_proof_count(db),
         "workers_online": online, "workers_total": workers,
     }
