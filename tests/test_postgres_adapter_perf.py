@@ -2,12 +2,33 @@
 
 from contextlib import closing
 from decimal import Decimal
+import gc
 import json
 import os
+import sqlite3
 from types import SimpleNamespace
 import unittest
 
 from deploy.web import core_postgres as core
+from deploy.web.desk.postgres_scope import model
+
+
+class ProjectionModelTests(unittest.TestCase):
+    def test_eviction_closes_only_after_the_last_validation_releases_its_model(self):
+        fields = (("verdicts", ("run_id", "attempt")),)
+        model.cache_clear()
+        self.addCleanup(model.cache_clear)
+        in_use = model("first", fields)
+        db = in_use.db
+        for i in range(model.cache_info().maxsize):
+            model(f"replacement-{i}", fields)
+        in_use.check("SELECT attempt FROM verdicts WHERE run_id=?", 1)
+        with self.assertRaises(sqlite3.OperationalError):
+            in_use.check("SELECT other FROM verdicts", 0)
+        del in_use
+        gc.collect()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
 
 
 def factory(names, types, encoding="utf-8"):

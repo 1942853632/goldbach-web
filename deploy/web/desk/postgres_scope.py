@@ -4,25 +4,37 @@ import re
 import sqlite3
 from threading import Lock
 from time import monotonic
+from weakref import finalize
 
 from .three_db import DeskConnection, _TABLES, _VIEWS, _physical
 
 
+class _ProjectionModel:
+    """Prepare SQL only. This database contains neither user data nor cross-desk tables."""
+
+    def __init__(self, fields):
+        self.lock = Lock()
+        self.db = sqlite3.connect(":memory:", check_same_thread=False)
+        # Eviction can race a validation still using the model. Close only
+        # when the cache and the last caller have both released it.
+        finalize(self, self.db.close)
+        for table, columns in fields:
+            self.db.execute(f'CREATE TABLE "{table}" (' + ",".join(f'"{c}"' for c in columns) + ")")
+        self.db.execute("PRAGMA query_only=ON")
+
+    def check(self, sql, nparams):
+        with self.lock:
+            self.db.execute("EXPLAIN " + sql, [None] * nparams).close()
+
+
 @lru_cache(maxsize=8)
 def model(schema, fields):
-    # Prepare SQL only. This schema contains neither user data nor cross-desk tables.
-    db = sqlite3.connect(":memory:", check_same_thread=False)
-    for table, columns in fields:
-        db.execute(f'CREATE TABLE "{table}" (' + ",".join(f'"{c}"' for c in columns) + ")")
-    db.execute("PRAGMA query_only=ON")
-    return db, Lock()
+    return _ProjectionModel(fields)
 
 
 @lru_cache(maxsize=1024)
 def validate_select(schema, fields, sql, nparams):
-    db, lock = model(schema, fields)
-    with lock:
-        db.execute("EXPLAIN " + sql, [None] * nparams).close()
+    model(schema, fields).check(sql, nparams)
 
 
 class PostgresDesk(DeskConnection):
