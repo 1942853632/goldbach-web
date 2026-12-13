@@ -23,6 +23,7 @@ type Metrics = {
   errors: {client: number; server: number; total: number}
   db: {sqlite_errors: number; postgres_pool?: Counts}
   cache?: Counts
+  gateway?: Counts
   analytics_v2?: {enabled: boolean; queued_now: number; committed: number; overflow: number; sink_dropped: number}
   rate_limit?: {mode: string; auth_failures: number; limited_total: number}
 }
@@ -127,6 +128,23 @@ function Bars({title, data, total, unit='次'}: {title:string; data:Counts; tota
   </section>
 }
 
+function GatewayStats({gateway:g}: {gateway:Counts}) {
+  return <section className="panel">
+    <div className="panel-head"><h2>网关连接</h2>
+      <small className="muted">按当前槽位的连接统计，过载拒绝发生在应用接收请求前</small>
+    </div>
+    <div className="table-wrap"><table aria-label="网关连接">
+      <thead><tr><th>忙碌线程</th><th>等待分派</th><th>已分派</th><th>平均等待</th><th>最长等待</th>
+        <th>等待超过 1 秒</th><th>过载拒绝</th><th>关闭时取消</th></tr></thead>
+      <tbody><tr><td>{num(g.busy)} / {num(g.workers)}</td><td>{num(g.pending)}</td><td>{num(g.started)}</td>
+        <td>{g.started ? num(g.wait_ms/g.started)+' ms' : '—'}</td><td>{g.started ? meanTime(g.max_wait_ms,1) : '—'}</td>
+        <td>{num(g.over_1s)}</td><td>{g.rejected ? <Badge tone="red">{num(g.rejected)}</Badge> : '0'}</td>
+        <td>{num(g.cancelled)}</td>
+      </tr></tbody>
+    </table></div>
+  </section>
+}
+
 function SnapshotTimes({cache: c}: {cache: Counts}) {
   if (c.snapshot_foreground_builds == null) return null
   const fg = c.snapshot_foreground_builds
@@ -193,6 +211,7 @@ export function Runtime({health}: {health: ReturnType<typeof useQuery<Health>>})
         <Bars title="响应时间分布" data={m.latency_ms.buckets} total={m.latency_ms.count}/></>}
     </div>
     {m?.latency_ms.by_route_group && <RouteTimes groups={m.latency_ms.by_route_group} errors={m.requests.errors_by_route_group}/>}
+    {m?.gateway && <GatewayStats gateway={m.gateway}/>}
     {cache && <SnapshotTimes cache={cache}/>}
     {m && <section className="panel padded"><Details title="完整进程指标" value={m}/></section>}
     <Tools/>
