@@ -294,9 +294,8 @@ def make_handler(app, *, published=False):
             if self.command != 'HEAD':
                 self.wfile.write(body)
 
-        def public_json(self, payload, **kw):
-            # Match the task listing size check used by the writable service.
-            return self.reply(200, json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode())
+        def public_json_body(self, body, **kw):
+            return self.reply(200, body)
 
         def public_conditional(self, body, content_type='application/json', encoding=None, **kw):
             return self.reply(200, body, content_type, encoding=encoding)

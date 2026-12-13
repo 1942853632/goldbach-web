@@ -1,4 +1,5 @@
 import gzip
+import io
 import json
 import sys
 import unittest
@@ -13,6 +14,41 @@ from web.handler_get import GetRoutesMixin, LEGACY_TASK_PAGE_MAX_BYTES, TASK_CLI
 
 
 class TaskListingTests(unittest.TestCase):
+    def test_preview_and_handoff_serve_the_same_task_bytes(self):
+        from ops.phase1_handoff import public_responses
+        from ops.serve_sqlite_3db import make_handler
+
+        app = MagicMock(ASSET_VERSIONS={})
+        for name in ("board_overview", "task_page", "catalogue_status", "counts", "rankings_page"):
+            getattr(app, name).return_value = {}
+        task = {"id": "L-example", "plain_statement": "证明"}
+        app.available_tasks_cached.side_effect = lambda *args, **kwargs: {
+            "problem": "goldbach", "available": 1, "tasks": [task],
+        }
+        local = make_handler(app, published=True)
+        handler = object.__new__(local)
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+        frozen = public_responses(app)
+        for path in ("/api/tasks", "/api/tasks?limit=3", "/api/tasks?view=compact"):
+            body, mime = frozen[path]
+            self.assertEqual(mime, "application/json")
+            self.assertEqual(json.loads(body)["tasks"][0]["id"], task["id"])
+            if "compact" not in path:
+                self.assertIn("证明".encode(), body)
+                self.assertEqual(json.loads(body)["cli_upgrade"], TASK_CLI_UPGRADE)
+            for method in ("GET", "HEAD"):
+                handler.send_header.reset_mock()
+                handler.send_response.reset_mock()
+                handler.command = method
+                handler.wfile = io.BytesIO()
+                handler._get_api_tasks(app.DESK, urlsplit(path))
+                handler.send_response.assert_called_with(200)
+                handler.send_header.assert_any_call("Content-Length", str(len(body)))
+                handler.send_header.assert_any_call("Cache-Control", "no-store")
+                self.assertEqual(handler.wfile.getvalue(), body if method == "GET" else b"")
+
     def test_legacy_response_reuses_utf8_bytes_at_exact_limit(self):
         task = {"id": "L-example", "plain_statement": "证明"}
         payload = {"problem": "goldbach", "available": 1, "tasks": [task]}

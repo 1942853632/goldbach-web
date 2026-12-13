@@ -107,6 +107,11 @@ def render_homepage(app, slug, lang, headers):
 
 
 class GetRoutesMixin:
+    def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
+        """Serialize once for live traffic, read-only previews and handoff captures."""
+        return self.public_json_body(json_bytes(payload), cache=cache,
+                                     catalogue=catalogue, reuse_encoding=reuse_encoding)
+
     def _get_admin_page(self):
         app = self.APP
         asset = app.ROOT / "admin" / "index.html"
