@@ -96,6 +96,27 @@ class TelemetryAndLoggingV2Tests(unittest.TestCase):
                 metrics_mod.read_body_chunk(handler, 1)
         self.assertEqual(handler._body_read_s, 1.25)
 
+    def test_short_post_bodies_preserve_route_errors_and_are_not_read_twice(self):
+        from web.handler_post import PostRoutesMixin
+        for route, args, status, timeout in (
+            ("track_post", (), 400, 10),
+            ("desk_post", (None, "/api/desk/submit", "goldbach"), 400, 10),
+            ("_post_verdict", (None,), 400, 10),
+            ("afdian_webhook", (), 200, 8),
+        ):
+            with self.subTest(route=route):
+                handler = SimpleNamespace(APP=SimpleNamespace(TRACK_BODY_LIMIT=10),
+                    headers={"Content-Length": "5"}, connection=Mock(), rfile=Mock(),
+                    reply=lambda code, body: (code, json.loads(body)), _body_read_s=0)
+                handler.rfile.read.return_value = b"{}"
+                actual, body = getattr(PostRoutesMixin, route)(handler, *args)
+                self.assertEqual(actual, status)
+                if route == "afdian_webhook":
+                    self.assertEqual(body["ec"], 400001)
+                handler.connection.settimeout.assert_called_once_with(timeout)
+                handler.rfile.read.assert_called_once_with(5)
+                self.assertTrue(handler._body_consumed)
+
     def test_http_errors_use_fixed_route_labels_even_without_latency(self):
         m = metrics_mod.Metrics()
         m.record("POST", "/api/desk/heartbeat?token=private", 429, 11)

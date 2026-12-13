@@ -503,9 +503,6 @@ class GetRoutesMixin:
             or int(query.get("limit", "24")) > 48
         ):
             return self.reply(400, b'{"error":"invalid board query"}')
-        status = 200
-        body = None
-        catalogue = False
         try:
             data = app.board_snapshot(desk)
             if path == "/api/overview":
@@ -514,10 +511,8 @@ class GetRoutesMixin:
                 payload = app.task_page(desk, data, query)
             else:
                 payload = app.catalogue_status(desk, data, query)
-                catalogue = True
         except sqlite3.Error:
-            status = 503
-            body = b'{"error":"board unavailable"}'
+            return self.reply(503, b'{"error":"board unavailable"}')
         except Exception as error:
             # Never let the logging path mask the original failure: the 500 must always be sent.
             try:
@@ -532,13 +527,12 @@ class GetRoutesMixin:
                 self.log_error("Board snapshot failed for %s: %r", path, error)
             except Exception:
                 pass
-            status = 500
-            body = b'{"error":"board_internal_error"}'
-        if status == 200:
-            if catalogue:
-                return self.public_json(payload, catalogue=True)
-            return self.public_json(payload)
-        return self.reply(status, body)
+            return self.reply(500, b'{"error":"board_internal_error"}')
+        # Keep response writes outside the snapshot error handling. A peer
+        # disconnect must not trigger a second response or a board alert.
+        if path == "/api/catalogue-status":
+            return self.public_json(payload, catalogue=True)
+        return self.public_json(payload)
 
     def render_asset(self, body, content_type):
         """Apply site-specific changes before compression and ETag validation."""

@@ -25,6 +25,15 @@ from .metrics import read_body_chunk
 from .analytics import browser_event, is_automated
 
 
+def _read_exact_body(handler, size):
+    """Read a size-checked payload once, marking EOF as consumed even on a short read."""
+    raw = read_body_chunk(handler, size) if size else b""
+    handler._body_consumed = True
+    if len(raw) != size:
+        raise ValueError("incomplete")
+    return raw
+
+
 class PostRoutesMixin:
     def analytics_post(self):
         collector = self.APP.ANALYTICS
@@ -75,11 +84,7 @@ class PostRoutesMixin:
                         break
                     remaining -= len(chunk)
                 return self.reply(413, b'{"error":"payload too large"}')
-            raw = read_body_chunk(self, size) if size else b""
-            self._body_consumed = True
-            if len(raw) != size:
-                raise ValueError()
-            body = json.loads(raw)
+            body = json.loads(_read_exact_body(self, size))
             if not isinstance(body, dict) or not isinstance(body.get("key"), str) or body["key"] not in app.TRACK_KEYS:
                 raise ValueError()
             target = body.get("target")
@@ -116,10 +121,7 @@ class PostRoutesMixin:
             if not 1 <= size <= limit:
                 return self.reply(413, b'{"error":"invalid request size"}')
             self.connection.settimeout(10)
-            raw = read_body_chunk(self, size)
-            self._body_consumed = True
-            if len(raw) != size:
-                raise ValueError()
+            raw = _read_exact_body(self, size)
             body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError()
@@ -330,10 +332,7 @@ class PostRoutesMixin:
             size = int(self.headers.get("Content-Length", "0"))
             if not 1 <= size <= 1024 * 1024:
                 return self.reply(413, b"{}")
-            body = read_body_chunk(self, size)
-            self._body_consumed = True
-            if len(body) != size:
-                raise ValueError()
+            body = _read_exact_body(self, size)
             signature = "sha256=" + hmac.new(app.SECRET, body, hashlib.sha256).hexdigest()
             supplied = self.headers.get("X-Goldbach-Signature", "").encode()
             if not hmac.compare_digest(signature.encode(), supplied):
@@ -481,11 +480,7 @@ class PostRoutesMixin:
             return self.reply(400, b'{"ec":400001,"em":"params incomplete"}')
         try:
             self.connection.settimeout(8)
-            raw = read_body_chunk(self, size)
-            self._body_consumed = True
-            if len(raw) != size:
-                raise ValueError("incomplete")
-            payload = json.loads(raw)
+            payload = json.loads(_read_exact_body(self, size))
             order = donations.verify_webhook(payload)
             with closing(connect_service(app.ZHIHU.db, timeout=30)) as db, db:
                 donations.store_orders(db, [order], source="webhook", confirmed=0)
