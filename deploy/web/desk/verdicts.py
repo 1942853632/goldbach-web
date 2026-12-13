@@ -32,6 +32,24 @@ from .protocol import (
 )
 
 
+# Keep the two expiry ranges disjoint. Both can use the partial indexes for
+# unfinished leases, including expired pool submissions that still await CI.
+_ACTIVE_ASSIGNMENTS = """
+    SELECT gap, CASE WHEN COUNT(run_id) > 0 THEN 'checking'
+                     WHEN COUNT(submitted_at) > 0 THEN 'submitted'
+                     ELSE 'working' END AS phase, COUNT(*) AS active
+    FROM (
+        SELECT gap, submitted_at, run_id FROM goldbach_leases
+        WHERE released_at IS NULL AND finished_at IS NULL AND expires_at > ?
+        UNION ALL
+        SELECT gap, submitted_at, run_id FROM goldbach_leases
+        WHERE released_at IS NULL AND finished_at IS NULL AND expires_at <= ?
+          AND reward_pool_id IS NOT NULL AND received_at IS NOT NULL
+    ) AS live_leases
+    GROUP BY gap
+"""
+
+
 class VerdictsMixin:
     @staticmethod
     def proved_gaps(conn):
@@ -103,8 +121,17 @@ class VerdictsMixin:
                 return True
         return False
 
+    def resolution_sets(self, conn, refs=None):
+        """Read both dependency sets in one transaction, reusing any scoped refutation query."""
+        if hasattr(conn, "resolution_ids"):
+            proved, refuted = conn.resolution_ids(refs)
+        else:
+            proved = self.proved_gaps(conn)
+            refuted = set(reductions.refutations(conn) if refs is None else refs)
+        return self.resolution_group(proved | refuted), refuted
+
     def resolved_gaps(self, conn):
-        return self.resolution_group(self.proved_gaps(conn) | reductions.refutations(conn).keys())
+        return self.resolution_sets(conn)[0]
 
     def settle(self, conn, gap, kind, now, *, external_state=None):
         settled_ids = set(self.resolution_group({gap}))
@@ -227,7 +254,8 @@ class VerdictsMixin:
                 or reductions.digest(reductions.catalogue(conn, self.gaps).get(gap, {}).get("statement", "")) != expected_hash
             ):
                 return error(409, "no_matching_submission")
-            if self.ban_status(lease["github_uid"], handle, now) is not None:
+            _, ban = self._lease_moderation(conn, lease["github_uid"], handle, now)
+            if ban is not None:
                 return error(409, "account_banned")
             if lease["run_id"] == run_id and lease["expires_at"] > now and lease["finished_at"] is None:
                 return 200, {"authorized": True}
@@ -441,6 +469,7 @@ class VerdictsMixin:
         return 200, {"published": True, "commit_sha": commit_sha}
 
     def record_check_failure(self, pr, head, run, now):
+        """Return whether this delivery finished a pending lease on this desk."""
         # Keep the run identity for late or repeated delivery. Only an author-authorized
         # new run may resume this exact registered submission.
         with self.transaction(write=True) as conn:
@@ -455,6 +484,7 @@ class VerdictsMixin:
                     "INSERT OR IGNORE INTO goldbach_check_failures VALUES (?, ?, ?, ?, ?, ?)",
                     (run, now, result["gap"], result["handle"], pr, head),
                 )
+            return result is not None
 
     def resolve_module(self, module):
         with self.transaction() as conn:
@@ -469,7 +499,7 @@ class VerdictsMixin:
                 return None
             return {"kind": row["kind"], "gap": reductions.target(gap, module)}
 
-    def research_gaps(self, conn, gap_id=None):
+    def research_gaps(self, conn, gap_id=None, *, external_state=None):
         query = "SELECT gap,certificate FROM assembled_proofs"
         params = ()
         if gap_id is None:
@@ -489,7 +519,8 @@ class VerdictsMixin:
         assemblies = dict(conn.execute(query, params))
         inactive = reductions.inactive_tasks(conn, self.gaps)
         _, superseded, dmetrics = self.dispatch_context(
-            conn, reductions.catalogue(conn, self.gaps) if gap_id is not None else gaps, refs
+            conn, reductions.catalogue(conn, self.gaps) if gap_id is not None else gaps, refs,
+            external_state=external_state,
         )
         cut_depths, _ = reductions.live_depths(conn)
         for key, gap in gaps.items():
@@ -594,14 +625,24 @@ class VerdictsMixin:
 
     @staticmethod
     def active_assignments(conn, now):
-        return dict(conn.execute("""
-            SELECT gap, CASE WHEN MAX(run_id IS NOT NULL) THEN 'checking'
-                             WHEN MAX(submitted_at IS NOT NULL) THEN 'submitted'
-                             ELSE 'working' END
-            FROM goldbach_leases
-            WHERE (expires_at > ? OR (reward_pool_id IS NOT NULL AND received_at IS NOT NULL))
-              AND released_at IS NULL AND finished_at IS NULL GROUP BY gap
-        """, (now,)))
+        return {gap: phase for gap, phase, _ in conn.execute(_ACTIVE_ASSIGNMENTS, (now, now))}
+
+    @staticmethod
+    def _assignment_summary(conn, now):
+        # Count sessions in the same snapshot, even when no leases are active.
+        rows = conn.execute(f"""
+            WITH assigned AS ({_ACTIVE_ASSIGNMENTS})
+            SELECT totals.sessions, a.gap, a.phase, a.active
+            FROM (SELECT COUNT(*) AS sessions FROM goldbach_leases) AS totals
+            LEFT JOIN assigned a ON 1=1
+        """, (now, now))
+        sessions = active = 0
+        assignments = {}
+        for sessions, gap, phase, count in rows:
+            if gap is not None:
+                assignments[gap] = phase
+                active += count
+        return sessions, active, assignments
 
     def progress_snapshot(self):
         with self.transaction() as conn:

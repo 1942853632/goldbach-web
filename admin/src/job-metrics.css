@@ -1,0 +1,23 @@
+.ci-metrics {display:grid;gap:14px;font-size:12px;overflow-wrap:anywhere}
+.ci-heading,.ci-counts {display:flex;align-items:center;flex-wrap:wrap;gap:5px 14px}
+.ci-heading {justify-content:space-between}
+.ci-heading strong {color:#ac2640;background:#fff0f1;border-radius:6px;padding:4px 8px}
+.ci-heading code {font-weight:500}
+.ci-metrics p {padding:8px 10px;background:#fff7e5;color:#81520a;border-radius:6px}
+.ci-progress {display:grid;align-items:center;grid-template-columns:92px minmax(0,1fr) 54px;gap:10px;font-size:13px}
+.ci-progress b {text-align:right;color:var(--accent)}
+.ci-progress progress,.ci-missing {width:100%;height:7px;border:none;border-radius:6px;overflow:hidden;
+  background:var(--tint);accent-color:var(--accent)}
+.ci-missing {height:0;border-top:1px dashed #b2b9cc}
+.ci-progress progress::-webkit-progress-bar {background:var(--tint)}
+.ci-progress progress::-webkit-progress-value {background:var(--accent);border-radius:6px}
+.ci-counts:not(:empty) {margin-top:5px;color:#525b74}
+.ci-metrics dl {display:grid;grid-template-columns:repeat(auto-fit,minmax(102px,1fr));gap:10px;
+  border-top:1px solid var(--line);padding-top:12px}
+.ci-metrics dt {color:var(--muted)}
+.ci-metrics dd {font-size:13px;font-weight:600;margin-top:3px}
+@media (max-width:640px) {
+  .job-details:has(.ci-metrics) > .fields {grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:12px;font-size:12px}
+  .ci-metrics {gap:12px}
+  .ci-metrics dl {grid-template-columns:repeat(2,minmax(0,1fr))}
+}

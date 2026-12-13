@@ -131,6 +131,32 @@ def seed(store):
                 VALUES(?,'verify',?,?,?,'{}',?,?,'v4',?,1,?,?,?)
             """, (f"job_{i:04d}", sid, desk, actor["id"], job_state, job_state,
                   "lean-node-01" if started else None, created, started, finished))
+        db.execute("UPDATE jobs SET result_json=? WHERE id='job_0005'", (json.dumps({
+            "verdict": "error", "error_code": "oom_killed",
+            "ci_v4_metrics": {
+                "failure_phase": "replaying", "peak_mem_mb": 3456.5, "peak_ram_mb": 3456.5,
+                "peak_swap_mb": 0, "observed_sandbox_cpu_usec": 18420000,
+                "compile_completion_ratio": 1, "compile_modules_done": 4, "compile_modules_total": 4,
+                "compile_bytes_done": 8192, "compile_bytes_total": 8192,
+                "compile_backoff_steps": 0, "compile_final_profile": "2j1t",
+                "replay_completion_ratio": 0.375, "replay_modules_done": 3, "replay_modules_total": 4,
+                "replay_bytes_done": 3072, "replay_bytes_total": 8192,
+                "replay_backoff_steps": 1, "replay_final_profile": "1j1t",
+            },
+        }),))
+        db.execute("UPDATE jobs SET result_json=? WHERE id='job_0004'", (json.dumps({
+            "verdict": "rejected", "ci_v4_metrics": {
+                "compile_completion_ratio": 0, "compile_modules_done": 0, "compile_modules_total": 4,
+                "replay_completion_ratio": None, "replay_modules_done": None, "replay_modules_total": 4,
+                "peak_ram_mb": 0, "peak_swap_mb": None, "observed_sandbox_cpu_usec": 0,
+            },
+        }),))
+        db.execute("""
+            INSERT INTO jobs(id,kind,target_id,desk,payload_json,state,stage,ci_backend,result_json,created_at,finished_at)
+            VALUES('job_batch','check_statement','job_batch','goldbach',?,'failed','failed','v4',?,?,?)
+        """, (json.dumps({"statements": ["a", "b"]}), json.dumps({
+            "verdict": "error", "ci_v4_metrics": {"failure_phase": "checking_statement", "peak_mem_mb": 135.25},
+        }), now - 120, now - 110))
     return tokens
 
 
@@ -139,6 +165,17 @@ def main(preview=False):
         app = load_site(Path(directory))
         try:
             tokens = seed(app.CONTROL_PLANE.store)
+            app.METRICS.record("POST", "/api/v1/ci-v4/events", 200, 62500, headers_ms=250, body_ms=500)
+            app.METRICS.record("POST", "/api/desk/claim", 200, 1600, headers_ms=450, body_ms=150)
+            app.METRICS.record("GET", "/api/tasks", 408, 1250)
+            for age, method, path, phase in [
+                (125, "POST", "/api/v1/ci-v4/events", "handler"),
+                (26, "POST", "/api/v1/ci-v4/events", "body"),
+                (1, "GET", "/api/tasks", "response"),
+            ]:
+                active = app.METRICS.begin_request(time.monotonic() - age)
+                active.parsed(method, path)
+                active.phase(phase)
             class FixtureHandler(app.Handler):
                 # Avoid cluttering the preview terminal with requests.
                 def log_message(self, fmt, *args):
@@ -146,6 +183,10 @@ def main(preview=False):
                         super().log_message(fmt, *args)
 
             with ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
+                # Production obtains these counters from the Unix socket gateway.
+                server.gateway_stats = lambda: dict(workers=64, max_queued=256, busy=7, pending=0, started=1000,
+                                                     uptime_seconds=100, busy_ms=1600000, pending_ms=3900, saturated_ms=2000,
+                                                     wait_ms=3900, max_wait_ms=1200, over_1s=1, rejected=2, cancelled=0)
                 thread = Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:

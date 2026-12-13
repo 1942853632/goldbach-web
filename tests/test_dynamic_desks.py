@@ -99,6 +99,40 @@ class DynamicDeskGovernanceTests(unittest.TestCase):
         self.router.handle_request(h, method)
         return h.status, h.json()
 
+    def test_desk_totals_keep_private_counts_out_of_public_lists(self):
+        with self.store._tx():
+            db = self.store._conn
+            db.executemany("INSERT INTO desks(slug,title_zh,title_en,visibility,created_at) VALUES(?, '', '', ?, 1)",
+                           [("a-public", "public"), ("a-empty", "reserve"), ("a-gone", "deleted")])
+            db.executemany("""
+                INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,status,visibility,
+                                  opened_at,created_at,updated_at)
+                VALUES(?,'a-public',?,?,'test','test',?,?,0,0,0)
+            """, [(f"test-{i}", f"Test{i}", f"file-{i}", state, visibility)
+                  for i, (state, visibility) in enumerate([
+                      ("open", "public"), ("proved", "public"), ("refuted", "public"),
+                      ("open", "reserve"), ("proved", "reserve"), ("open", "deleted"),
+                  ])])
+
+        def desks(token=""):
+            status, result = self._call("GET", "/api/v1/desks?include_hidden=1", token=token)
+            self.assertEqual(status, 200)
+            return {d["slug"]: d for d in result["desks"]}
+
+        for token in ("", self.submit_tok):
+            rows = desks(token)
+            self.assertNotIn("a-empty", rows)
+            self.assertNotIn("a-gone", rows)
+            public = rows["a-public"]
+            self.assertNotIn("reserve_tasks", public)
+            self.assertEqual((public["open_tasks"], public["proved_tasks"], public["total_tasks"]), (1, 1, 3))
+        for token in (self.publish_tok, self.admin_tok):
+            rows = desks(token)
+            self.assertEqual("a-gone" in rows, token == self.admin_tok)
+            keys = ("open_tasks", "proved_tasks", "reserve_tasks", "total_tasks")
+            self.assertEqual([rows["a-public"][k] for k in keys], [1, 1, 2, 6])
+            self.assertEqual([rows["a-empty"][k] for k in keys], [0, 0, 0, 0])
+
     def test_publish_token_can_dry_run_create_update_and_promote_dynamic_desk(self):
         # Submit-only token is rejected
         st, _ = self._call("POST", "/api/v1/desks", _sample_desk(), token=self.submit_tok)

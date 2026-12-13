@@ -1,4 +1,5 @@
 .op .panel-head, .panel.op .panel-head {flex-wrap:wrap; gap:12px}
+.op .segmented {flex-wrap:wrap; max-width:100%}
 .op .toolbar {min-width:0}
 .op input, .op select {min-width:0; max-width:100%}
 .op .fields, .op pre {margin:0}
@@ -24,10 +25,26 @@
 .op-bar .op-k2xx {background:#11ac90}
 .op-bar .op-k4xx {background:#f4a33d}
 .op-bar .op-k5xx {background:#dd5b6b}
+.op-bar .op-kv4_retry {background:#f4a33d}
+.op-bar .op-kv4_dispatched {background:#5093e8}
+.op-bar .op-kv4_running {background:#11ac90}
+.op-load {display:flex; align-items:center; gap:10px; font-variant-numeric:tabular-nums}
+.op-load div {width:70px; height:6px; border-radius:3px; background:var(--soft); overflow:hidden}
+.op-load i {display:block; height:100%; background:var(--accent)}
+.op-load.full i {background:#d97706}
+.op-stage-bar {display:flex; min-width:90px; height:8px; border-radius:4px; overflow:hidden}
+.op-dot {display:inline-block; width:8px; height:8px; margin-right:6px; border-radius:50%}
+.op .headers_ms {background:#68a6ee}
+.op .body_ms {background:#11ac90}
+.op .handler_ms {background:var(--accent)}
+.op-stages :is(th,td):first-child {position:sticky; left:0; box-shadow:1px 0 var(--line)}
+.op-stages td:first-child {background:white}
+.op-stage-note {margin:0; border-top:1px solid var(--line); padding:13px 18px; font-size:12px; line-height:1.6}
 @media(max-width:1060px) {
   .op-grid {grid-template-columns:minmax(0,1fr)}
 }
 @media(max-width:540px) {
+  .op .segmented button {padding-inline:7px}
   .op-bar {gap:6px; font-size:12px; grid-template-columns:84px 1fr minmax(32px,auto) 42px}
   .op .toolbar input {flex:1 1 100%; width:100%}
 }

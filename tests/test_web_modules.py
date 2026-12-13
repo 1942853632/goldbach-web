@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -756,7 +757,7 @@ class WebModulesTests(unittest.TestCase):
                     self.assertIn(cdn_logo, sp.coinitiator_lockup(db_path, "zh", ""))
                     self.assertIn('src="sponsors/logo/6-1.png"', sp.wall(db_path, "zh", ""))
                     # Independent staging submissions can have the same ID and revision.
-                    with sqlite3.connect(db_path) as db:
+                    with closing(sqlite3.connect(db_path)) as db, db:
                         db.execute("UPDATE sponsor_logos SET owner='local-user' WHERE id=3")
                     self.assertIn('src="sponsors/logo/3-0.png"', sp.wall(db_path, "zh", ""))
                     self.assertNotIn(cdn_logo, sp.coinitiator_lockup(db_path, "zh", ""))

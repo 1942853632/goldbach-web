@@ -2,6 +2,7 @@ import io
 import json
 import sqlite3
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -223,7 +224,7 @@ class HandlerSoftInvalidateTests(unittest.TestCase):
 
         return DummyHandler(payload)
 
-    def test_check_failed_soft_invalidates_every_desk(self):
+    def test_check_failed_visits_all_desks_and_invalidates_every_match(self):
         recorded = []
 
         class _Scope:
@@ -237,6 +238,7 @@ class HandlerSoftInvalidateTests(unittest.TestCase):
 
             def record_check_failure(self, pr, head, run, now):
                 self.failures = (pr, head, run, now)
+                return True
 
         scopes = {f"desk-{i}": _Scope(f"desk-{i}") for i in range(11)}
         app = SimpleNamespace(
@@ -256,6 +258,30 @@ class HandlerSoftInvalidateTests(unittest.TestCase):
             self.assertIs(soft, True)
         for scope in scopes.values():
             self.assertIsNotNone(scope.failures)
+
+    def test_check_failed_does_not_refresh_unrelated_desks_or_replayed_runs(self):
+        from desk import Desk
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        desks = {s: Desk(root / (s + ".sqlite3"), [], b"test", slug=s) for s in ("goldbach", "erdos")}
+        for i, desk in enumerate(desks.values()):
+            with desk.transaction(write=True) as conn:
+                conn.execute("""
+                    INSERT INTO goldbach_leases(token_hash,gap,statement_sha256,handle,ip_key,
+                        claimed_at,expires_at,absolute_expires_at,pr,head,run_id)
+                    VALUES ('t','g','sha','user','ip',1,2,3,1,?,?)
+                """, ("a" * 40, 7 + i))
+        recorded = []
+        app = SimpleNamespace(DESKS=desks, invalidate_desk_cache=lambda d, *, soft: recorded.append((d.slug, soft)))
+        gate = SimpleNamespace(signed=lambda signature, raw: True)
+        for run in (7, 7, 99, 8, 8):
+            handler = self._handler(app, {"pr": 1, "head_sha": "a" * 40, "run_id": run})
+            handler.desk_post(gate, "/api/desk/check-failed", "goldbach")
+            self.assertEqual(handler.response, (200, {"status": "stored"}))
+        self.assertEqual(recorded, [("goldbach", True), ("erdos", True)])
+        for desk in desks.values():
+            with desk.transaction() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM goldbach_check_failures").fetchone()[0], 1)
 
     def test_display_register_heartbeat_soft_invalidates(self):
         recorded = []

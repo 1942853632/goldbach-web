@@ -176,13 +176,17 @@ class MetricsEndpointTest(DeskServerTestCase):
         self.assertEqual(after["errors"]["client"] - before["errors"]["client"], 2)
         self.assertEqual(after["errors"]["total"] - before["errors"]["total"], 2)
 
-    def test_unsupported_method_is_counted_as_server_error(self):
+    def test_disallowed_put_and_unimplemented_verb_are_counted_separately(self):
         before = self.metrics()
-        self.assertEqual(self.raw("PUT", "/health")[0], 501)
+        self.assertEqual(self.raw("PUT", "/health")[0], 405)
+        self.assertEqual(self.raw("UNIMPLEMENTED", "/health")[0], 501)
         after = self.metrics()
+        self.assertEqual(after["requests"]["by_status"]["405"] - before["requests"]["by_status"].get("405", 0), 1)
         self.assertEqual(after["requests"]["by_status"]["501"] - before["requests"]["by_status"].get("501", 0), 1)
         self.assertEqual(after["requests"]["by_class"]["5xx"] - before["requests"]["by_class"]["5xx"], 1)
         self.assertEqual(after["requests"]["by_method"]["PUT"] - before["requests"]["by_method"]["PUT"], 1)
+        self.assertEqual(after["requests"]["by_method"]["OTHER"] - before["requests"]["by_method"]["OTHER"], 1)
+        self.assertEqual(after["errors"]["client"] - before["errors"]["client"], 1)
         self.assertEqual(after["errors"]["server"] - before["errors"]["server"], 1)
 
     def test_metrics_endpoint_excludes_itself(self):

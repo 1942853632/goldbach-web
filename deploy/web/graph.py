@@ -5,6 +5,7 @@ import datetime
 import json
 from pathlib import Path
 import sqlite3
+from threading import Lock
 
 from .dep_overlay import apply_dependency_overlay
 
@@ -252,6 +253,28 @@ def query_subgraph(db_path: Path, root_id: str, depth: int = 2, limit: int = 80,
     }
 
 
+class LiveGraphCache:
+    """One immutable graph per site generation, shared by summary and neighborhood reads."""
+
+    def __init__(self, baseline_imports=0):
+        self._baseline_imports = baseline_imports
+        self._lock = Lock()
+        self._key = self._index = None
+
+    def get(self, desks, generations):
+        if not desks:
+            return None
+        # Build only from the in-memory catalogue. Never hold this lock while
+        # reading SQL, consulting live overlays or writing to the client.
+        with self._lock:
+            view = dict(desks)
+            key = tuple((slug, d, len(d.gaps), generations.get(d, 0)) for slug, d in view.items())
+            if key != self._key:
+                self._index = build_live_graph_index(view, self._baseline_imports)
+                self._key = key
+            return self._index
+
+
 def build_live_graph_index(desks, verified_imports_count=0):
     """Build an in-memory Fact Graph index from live DESKS (static overlay + dynamic tasks + moved desks)."""
     nodes, edges, in_deg, out_deg, connected = _extract_graph_data(
@@ -281,6 +304,8 @@ def build_live_graph_index(desks, verified_imports_count=0):
 
     return {
         "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "rankings": {},
+        "ranking_lock": Lock(),
         "nodes": node_rows,
         "out_edges": out_edges,
         "in_edges": in_edges,
@@ -295,18 +320,27 @@ def build_live_graph_index(desks, verified_imports_count=0):
     }
 
 
+def _ranked_hubs(index, desk):
+    # Subgraphs never need a sort. Cache only real desks and the global order,
+    # and keep live claim counts out of these shared rows.
+    connected = index["connected_nodes"]
+    if desk:
+        connected = next((d["connected"] for d in index["desks"] if d["desk"] == desk), None)
+        if connected is None:
+            return (), 0
+    rankings = index["rankings"]
+    with index["ranking_lock"]:
+        if desk not in rankings:
+            nodes = index["nodes"].values()
+            rows = (r for r in nodes if r[1] == desk) if desk else nodes
+            rankings[desk] = sorted(rows, key=lambda r: (-r[9], -r[8], r[0]))
+        return rankings[desk], connected
+
+
 def query_live_graph_summary(index, desk=None, limit=20, live_overlay=None):
     """Query high-level Fact Graph statistics and top hubs from a live in-memory graph index."""
-    all_rows = index["nodes"].values()
-    if desk:
-        rows = [r for r in all_rows if r[1] == desk]
-        total = len(rows)
-        connected = sum(1 for r in rows if r[8] > 0 or r[9] > 0)
-    else:
-        rows = list(all_rows)
-        total = len(rows)
-        connected = index["connected_nodes"]
-    rows.sort(key=lambda r: (-r[9], -r[8], r[0]))
+    rows, connected = _ranked_hubs(index, desk or None)
+    total = len(rows)
     return {
         "schema": "fact-graph/v1",
         "desk": desk,
@@ -319,7 +353,7 @@ def query_live_graph_summary(index, desk=None, limit=20, live_overlay=None):
             "static_reduction_edges": index["static_reduction_edges"],
             "verified_imports_count": index["verified_imports_count"],
         },
-        "desks": index["desks"],
+        "desks": [row.copy() for row in index["desks"]],
         "hubs": [_row_to_node(r, live_overlay) for r in rows[:limit]],
     }
 

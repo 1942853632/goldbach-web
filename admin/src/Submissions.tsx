@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { ChevronRight, Search, RefreshCw, Ban, ArrowUpRight } from 'lucide-react'
 import { useConsole, useQuery } from './api'
+import { JobMetrics } from './JobMetrics'
 import { Badge, CopyButton, Details, Fields, Modal, num, Pager, State, time } from './ui'
 
 const states = {
@@ -16,26 +17,29 @@ interface Submission {
   job?: {id:string}; manifest?: unknown; files?: unknown; ci_log?:string; ci_log_truncated?:boolean; diagnostic?:string
 }
 type Result = {submissions: Submission[]; total:number; offset:number; limit:number}
+export type RecentSubmission = Pick<Submission, 'id'|'task_id'|'handle'|'state'|'created_at'>
 const api = '/api/v1/console/submissions'
 const duration = (ms:number) => ms ? ms<1000 ? ms+' ms' : (ms/1000).toFixed(1)+' s' : '—'
 function Status({state}: {state:string}) {
   const [title,tone] = states[state as keyof typeof states] || [state,'gray']
   return <Badge tone={tone}>{title}</Badge>
 }
-function Task({row, open}: {row:Submission; open:()=>void}) {
+function Task({row, open}: {row:Pick<Submission,'task_id'>; open:()=>void}) {
   return <button className="text-link task-ref" onClick={open} title={row.task_id}>{row.task_id}</button>
 }
 function Job({id}: {id:string}) {
   const job = useQuery('/api/v1/jobs/'+encodeURIComponent(id))
   const j = job.data
   if (!j) return <State {...job} retry={job.reload}/>
-  return <div className="stack">
+  return <div className="stack job-details">
     <div className="toolbar"><h2>CI 作业</h2><Status state={j.state}/><button className="ghost icon" onClick={job.reload} aria-label="刷新作业"><RefreshCw/></button></div>
     <Fields items={[
       ['作业 ID',<>{j.id}<CopyButton value={j.id}/></>],['任务类型',kinds[j.kind]||j.kind],
       ['调度后端',j.ci_backend], ['当前阶段',j.stage], ['执行节点',j.worker_id], ['尝试次数',j.attempts],
       ['开始时间',time(j.started_at)], ['结束时间',time(j.finished_at)],
     ]}/>
+    <JobMetrics value={j.result?.ci_v4_metrics}
+      batch={j.kind==='check_statement' && Array.isArray(j.payload?.statements) && j.payload.statements.length>1}/>
     {j.result && <Details title="作业结果" value={j.result}/>}
   </div>
 }
@@ -81,14 +85,16 @@ function SubmissionDetail({id, close}: {id:string; close:()=>void}) {
   </Modal>
 }
 
-export function Recent() {
-  const query = useQuery<Result>(api+'?limit=5')
+export function Recent({rows}: {rows?:RecentSubmission[]}) {
+  // During a rolling deployment an older server can still return the full overview.
+  const query = useQuery<Result>(rows ? null : api+'?limit=5')
+  const entries = rows ?? query.data?.submissions
   const [selection,setSelection] = useState('')
   return <section className="panel recent">
     <div className="panel-head"><h2>最近提交</h2><a className="more" href="#submissions">查看全部<ChevronRight/></a></div>
-    {!query.data?.submissions.length ? <State {...query} retry={query.reload} empty/> :
+    {!entries?.length ? <State {...query} retry={query.reload} empty/> :
       <div className="table-wrap"><table><thead><tr><th>任务 ID</th><th>提交者</th><th>状态</th><th>提交时间</th></tr></thead>
-        <tbody>{query.data.submissions.map(r=><tr key={r.id}><td><Task row={r} open={()=>setSelection(r.id)}/></td>
+        <tbody>{entries.map(r=><tr key={r.id}><td><Task row={r} open={()=>setSelection(r.id)}/></td>
           <td>{r.handle}</td><td><Status state={r.state}/></td><td className="muted">{time(r.created_at).slice(5,16)}</td></tr>)}</tbody></table></div>}
     {selection && <SubmissionDetail id={selection} close={()=>setSelection('')}/>}
   </section>

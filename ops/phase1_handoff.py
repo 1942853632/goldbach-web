@@ -77,8 +77,8 @@ def public_responses(app):
     class Capture(GetRoutesMixin):
         APP = app
 
-        def public_json(self, payload, **kwargs):
-            return json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()
+        def public_json_body(self, body, **kwargs):
+            return body
 
         def reply(self, *args, **kwargs):
             return None

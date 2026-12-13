@@ -2,14 +2,15 @@ import { useState, type ReactNode } from 'react'
 import { ArrowUpRight, Boxes, ChevronRight, CircleCheckBig, GitBranch, Flag, Layers, Send, Timer, type LucideIcon } from 'lucide-react'
 import { useConsole, useQuery } from './api'
 import { Badge, num, State, time } from './ui'
-import { Recent } from './Submissions'
+import { Recent, type RecentSubmission } from './Submissions'
 
 type Bucket = {ts:number; total:number; accepted:number}
 type Desk = {slug:string; title_zh:string; title_en:string; visibility:string; total:number; open:number; ready:number; proved:number; refuted:number; closed:number}
-type Summary = {
-  tasks: Record<string,number>; jobs: Record<string,number>; submissions: Record<string,number>
-  desks: Desk[]; trend: Bucket[]; generated_at: number; pending_flags:number; pending_routes:number
-  ci_dispatch_mode: string; ci_v4_inflight: number; ci_v3_inflight:number; workers_online:number
+type ProgressData = {
+  tasks: Record<string,number>; desks: Desk[]; generated_at: number; pending_flags:number; pending_routes:number
+}
+type Dashboard = ProgressData & {
+  jobs: Record<string,number>; submissions: Record<string,number>; trend: Bucket[]; recent?: RecentSubmission[]
 }
 const percent = (n:number, total:number) => total ? (100*n/total).toFixed(1)+'%' : '—'
 const ranges = {'24h':'24 小时', '7d':'7 天', '30d':'30 天'}
@@ -120,47 +121,50 @@ function Progress({desks}: {desks:Desk[]}) {
 export default function Overview({progress}: {progress:boolean}) {
   const [range, setRange] = useState<Period>('24h')
   const {isAdmin} = useConsole()
-  const query = useQuery<Summary>('/api/v1/console/overview?range='+range)
+  const query = useQuery<ProgressData | Dashboard>(progress
+    ? '/api/v1/console/overview?view=progress'
+    : '/api/v1/console/overview?view=dashboard&range='+range)
   const d = query.data
   if (!d) return <section className="panel"><State {...query} retry={query.reload}/></section>
+  const dashboard = !progress && 'trend' in d ? d : null
   const total = d.desks.reduce((s,t)=>s+t.total,0)
   const ready = d.desks.reduce((s,t)=>s+t.ready,0)
-  const accepted = d.trend.reduce((s,t)=>s+t.accepted,0)
-  const sent = d.trend.reduce((s,t)=>s+t.total,0)
+  const accepted = dashboard?.trend.reduce((s,t)=>s+t.accepted,0) ?? 0
+  const sent = dashboard?.trend.reduce((s,t)=>s+t.total,0) ?? 0
   const solved = d.tasks.proved+d.tasks.refuted
-  const queue = (d.jobs.queued||0)+(d.jobs.running||0)
+  const queue = (dashboard?.jobs.queued||0)+(dashboard?.jobs.running||0)
   return <div className="stack overview">
     <div className="stats">
       <Stat icon={Layers} label="研究任务" value={num(total)} foot={num(d.desks.length)+' 张研究桌 · '+num(ready)+' 项就绪'} href="tasks"/>
-      {progress ? <>
+      {!dashboard ? <>
         <Stat icon={CircleCheckBig} label="已解决" value={num(solved)} foot={'占全部任务的 '+percent(solved,total)} color={1}/>
         <Stat icon={Boxes} label="开放中" value={num(d.tasks.open)} foot={num(d.tasks.open-ready)+' 项等待依赖'} color={2} href="tasks?status=open"/>
         <Stat icon={Flag} label="待审核难题" value={num(d.pending_flags)} foot="进入难题审核" color={3} href="flags"/>
       </> : <>
         <Stat icon={Send} label="提交总量" value={num(sent)} foot={ranges[range]+'内 · '+(isAdmin?'全部提交':'公开提交')} color={2} href="submissions"/>
         <Stat icon={CircleCheckBig} label="提交通过率" value={percent(accepted,sent)} foot={ranges[range]+'内 · '+num(accepted)+' 项已通过'} color={1} href="submissions?state=accepted"/>
-        <Stat icon={Timer} label="CI 处理中" value={num(queue)} foot={num(d.jobs.running||0)+' 运行中 · '+num(d.jobs.queued||0)+' 排队中'} color={3} href="submissions?view=jobs&state=active"/>
+        <Stat icon={Timer} label="CI 处理中" value={num(queue)} foot={num(dashboard.jobs.running||0)+' 运行中 · '+num(dashboard.jobs.queued||0)+' 排队中'} color={3} href="submissions?view=jobs&state=active"/>
       </>}
     </div>
-    {progress ? <Progress desks={d.desks}/> : <>
+    {!dashboard ? <Progress desks={d.desks}/> : <>
       <div className="overview-row">
         <section className="panel chart-panel">
           <div className="panel-head"><h2>提交趋势</h2>
             <div className="segmented">{(Object.keys(ranges) as Period[]).map(k=>
               <button key={k} aria-pressed={k===range} onClick={()=>setRange(k)}>{ranges[k]}</button>)}</div></div>
-          <TrendChart data={d.trend} range={range}/>
+          <TrendChart data={dashboard.trend} range={range}/>
         </section>
         <Distribution tasks={d.tasks} total={total}/>
       </div>
       <div className="overview-row bottom-row">
-        <Recent/>
+        <Recent rows={dashboard.recent}/>
         <section className="panel shortcuts">
           <div className="panel-head"><h2>工作清单</h2><ArrowUpRight/></div>
           {([
             ['flags','待审核难题',d.pending_flags,Flag,3],
             ['routes?status=pending','待审批路线',d.pending_routes,GitBranch,0],
             ['tasks?status=open&ready_only=1','就绪任务',ready,Layers,2],
-            ['submissions?state=running','验证中提交',d.submissions.running || 0,Send,1],
+            ['submissions?state=running','验证中提交',dashboard.submissions.running || 0,Send,1],
           ] as const).map(([href,name,count,Icon,color])=>
             <a href={'#'+href} key={href}><span className={'stat-icon c'+color}><Icon/></span>{name}<b>{num(count)}</b><ChevronRight/></a>)}
         </section>

@@ -85,6 +85,37 @@ class PostgresPoolTests(unittest.TestCase):
     def connect(self, **options):
         return core.connect(self.path, pooled=True, **options)
 
+    def test_scope_binding_validates_desk_and_resets_search_path(self):
+        import psycopg
+        scope = "scope_" + self.schema.removeprefix("core_")
+        base_path = [self.schema, "pg_catalog"]
+        settings = "SELECT current_schemas(false), current_setting('goldbach.desk', true)"
+        with closing(self.connect(read_only=True)) as first:
+            pg = first.pg
+            alpha = PostgresDesk(first, "alpha", False)
+            self.assertEqual(pg.execute(settings).fetchone(), ([scope, *base_path], "alpha"))
+            self.assertEqual(alpha.execute("SELECT slug FROM verdicts").fetchone()[0], "alpha")
+        with closing(self.connect(read_only=True)) as second:
+            self.assertIs(pg, second.pg)
+            before = pg.execute(settings).fetchone()
+            self.assertEqual(before[0], base_path)
+            self.assertNotEqual(before[1], "alpha")
+            with self.assertRaisesRegex(ValueError, "Unknown desk"):
+                PostgresDesk(second, "missing", False)
+            with self.assertRaisesRegex(ValueError, "Invalid desk slug"):
+                PostgresDesk(second, "invalid!", False)
+            self.assertEqual(second.read_schema, self.schema)
+            self.assertEqual(pg.execute(settings).fetchone(), before)
+
+            # The projection is already cached, so binding a new desk takes one statement.
+            execute = psycopg.Cursor.execute
+            with patch.object(psycopg.Cursor, "execute", autospec=True, side_effect=execute) as calls:
+                beta = PostgresDesk(second, "beta", False)
+            calls.assert_called_once()
+            self.assertIs(alpha.model_fields, beta.model_fields)
+            self.assertEqual(pg.execute(settings).fetchone(), ([scope, *base_path], "beta"))
+            self.assertEqual(beta.execute("SELECT slug FROM verdicts").fetchone()[0], "beta")
+
     def test_desk_reuse_metadata_and_transaction_cleanup(self):
         import psycopg
         with closing(self.connect()) as first:

@@ -511,6 +511,16 @@ class SubmissionsMixin:
             gap = reductions.target(gap, "Conjectures.Cuts.Refute" + reductions.digest(gap_id)[:24])
         return 200, {"gap": gap, "kind": kind}
 
+    def _prefetch_external_for_gap(self, gap_id):
+        static_gap = self.gaps.get(gap_id) if isinstance(gap_id, str) else None
+        need_ext = (
+            isinstance(static_gap, dict)
+            and not static_gap.get("claims_closed")
+            and not static_gap.get("dynamic")
+            and static_gap.get("role") == "lemma"
+        )
+        return self.prefetch_external_state() if need_ext else None
+
     def submit_direct(self, body, authorization, auth, client_ip, now):
         identity = verify_contributor_pass(self.secret, auth, now)
         if not identity:
@@ -521,15 +531,7 @@ class SubmissionsMixin:
         if not token or not ip_key or "source_sha256" not in body or body.get("pr") is not None:
             return error(400, "invalid_submission")
         digest = self.token_hash(token[1])
-        req_gap = body.get("gap")
-        static_gap = self.gaps.get(req_gap) if isinstance(req_gap, str) else None
-        need_ext = (
-            isinstance(static_gap, dict)
-            and not static_gap.get("claims_closed")
-            and not static_gap.get("dynamic")
-            and static_gap.get("role") == "lemma"
-        )
-        external_state = self.prefetch_external_state() if need_ext else None
+        external_state = self._prefetch_external_for_gap(body.get("gap"))
         with self.transaction(write=True) as conn:
             existing = conn.execute("SELECT * FROM goldbach_leases WHERE token_hash=?", (digest,)).fetchone()
             if existing is None:
@@ -636,10 +638,10 @@ class SubmissionsMixin:
                     or not hmac.compare_digest(fleet, fleet_pass(self.secret, handle, int(match[1])))
                 ):
                     return error(401, "invalid_fleet_pass")
-                if github_uid is None:
-                    github_uid = self.lookup_uid(handle)
-
-            ban = self.ban_status(github_uid, handle, now)
+            github_uid, ban = self._lease_moderation(
+                conn, github_uid, handle, now,
+                fleet_lookup=auth is None and fleet is not None and github_uid is None,
+            )
             if ban is not None:
                 return 403, {
                     "error": "account_banned",

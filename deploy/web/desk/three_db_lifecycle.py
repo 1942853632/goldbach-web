@@ -12,6 +12,7 @@ from threading import BoundedSemaphore, Lock
 from weakref import WeakValueDictionary
 from uuid import uuid4
 
+from .display_reads import DisplayReads
 from .protocol import (HEARTBEAT_BONUS_POINTS, HEARTBEAT_BONUS_SECONDS, WORKBENCH_WINDOW,
                        canonical_handle, error, positive_id)
 
@@ -82,12 +83,12 @@ def _paths(directory):
     return paths
 
 
-def _connect(path, write=False):
+def _connect(path, write=False, *, spare_for=None):
     # The macOS system SQLite cannot always open a clean WAL database with
     # mode=ro before the first -shm exists. rw never creates a missing database.
     # Only working copies pass _paths. Readers still forbid every SQL write.
     from ..core_postgres import connect
-    pg = connect(path, read_only=not write, pooled=True)
+    pg = connect(path, read_only=not write, pooled=True, spare_for=spare_for)
     if pg is not None:
         return pg
     db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=10)
@@ -303,6 +304,7 @@ class Lifecycle:
             with self._db(path) as db:
                 self._workspace = self._identity(db)
         self._slots = _display_slots(self._workspace)
+        self._display_reads = DisplayReads()
 
     @staticmethod
     def _identity(db):
@@ -316,13 +318,16 @@ class Lifecycle:
         return row[0]
 
     @contextmanager
-    def _db(self, path, phase=None):
+    def _db(self, path, phase=None, *, spare_for=None):
         _paths(path.parent)
-        with closing(_connect(path, bool(phase))) as db:
+        with closing(_connect(path, bool(phase), spare_for=spare_for)) as db:
             if self._workspace is not None:
                 _require(self._identity(db) == self._workspace, "工作副本批次不匹配")
             with db:
-                db.execute("BEGIN IMMEDIATE" if phase else "BEGIN")
+                # A borrowed PostgreSQL reader must see the visibility check,
+                # reductions and their premises in the same committed snapshot.
+                begin = "BEGIN ISOLATION LEVEL REPEATABLE READ" if spare_for is not None else "BEGIN"
+                db.execute("BEGIN IMMEDIATE" if phase else begin)
                 yield db
                 if phase:
                     self._checkpoint(phase + ".before_commit")
@@ -456,7 +461,8 @@ class Lifecycle:
 
     def recover(self, *, now=None):
         with self._db(self.core_path) as db:
-            events = db.execute("SELECT event_id FROM core_outbox WHERE kind=? AND processed_at IS NULL ORDER BY seq",
+            # Sort only pending events, avoiding an ordered rowid scan of all SQLite history.
+            events = db.execute("SELECT event_id FROM core_outbox WHERE kind=? AND processed_at IS NULL ORDER BY +seq",
                                 (KIND,)).fetchall()
         return [self.process(row[0], now=now) for row in events]
 
@@ -464,6 +470,9 @@ class Lifecycle:
         return self._db(self.activity_path)
 
     def display_counts(self, desk, now, gap=None):
+        return self._display_reads.read(self._display_counts, desk, now, gap)
+
+    def _display_counts(self, desk, now, gaps):
         # A lease observed in the snapshot can outlive a successful proof by
         # up to one heartbeat window. Preserve that historical count until
         # expiry, without granting permission to renew or earn new points.
@@ -472,9 +481,9 @@ class Lifecycle:
                  WHERE (f.status='open' OR (f.task_rev=1 AND f.status IN ('proved','refuted')))
                    AND l.desk=? AND l.expires_at>?"""
         args = [desk, now]
-        if gap is not None:
-            sql += " AND l.gap=?"
-            args.append(gap)
+        if None not in gaps:
+            sql += " AND l.gap IN (" + ",".join("?" for _ in gaps) + ")"
+            args.extend(gaps)
         with self.activity_reader() as db:
             return {(g,s): n for g,s,n in db.execute(sql + " GROUP BY l.gap,l.statement_sha256",args)}
 

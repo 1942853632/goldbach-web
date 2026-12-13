@@ -10,18 +10,28 @@ from .three_db_guard import connect_service
 import time
 from urllib.parse import urlsplit
 
-try:
+if __package__ and __package__.startswith("deploy."):
+    from .. import donations, reductions
+    from ..zhihu_oauth import BASE as ZHIHU_PATH
+else:
     import donations
     import reductions
     from zhihu_oauth import BASE as ZHIHU_PATH
-except ImportError:
-    from .. import donations, reductions
-    from ..zhihu_oauth import BASE as ZHIHU_PATH
 
 from .desk.protocol import submission_files_digest, verify_contributor_pass, verify_upload_ticket
 from .desk.schema import ensure_verdicts_table
 from .logging_util import emit_event
+from .metrics import read_body_chunk
 from .analytics import browser_event, is_automated
+
+
+def _read_exact_body(handler, size):
+    """Read a size-checked payload once, marking EOF as consumed even on a short read."""
+    raw = read_body_chunk(handler, size) if size else b""
+    handler._body_consumed = True
+    if len(raw) != size:
+        raise ValueError("incomplete")
+    return raw
 
 
 class PostRoutesMixin:
@@ -43,7 +53,7 @@ class PostRoutesMixin:
             return self.reply(413, b'{}')
         try:
             self.connection.settimeout(2)
-            raw = self.rfile.read(size)
+            raw = read_body_chunk(self, size)
             if len(raw) != size:
                 return self.reply(400, b'{}')
             self._body_consumed = True
@@ -69,16 +79,12 @@ class PostRoutesMixin:
             if size > app.TRACK_BODY_LIMIT:
                 remaining = min(size, 262144)
                 while remaining > 0:
-                    chunk = self.rfile.read(min(remaining, 65536))
+                    chunk = read_body_chunk(self, min(remaining, 65536))
                     if not chunk:
                         break
                     remaining -= len(chunk)
                 return self.reply(413, b'{"error":"payload too large"}')
-            raw = self.rfile.read(size) if size else b""
-            self._body_consumed = True
-            if len(raw) != size:
-                raise ValueError()
-            body = json.loads(raw)
+            body = json.loads(_read_exact_body(self, size))
             if not isinstance(body, dict) or not isinstance(body.get("key"), str) or body["key"] not in app.TRACK_KEYS:
                 raise ValueError()
             target = body.get("target")
@@ -115,10 +121,7 @@ class PostRoutesMixin:
             if not 1 <= size <= limit:
                 return self.reply(413, b'{"error":"invalid request size"}')
             self.connection.settimeout(10)
-            raw = self.rfile.read(size)
-            self._body_consumed = True
-            if len(raw) != size:
-                raise ValueError()
+            raw = _read_exact_body(self, size)
             body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError()
@@ -146,8 +149,9 @@ class PostRoutesMixin:
                 scope = app.gap_desk(body["parent"])
                 if not scope:
                     raise ValueError()
+                external_state = scope.prefetch_external_state() if hasattr(scope, "prefetch_external_state") else None
                 with scope.transaction(write=True) as conn:
-                    stored = reductions.complete(conn, scope, body)
+                    stored = reductions.complete(conn, scope, body, external_state=external_state)
                 if stored:
                     app.invalidate_desk_cache(scope, verdicts=True)
                 status, result = (200, {"status": "stored"}) if stored else (409, {"error": "stale_plan"})
@@ -164,9 +168,10 @@ class PostRoutesMixin:
                     or not re.fullmatch(r"[a-f0-9]{40}", head)
                 ):
                     raise ValueError()
+                now = int(time.time())
                 for scope in app.DESKS.values():
-                    scope.record_check_failure(pr, head, run, int(time.time()))
-                    app.invalidate_desk_cache(scope, soft=True)
+                    if scope.record_check_failure(pr, head, run, now):
+                        app.invalidate_desk_cache(scope, soft=True)
                 status, result = 200, {"status": "stored"}
             elif path in ("/api/desk/auth-device-start", "/api/desk/auth-device-poll"):
                 status, result = self.github_device_post(desk, path, body)
@@ -328,10 +333,7 @@ class PostRoutesMixin:
             size = int(self.headers.get("Content-Length", "0"))
             if not 1 <= size <= 1024 * 1024:
                 return self.reply(413, b"{}")
-            body = self.rfile.read(size)
-            self._body_consumed = True
-            if len(body) != size:
-                raise ValueError()
+            body = _read_exact_body(self, size)
             signature = "sha256=" + hmac.new(app.SECRET, body, hashlib.sha256).hexdigest()
             supplied = self.headers.get("X-Goldbach-Signature", "").encode()
             if not hmac.compare_digest(signature.encode(), supplied):
@@ -479,11 +481,7 @@ class PostRoutesMixin:
             return self.reply(400, b'{"ec":400001,"em":"params incomplete"}')
         try:
             self.connection.settimeout(8)
-            raw = self.rfile.read(size)
-            self._body_consumed = True
-            if len(raw) != size:
-                raise ValueError("incomplete")
-            payload = json.loads(raw)
+            payload = json.loads(_read_exact_body(self, size))
             order = donations.verify_webhook(payload)
             with closing(connect_service(app.ZHIHU.db, timeout=30)) as db, db:
                 donations.store_orders(db, [order], source="webhook", confirmed=0)

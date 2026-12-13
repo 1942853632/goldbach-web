@@ -5,6 +5,10 @@ from threading import Condition, Thread
 from time import monotonic
 
 
+class NoSpareSession(Exception):
+    """A short read must use its original connection instead of waiting for a slot."""
+
+
 @dataclass
 class Session:
     key: tuple
@@ -47,9 +51,12 @@ class SessionPool:
                     oldest.pg.close()
             self._reaper = None
 
-    def checkout(self, key, create, check):
+    def checkout(self, key, create, check, *, spare_only=False):
         start = monotonic()
         with self._condition:
+            # Keep one slot for ordinary work. Test and reserve under the same lock.
+            if spare_only and not self._closed and self._busy + 1 >= self.size:
+                raise NoSpareSession
             if not self._condition.wait_for(lambda: self._closed or self._busy < self.size, self.wait):
                 self._stats["timeouts"] += 1
                 raise sqlite3.OperationalError("PostgreSQL pool checkout timed out")
