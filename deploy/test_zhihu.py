@@ -198,7 +198,7 @@ class ZhihuLinkTests(unittest.TestCase):
         def decide(action):
             return self.request("POST", path + "/review", {**self.review_form(admin, ident), "decision": action}, admin)[0]
         def retry():
-            with sqlite3.connect(self.app.db) as db:
+            with closing(sqlite3.connect(self.app.db)) as db, db:
                 db.execute("UPDATE logo_publications SET retry_at=0")
 
         self.assertEqual(decide("approved"), 303)
