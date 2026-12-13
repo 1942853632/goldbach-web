@@ -408,16 +408,7 @@ class GetRoutesMixin:
             offset=int(offset_param[0]),
             limit=limit,
         )
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
-        compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
-        if compress:
-            body = gzip.compress(body, compresslevel=3)
-        return self.public_conditional(
-            body,
-            encoding="gzip" if compress else None,
-            cache="public, max-age=60",
-            vary=True,
-        )
+        return self.public_json(payload, cache="public, max-age=60")
 
     def _get_api_rankings(self, desk, url):
         app = self.APP

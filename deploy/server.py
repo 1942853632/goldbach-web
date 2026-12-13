@@ -720,6 +720,7 @@ class Handler(
         # Keep ETag revalidation without allowing a cached public page to outlive a hide.
         if THREE_DB_DIR and self.path.partition("?")[0].rsplit("/", 1)[-1] in {
             "overview", "task", "tasks", "task-page", "task-search", "catalogue-status", "record-manifest",
+            "models", "rankings",
         }:
             cache = "public, no-cache"
         compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))

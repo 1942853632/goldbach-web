@@ -267,6 +267,30 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
                              [(self.tid, 1)])
             self.assertEqual(db.execute("SELECT id,origin FROM tasks WHERE desk='erdos'").fetchall(), [(self.tid, "seed")])
 
+    def test_models_and_rankings_revalidate_encoded_bytes_and_hidden_desks(self):
+        visibility = "/api/v1/desks/erdos/visibility"
+        self.call(visibility, method="POST", scope="admin", visibility="public")
+        validators = {}
+        for endpoint in ("models?limit=5", "rankings?mode=models"):
+            url = "/problems/erdos/api/" + endpoint
+            plain = self.call(url)
+            headers = {"Accept-Encoding": "gzip"}
+            status, response, body = self._req("GET", url, headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(response["Cache-Control"], "public, no-cache")
+            self.assertEqual(response["Vary"], "Accept-Encoding")
+            self.assertEqual(response["Content-Encoding"], "gzip")
+            self.assertEqual(body, gzip.compress(plain, compresslevel=3, mtime=0))
+            self.assertEqual(response["ETag"], '"' + hashlib.sha256(body).hexdigest() + '"')
+            headers["If-None-Match"] = response["ETag"]
+            validators[url] = headers
+            for method in ("GET", "HEAD"):
+                self.assertEqual(self._req(method, url, headers=headers)[0], 304)
+        self.call(visibility, method="POST", scope="admin", visibility="reserve")
+        for url, headers in validators.items():
+            for method in ("GET", "HEAD"):
+                self.assertEqual(self._req(method, url, headers=headers)[0], 404)
+
     def test_prepare_and_detail_require_the_same_permissions(self):
         for scope in (None, "submit", "publish", "admin"):
             expected = 200 if scope in ("publish", "admin") else 404
