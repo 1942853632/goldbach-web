@@ -468,6 +468,7 @@ class VerdictsMixin:
         return 200, {"published": True, "commit_sha": commit_sha}
 
     def record_check_failure(self, pr, head, run, now):
+        """Return whether this delivery finished a pending lease on this desk."""
         # Keep the run identity for late or repeated delivery. Only an author-authorized
         # new run may resume this exact registered submission.
         with self.transaction(write=True) as conn:
@@ -482,6 +483,7 @@ class VerdictsMixin:
                     "INSERT OR IGNORE INTO goldbach_check_failures VALUES (?, ?, ?, ?, ?, ?)",
                     (run, now, result["gap"], result["handle"], pr, head),
                 )
+            return result is not None
 
     def resolve_module(self, module):
         with self.transaction() as conn:

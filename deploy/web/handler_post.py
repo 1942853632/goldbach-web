@@ -164,9 +164,10 @@ class PostRoutesMixin:
                     or not re.fullmatch(r"[a-f0-9]{40}", head)
                 ):
                     raise ValueError()
+                now = int(time.time())
                 for scope in app.DESKS.values():
-                    scope.record_check_failure(pr, head, run, int(time.time()))
-                    app.invalidate_desk_cache(scope, soft=True)
+                    if scope.record_check_failure(pr, head, run, now):
+                        app.invalidate_desk_cache(scope, soft=True)
                 status, result = 200, {"status": "stored"}
             elif path in ("/api/desk/auth-device-start", "/api/desk/auth-device-poll"):
                 status, result = self.github_device_post(desk, path, body)
