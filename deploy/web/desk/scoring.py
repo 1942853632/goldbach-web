@@ -9,7 +9,6 @@
 - `claim_summary_for()`、`additional_proofs_for()`、`public_status()`：生成主站概览、共享平分排行榜、活跃动态与单题认领/待核验统计。
 """
 
-from collections import Counter
 from contextlib import nullcontext
 import time
 
@@ -39,91 +38,98 @@ class ScoringMixin:
         base = max(1, int((self.gaps.get(target) or {}).get("points_base") or 1))
         return base + max(0, now - opened_at) // 180
 
+    # Approval order is unique within each target. Reuse its position when
+    # choosing each actor's earliest eligible proof, including handle aliases.
     _QUALIFIED_ACCEPTANCES_CTE = """
-            WITH accepted_raw AS (
-                SELECT COALESCE(target, goldbach_leases.gap) AS target_key,
-                       gap, handle, github_uid, model, harness, pr, head,
-                       submitted_at, received_at, finished_at,
-                       COALESCE(kernel_verified_at, finished_at) AS approved_at,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY COALESCE(target, goldbach_leases.gap)
-                           ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
-                       ) AS position,
-                       FIRST_VALUE(COALESCE(kernel_verified_at, finished_at)) OVER (
-                           PARTITION BY COALESCE(target, goldbach_leases.gap)
-                           ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
-                       ) AS first_approved_at,
-                       FIRST_VALUE(COALESCE(points, 1)) OVER (
-                           PARTITION BY COALESCE(target, goldbach_leases.gap)
-                           ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
-                       ) AS locked_points
-                FROM goldbach_leases LEFT JOIN goldbach_resolution_targets USING (gap)
-                WHERE reward_pool_id IS NULL AND kind != 'cut' AND verdict = 'ACCEPTED'
-                  AND run_id IS NOT NULL AND finished_at <= ?
-            ),
-            qualified AS (
-                SELECT target_key, gap, handle, model, harness, pr, head, finished_at,
-                       CASE WHEN position = 1 THEN locked_points
-                            ELSE MAX(1, CAST(locked_points AS INTEGER) / 2) END AS points,
-                       position,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY target_key,
-                                        CASE WHEN github_uid IS NOT NULL AND github_uid > 0
-                                             THEN 'u:' || CAST(github_uid AS TEXT)
-                                             ELSE 'h:' || lower(handle) END
-                           ORDER BY approved_at, finished_at, position
-                       ) AS actor_pos
-                FROM accepted_raw
-                WHERE position = 1
-                   OR (
-                       COALESCE(submitted_at, received_at) IS NOT NULL
-                       AND COALESCE(submitted_at, received_at) <= first_approved_at
-                   )
+        WITH accepted_raw AS (
+            SELECT COALESCE(target, l.gap) AS target_key,
+                   gap, handle, github_uid, model, harness, pr, head, finished_at,
+                   COALESCE(submitted_at, received_at) AS submitted,
+                   ROW_NUMBER() OVER approval AS position,
+                   FIRST_VALUE(COALESCE(kernel_verified_at, finished_at)) OVER approval AS first_approved_at,
+                   FIRST_VALUE(COALESCE(points, 1)) OVER approval AS locked_points
+            FROM goldbach_leases l LEFT JOIN goldbach_resolution_targets USING (gap)
+            WHERE reward_pool_id IS NULL AND kind != 'cut' AND verdict = 'ACCEPTED'
+              AND run_id IS NOT NULL AND finished_at <= ?
+            WINDOW approval AS (
+                PARTITION BY COALESCE(target, l.gap)
+                ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
             )
+        ), qualified AS (
+            SELECT target_key, gap, handle, model, harness, pr, head, finished_at,
+                   CASE WHEN position=1 THEN locked_points
+                        ELSE MAX(1, CAST(locked_points AS INTEGER) / 2) END AS points,
+                   position,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY target_key, CASE WHEN github_uid > 0
+                           THEN 'u:' || CAST(github_uid AS TEXT) ELSE 'h:' || lower(handle) END
+                       ORDER BY position
+                   ) AS actor_pos
+            FROM accepted_raw
+            WHERE position=1 OR submitted <= first_approved_at
+        )
+    """
+
+    _CREDITED_CTE = _QUALIFIED_ACCEPTANCES_CTE + f"""
+        , credited AS (
+            SELECT model, harness, points, pr, head, 1 AS accepted, 0 AS cuts,
+                   NULL AS pool, target_key, handle, finished_at
+            FROM qualified WHERE actor_pos=1
+            UNION ALL
+            SELECT model, harness, credit, pr, head, 1, 0, reward_pool_id, NULL, handle, credited_at
+            FROM posted_reward_shares WHERE credited_at <= ?
+            UNION ALL
+            SELECT l.model, l.harness, {reductions.CREDIT_POINTS}, l.pr, l.head,
+                   0, 1, NULL, NULL, l.handle, l.finished_at
+            {reductions.AWARDED_CUTS} AND l.finished_at <= ?
+        ), agents AS (
+            SELECT model, harness, points,
+                   CASE WHEN harness='other' THEN pr END AS pr,
+                   CASE WHEN harness='other' THEN head END AS head,
+                   accepted, cuts, pool, target_key
+            FROM credited WHERE model != 'unknown' OR harness != 'unknown'
+        )
     """
 
     @classmethod
     def agent_rankings(cls, conn, now):
-        historical_harnesses = cls._DESK_MOD.HISTORICAL_HARNESSES
-        # First acceptance earns 100% of the locked score; any other distinct contributor who
-        # submitted before the first approval earns a flat 50% (floor 1), plus adopted cuts.
-        winners = conn.execute(f"""
-            {cls._QUALIFIED_ACCEPTANCES_CTE}
-            , contributions AS (
-                SELECT model, harness, points, pr, head, 1 AS accepted, 0 AS cut, NULL AS pool, target_key
-                FROM qualified WHERE actor_pos = 1
-                UNION ALL
-                SELECT model, harness, credit, pr, head, 1, 0, reward_pool_id, NULL FROM posted_reward_shares WHERE credited_at<=?
-                UNION ALL
-                SELECT l.model, l.harness, {reductions.CREDIT_POINTS}, l.pr, l.head, 0, 1, NULL, NULL
-                {reductions.AWARDED_CUTS} AND l.finished_at <= ?
-            )
-            SELECT * FROM contributions WHERE model != 'unknown' OR harness != 'unknown'
-        """, (now, now, now)).fetchall()
+        rows = conn.execute(cls._CREDITED_CTE + "SELECT * FROM agents", (now, now, now))
+        return cls._agent_totals(rows)
 
-        def ranking(column):
-            counts, scores, cuts = Counter(), Counter(), Counter()
-            for row in winners:
-                if row[column] != "unknown":
-                    name = row[column]
-                    if column == 0:
-                        name = model_ranking_name(name)
-                    elif name == "other":
-                        name = historical_harnesses.get((row["pr"], row["head"]), name)
-                    counts[name] += row["accepted"]
-                    scores[name] += row["points"]
-                    cuts[name] += row["cut"]
-            return [
-                {
-                    "name": name,
-                    "accepted": counts[name],
-                    "points": scores[name],
-                    **({"cuts": cuts[name]} if cuts[name] else {}),
-                }
-                for name in sorted(scores, key=lambda name: (-scores[name], -counts[name], name))
-            ]
+    @classmethod
+    def _agent_totals(cls, winners):
+        historical = cls._DESK_MOD.HISTORICAL_HARNESSES
+        by_model, by_tool, labels = {}, {}, {}
+        targets, pools = set(), set()
 
-        models = ranking(0)
+        def add(table, name, accepted, points, cuts):
+            entry = table.get(name)
+            if entry is None:
+                entry = table[name] = {"name": name, "accepted": 0, "points": 0}
+            entry["accepted"] += accepted
+            entry["points"] += points
+            if cuts:
+                entry["cuts"] = entry.get("cuts", 0) + cuts
+
+        def ordered(table):
+            return sorted(table.values(), key=lambda row: (-row["points"], -row["accepted"], row["name"]))
+
+        for model, tool, points, pr, head, accepted, cuts, pool, target in winners:
+            if model != "unknown":
+                if model not in labels:
+                    labels[model] = model_ranking_name(model)
+                add(by_model, labels[model], accepted, points, cuts)
+            if tool != "unknown":
+                if tool == "other":
+                    tool = historical.get((pr, head), tool)
+                add(by_tool, tool, accepted, points, cuts)
+            if pool is not None:
+                pools.add(pool)
+            elif accepted:
+                targets.add(target)
+
+        models = ordered(by_model)
         providers = {}
         for model in models:
             name = model_provider(model["name"])
@@ -145,18 +151,16 @@ class ScoringMixin:
             if model.get("cuts"):
                 entry["cuts"] = entry.get("cuts", 0) + model["cuts"]
             entry["models"].append(model)
-        harnesses = ranking(1)
+        harnesses = ordered(by_tool)
         for harness in harnesses:
             h_icon = harness_brand_icon(harness["name"])
             if h_icon is not None:
                 harness["icon"] = h_icon
-        proofs = len({row["target_key"] for row in winners if row["pool"] is None and row["accepted"]})
-        proofs += len({row["pool"] for row in winners if row["pool"] is not None})
         return {
             "models": models,
             "harnesses": harnesses,
-            "proofs": proofs,
-            "providers": sorted(providers.values(), key=lambda row: (-row["points"], -row["accepted"], row["name"])),
+            "proofs": len(targets) + len(pools),
+            "providers": ordered(providers),
         }
 
     def claim_summary_for(self, conn, gap_id, now):
@@ -325,62 +329,63 @@ class ScoringMixin:
         """, (now,))
         return [{key: value for key, value in dict(row).items() if value is not None} for row in rows]
 
+    @classmethod
+    def _ranking_inputs(cls, conn, now):
+        # Use one snapshot of credited proofs, shares and cuts for both
+        # rankings. Point adjustments and reverified proofs are actor-only.
+        rows = conn.execute(f"""
+            {cls._CREDITED_CTE}
+            , contributions AS (
+                SELECT handle, finished_at, points, accepted AS proof, cuts AS cut FROM credited
+                UNION ALL
+                SELECT handle, effective_at, points, 0, 0 FROM point_adjustments WHERE effective_at <= ?
+                UNION ALL
+                SELECT handle, original_submitted_at, 0, 1, 0 FROM additional_proofs
+                WHERE counts_as_proof=1 AND reverified_at <= ? AND original_submitted_at <= ?
+            ), dated AS (
+                SELECT *, CASE WHEN finished_at >= ? THEN 1 ELSE 0 END AS recent FROM contributions
+            ), leaders AS (
+                SELECT handle, SUM(proof) AS accepted, SUM(cut) AS cuts, SUM(points) AS points,
+                       SUM(recent * points) AS hour_points, MAX(finished_at) AS latest_accepted_at,
+                       SUM(recent * proof) AS hour_accepted, SUM(recent * cut) AS hour_cuts,
+                       MAX(CASE WHEN recent=1 THEN finished_at END) AS hour_latest
+                FROM dated GROUP BY handle
+                HAVING SUM(points) > 0 OR SUM(proof) > 0 OR SUM(cut) > 0
+            ), extras AS (
+                SELECT COUNT(*) - COUNT(DISTINCT target_key) - COUNT(DISTINCT pool) AS extra
+                FROM credited WHERE accepted=1
+            ), ranked AS (
+                SELECT leaders.*, extras.extra FROM extras LEFT JOIN leaders ON 1=1
+                ORDER BY points DESC, accepted DESC, latest_accepted_at DESC, handle
+            )
+            SELECT agents.*, NULL AS handle, NULL AS hour_points, NULL AS latest_accepted_at,
+                   NULL AS hour_accepted, NULL AS hour_cuts, NULL AS hour_latest, NULL AS extra
+            FROM agents
+            UNION ALL
+            SELECT NULL, NULL, points, NULL, NULL, accepted, cuts, NULL, NULL, handle, hour_points,
+                   latest_accepted_at, hour_accepted, hour_cuts, hour_latest, extra
+            FROM ranked
+        """, (now, now, now, now, now, now, now - 3600))
+        # Only agent rows have a NULL extra. Keep their nine fields in
+        # contribution order, since regrouping fractional shares by handle
+        # can change the last bit of model and harness scores.
+        leaders, winners = [], []
+        extra = 0
+        for row in rows:
+            if row["extra"] is None:
+                winners.append(row[:9])
+            else:
+                extra = row["extra"]
+                if row["handle"] is not None:
+                    leaders.append(row)
+        return leaders, extra, cls._agent_totals(winners)
+
     def public_status(self):
         now = int(time.time())
         with self.transaction() as conn:
             sessions, active, assignments = self._assignment_summary(conn, now)
             activities = self._recent_activities(conn, now)
-            # The same qualified windows feed both the leaderboard and the
-            # duplicate-proof count. The aggregate always returns one row,
-            # even for an empty desk, so no second full window scan is needed.
-            first_acceptances = []
-            concurrent_extra = 0
-            for row in conn.execute(f"""
-                    {self._QUALIFIED_ACCEPTANCES_CTE}
-                    , contributions AS (
-                        SELECT handle, finished_at, points, 1 AS proof, 0 AS cut
-                        FROM qualified WHERE actor_pos = 1
-                        UNION ALL
-                        SELECT handle, credited_at, credit, 1, 0 FROM posted_reward_shares WHERE credited_at<=?
-                        UNION ALL
-                        SELECT l.handle, l.finished_at, {reductions.CREDIT_POINTS}, 0, 1
-                        {reductions.AWARDED_CUTS} AND l.finished_at <= ?
-                        UNION ALL
-                        SELECT handle, effective_at, points, 0 AS proof, 0 AS cut
-                        FROM point_adjustments WHERE effective_at <= ?
-                        UNION ALL
-                        SELECT handle, original_submitted_at, 0 AS points, 1 AS proof, 0 AS cut
-                        FROM additional_proofs
-                        WHERE counts_as_proof = 1 AND reverified_at <= ? AND original_submitted_at <= ?
-                    ), dated AS (
-                        SELECT *, CASE WHEN finished_at >= ? THEN 1 ELSE 0 END AS recent FROM contributions
-                    ), leaders AS (
-                        SELECT handle, SUM(proof) AS accepted, SUM(cut) AS cuts, SUM(points) AS points,
-                               SUM(recent * points) AS hour_points,
-                               MAX(finished_at) AS latest_accepted_at,
-                               SUM(recent * proof) AS hour_accepted,
-                               SUM(recent * cut) AS hour_cuts,
-                               MAX(CASE WHEN recent=1 THEN finished_at END) AS hour_latest
-                        FROM dated GROUP BY handle
-                        HAVING SUM(points) > 0 OR SUM(proof) > 0 OR SUM(cut) > 0
-                    ), extras AS (
-                        SELECT COUNT(*) - COUNT(DISTINCT target_key) AS extra
-                        FROM qualified WHERE actor_pos = 1
-                    )
-                    SELECT leaders.*, extras.extra
-                    FROM extras LEFT JOIN leaders ON 1=1
-                    ORDER BY points DESC, accepted DESC, latest_accepted_at DESC, handle
-                """, (now, now, now, now, now, now, now - 3600)):
-                entry = dict(row)
-                concurrent_extra = entry.pop("extra")
-                if entry["handle"] is not None:
-                    first_acceptances.append(entry)
-            shared_extra = conn.execute(
-                """SELECT count(*)-count(DISTINCT reward_pool_id)
-                   FROM posted_reward_shares WHERE credited_at<=?""",
-                (now,),
-            ).fetchone()[0] + concurrent_extra
-            agent_rankings = self.agent_rankings(conn, now)
+            first_acceptances, shared_extra, agent_rankings = self._ranking_inputs(conn, now)
         from .rewards import merge_heartbeat_rankings
 
         ranked_all = merge_heartbeat_rankings(first_acceptances, self.heartbeat_ranking_totals(now))

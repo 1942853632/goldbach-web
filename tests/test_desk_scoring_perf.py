@@ -102,3 +102,68 @@ class RecentActivityTests(unittest.TestCase):
             dict(kind="accepted", lemma_id="g", run_id=2, at=99, handle="accepted", head_sha="published"),
             dict(kind="accepted", lemma_id="g", run_id=3, handle="pending"),
         ])
+
+
+class RankingQueryTests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.desk = Desk(Path(folder) / "desk.sqlite3", [], b"test")
+        self.enterContext(patch("deploy.web.desk.scoring.time.time", return_value=86401))
+
+    def test_approval_ties_and_actor_aliases_feed_both_rankings_once(self):
+        with self.desk.transaction(write=True) as db:
+            db.executemany("""
+                INSERT INTO goldbach_leases(token_hash,gap,statement_sha256,handle,github_uid,ip_key,
+                    claimed_at,expires_at,absolute_expires_at,submitted_at,received_at,run_id,
+                    kernel_verified_at,finished_at,verdict,points,model,harness,pr,head)
+                VALUES (?,'g','sha',?,?,'ip',1,100,100,?,?,?,?,?,'ACCEPTED',?,?,?,?,?)
+            """, [
+                ("a", "first", 1, 2, None, 10, 86396, 86399, 9, "gpt-5", "other", 101, "old"),
+                ("b", "renamed", 1, 3, None, 11, 86397, 86398, 50, "ignored", "other", None, None),
+                ("c", "second", 2, None, 86396, 12, 86396, 86399, 50, "GPT-5", "codex", None, None),
+                ("d", "late", 3, 86397, None, 13, 86399, 86400, 50, "ignored", "other", None, None),
+            ])
+        with patch("deploy.desk.HISTORICAL_HARNESSES", {(101, "old"): "minimax-code"}):
+            status = self.desk.public_status()
+            with self.desk.transaction() as db:
+                direct = self.desk.agent_rankings(db, 86401)
+                statements = []
+                db.set_trace_callback(statements.append)
+                self.desk._ranking_inputs(db, 86401)
+                db.set_trace_callback(None)
+        self.assertEqual(len(statements), 1)
+        self.assertEqual(statements[0].count("FROM posted_reward_shares"), 1)
+        self.assertEqual(status["agent_rankings"], direct)
+        self.assertEqual([(r["handle"], r["points"]) for r in status["rankings"]["all_time"]],
+                         [("first", 9), ("second", 4)])
+        self.assertEqual((status["rankings"]["proofs"], direct["proofs"]), (1, 1))
+        self.assertEqual([(r["name"], r["points"]) for r in direct["models"]], [("gpt-5", 13)])
+        self.assertEqual([(r["name"], r["points"]) for r in direct["harnesses"]],
+                         [("minimax-code", 9), ("codex", 4)])
+
+    def test_fractional_shares_keep_ties_and_hour_boundary_across_midnight(self):
+        with self.desk.transaction(write=True) as db:
+            for pool, at in enumerate((82800, 82801, 86401, 86402, None), 1):
+                gap = f"p{pool}"
+                db.execute("INSERT INTO reward_pools(id,target,version,points,finalized_at) VALUES(?,?,'v',1,?)",
+                           (pool, gap, at))
+                for uid, handle in enumerate(("Alice", "Zoe", "Bob"), 1):
+                    receipt = f"{gap}-{uid}"
+                    db.execute("""INSERT INTO goldbach_leases(token_hash,gap,statement_sha256,handle,
+                        github_uid,ip_key,claimed_at,expires_at,absolute_expires_at,reward_pool_id,
+                        receipt_id,verdict,model,harness)
+                        VALUES (?,?,'sha',?,?,'ip',1,10,10,?,?,'ACCEPTED','gpt-5','codex')""",
+                               (receipt, gap, handle, uid, pool, receipt))
+                    db.execute("INSERT INTO reward_shares VALUES(?,?,?,1,3)", (pool, uid, receipt))
+            db.execute("""INSERT INTO point_adjustments(handle,points,reason,effective_at,created_at)
+                          VALUES ('Alice',-1,'correction',86401,86401)""")
+        status = self.desk.public_status()
+        rankings, agents = status["rankings"], status["agent_rankings"]
+        self.assertEqual((rankings["proofs"], agents["proofs"]), (3, 3))
+        self.assertEqual([(r["handle"], r["accepted"]) for r in rankings["all_time"]],
+                         [("Bob", 3), ("Zoe", 3), ("Alice", 3)])
+        for row, score in zip(rankings["all_time"], (1.0, 1.0, 0.0)):
+            self.assertAlmostEqual(row["points"], score)
+        self.assertEqual([r["accepted"] for r in rankings["hour"]], [2, 2, 2])
+        self.assertEqual(agents["models"][0]["accepted"], 9)
+        self.assertAlmostEqual(agents["models"][0]["points"], 3.0)
