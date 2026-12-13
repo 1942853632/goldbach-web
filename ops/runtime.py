@@ -55,8 +55,14 @@ writer_limiter = None
 analytics_route = None
 
 
+class _AccessFileHandler(TimedRotatingFileHandler):
+    def handleError(self, record):
+        # Propagate write and rollover errors to the redacted fallback outside the handler lock.
+        raise
+
+
 def _build_access_logger():
-    return get_jsonl_logger("web.access", "access.jsonl")
+    return get_jsonl_logger("web.access", "access.jsonl", handler_class=_AccessFileHandler)
 
 
 # The maintenance and read-only paths never start the full application.
@@ -296,9 +302,9 @@ def _load_site(snapshot, work):
                     self._admission_ms = round((time.monotonic() - ready) * 1000, 2)
                 return super().handle_one_request()
 
-            def log_request(self, code="-", size="-"):
-                super().log_request(code, size)
+            def log_access(self, code, size, latency_ms):
                 if ACCESS_LOGGER is not None:
+                    line = None
                     try:
                         raw_path = getattr(self, "path", "") or ""
                         route = raw_path.partition("?")[0]
@@ -310,8 +316,6 @@ def _load_site(snapshot, work):
                             desk_slug = slug
                         except Exception:
                             pass
-                        started = getattr(self, "_req_started", None)
-                        latency_ms = round((time.monotonic() - started) * 1000.0, 2) if started is not None else None
                         status_code = int(code) if isinstance(code, int) or (isinstance(code, str) and code.isdigit()) else str(code)
                         ip_hash = None
                         try:
@@ -337,9 +341,20 @@ def _load_site(snapshot, work):
                             "env": os.environ["WEB_ENV"],
                             "site_revision": os.environ["SITE_SHA"],
                         }
-                        ACCESS_LOGGER.info(json.dumps(record, separators=(",", ":")))
+                        line = json.dumps(record, separators=(",", ":"))
+                        if ACCESS_LOGGER.isEnabledFor(logging.INFO) and ACCESS_LOGGER.hasHandlers():
+                            ACCESS_LOGGER.info(line)
+                            return
                     except Exception:
                         pass
+                    try:
+                        if line is None:
+                            line = f"access_log_error request_id={getattr(self, '_req_id', '-')} status={code}"
+                        sys.stderr.write(line + "\n")
+                    except Exception:
+                        pass
+                else:
+                    super().log_access(code, size, latency_ms)
 
             def end_headers(self):
                 if STAGING: self.send_header("X-Robots-Tag","noindex, nofollow")

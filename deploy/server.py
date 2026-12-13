@@ -594,8 +594,14 @@ class Handler(
             body_ms = min(latency_ms - headers_ms, self._body_read_s * 1000)
         METRICS.record(getattr(self, "command", ""), getattr(self, "path", ""), code,
                        latency_ms=latency_ms, headers_ms=headers_ms, body_ms=body_ms)
-        if getattr(self, "path", "").partition("?")[0].startswith(ZHIHU_PATH):
+        self.log_access(code, size, latency_ms)
+
+    def log_access(self, code, size, latency_ms):
+        route = getattr(self, "path", "").partition("?")[0]
+        if route.startswith(ZHIHU_PATH):
             self.log_message("Zhihu authorization request %s", code)
+        elif "?" in getattr(self, "requestline", ""):
+            self.log_message('"%s %s %s" %s %s', self.command or "-", route or "-", self.request_version, code, size)
         else:
             super().log_request(code, size)
 
