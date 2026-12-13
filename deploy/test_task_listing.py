@@ -38,16 +38,22 @@ class TaskListingTests(unittest.TestCase):
             if "compact" not in path:
                 self.assertIn("证明".encode(), body)
                 self.assertEqual(json.loads(body)["cli_upgrade"], TASK_CLI_UPGRADE)
-            for method in ("GET", "HEAD"):
-                handler.send_header.reset_mock()
-                handler.send_response.reset_mock()
-                handler.command = method
-                handler.wfile = io.BytesIO()
-                handler._get_api_tasks(app.DESK, urlsplit(path))
-                handler.send_response.assert_called_with(200)
-                handler.send_header.assert_any_call("Content-Length", str(len(body)))
-                handler.send_header.assert_any_call("Cache-Control", "no-store")
-                self.assertEqual(handler.wfile.getvalue(), body if method == "GET" else b"")
+            for accept, compressed in ((None, False), ("gzip;q=0", False), ("br, gzip;q=0.8", True)):
+                handler.headers = {"Accept-Encoding": accept} if accept else {}
+                expected = gzip.compress(body, compresslevel=3, mtime=0) if compressed else body
+                for method in ("GET", "HEAD"):
+                    handler.send_header.reset_mock()
+                    handler.send_response.reset_mock()
+                    handler.command = method
+                    handler.wfile = io.BytesIO()
+                    handler._get_api_tasks(app.DESK, urlsplit(path))
+                    handler.send_response.assert_called_with(200)
+                    headers = dict(call.args for call in handler.send_header.call_args_list)
+                    self.assertEqual(headers["Content-Length"], str(len(expected)))
+                    self.assertEqual(headers["Cache-Control"], "no-store")
+                    self.assertEqual(headers["Vary"], "Accept-Encoding")
+                    self.assertEqual(headers.get("Content-Encoding"), "gzip" if compressed else None)
+                    self.assertEqual(handler.wfile.getvalue(), expected if method == "GET" else b"")
 
     def test_legacy_response_reuses_utf8_bytes_at_exact_limit(self):
         task = {"id": "L-example", "plain_statement": "证明"}

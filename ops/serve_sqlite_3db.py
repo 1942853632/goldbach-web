@@ -2,6 +2,7 @@
 """Local GET-only Goldbach server. Requires a prepared three-database working copy."""
 from argparse import ArgumentParser
 from functools import partial
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -256,6 +257,7 @@ def build(work, directory, origin):
 
 
 def make_handler(app, *, published=False):
+    from web.board import accepts_gzip
     from web.handler_get import GetRoutesMixin
     class Local(GetRoutesMixin, BaseHTTPRequestHandler):
         APP = app
@@ -290,12 +292,17 @@ def make_handler(app, *, published=False):
             self.send_header('Content-Security-Policy', f"default-src 'self'{cdn}; connect-src 'self'; img-src 'self'{cdn} data: blob:; style-src 'self'{cdn} 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'none'; object-src 'none'; form-action 'none'; base-uri 'self'")
             if encoding:
                 self.send_header('Content-Encoding', encoding)
+            if kw.get('vary'):
+                self.send_header('Vary', kw['vary'])
             self.end_headers()
             if self.command != 'HEAD':
                 self.wfile.write(body)
 
         def public_json_body(self, body, **kw):
-            return self.reply(200, body)
+            compress = accepts_gzip(self.headers.get('Accept-Encoding', ''))
+            if compress:
+                body = gzip.compress(body, compresslevel=3, mtime=0)
+            return self.reply(200, body, encoding='gzip' if compress else None, vary='Accept-Encoding')
 
         def public_conditional(self, body, content_type='application/json', encoding=None, **kw):
             return self.reply(200, body, content_type, encoding=encoding)
