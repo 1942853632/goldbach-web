@@ -149,12 +149,14 @@ class Desk(
     @classmethod
     def from_three_db(cls, directory, gaps, secret, *, slug="goldbach", upload_url=None,
                       openings=None, sync_catalogue=False):
-        """Bind this desk to a verified workspace. Read-only callers skip catalogue updates."""
+        """Bind to a workspace directory or the site's already verified Lifecycle."""
         if __package__:
             from .web.desk.three_db_lifecycle import Lifecycle
         else:
             from web.desk.three_db_lifecycle import Lifecycle
-        lifecycle = Lifecycle(directory)
+        # The binding holds the expected workspace identity, never a connection.
+        # Each desk transaction still validates its own connection against it.
+        lifecycle = directory if isinstance(directory, Lifecycle) else Lifecycle(directory)
         return cls(lifecycle.core_path, gaps, secret, openings, slug=slug, upload_url=upload_url,
                    _lifecycle=lifecycle, _sync_catalogue=sync_catalogue)
 

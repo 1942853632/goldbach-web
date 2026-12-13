@@ -196,7 +196,7 @@ def build(work, directory, origin):
         dep_overlay.load_dependency_overlay(directory))
     docs = {'goldbach': gold, **problems}
     secret = secrets.token_bytes(32)
-    desks = {s: Desk.from_three_db(work, d['gaps'], secret, slug=s) for s, d in docs.items()}
+    desks = {s: Desk.from_three_db(lifecycle, d['gaps'], secret, slug=s) for s, d in docs.items()}
     primary, cache = desks['goldbach'], board.BoardCache()
     app = SimpleNamespace(ROOT=ROOT, THREE_DB_DIR=work, PUBLIC_SITE=origin+'/', ASSETS=storage.ASSETS,
                           ASSET_VERSIONS=storage.build_asset_versions(ROOT),

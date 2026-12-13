@@ -177,6 +177,8 @@ catalogue_openings = lambda: _storage.catalogue_openings(CATALOGUE_ROOT, RELEASE
 OPENINGS = catalogue_openings()
 PROBLEM_FILE = CATALOGUE_ROOT / "problems.json"
 if THREE_DB_DIR:
+    from web.desk.three_db_lifecycle import Lifecycle
+    _DESK_WORKSPACE = Lifecycle(THREE_DB_DIR)
     GOLDBACH_CATALOGUE = MERGED_CATALOGUES["goldbach"]
     PROBLEMS = {slug: doc for slug, doc in MERGED_CATALOGUES.items() if slug != "goldbach"}
 else:
@@ -191,9 +193,10 @@ GOLDBACH_CATALOGUE, PROBLEMS = _dep_overlay.apply_dependency_overlay(
 GAPS = GOLDBACH_CATALOGUE["gaps"]
 
 
-def _make_desk(slug, gaps):
+def _make_desk(slug, gaps, *, sync_catalogue=True):
     if THREE_DB_DIR:
-        return Desk.from_three_db(THREE_DB_DIR, gaps, SECRET, slug=slug, openings=OPENINGS, sync_catalogue=True)
+        return Desk.from_three_db(_DESK_WORKSPACE, gaps, SECRET, slug=slug, openings=OPENINGS,
+                                  sync_catalogue=sync_catalogue)
     path = DB if slug == "goldbach" else DB.with_name(slug + ".sqlite3")
     return Desk(path, gaps, SECRET, OPENINGS, slug=slug)
 
@@ -397,11 +400,7 @@ def _stage_desk_upsert(slug, doc):
         desks = dict(DESKS)
         problems = dict(PROBLEMS)
         routes = dict(TASK_ROUTE)
-        candidate = (
-            Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
-            if THREE_DB_DIR
-            else Desk(DB.with_name(slug + ".sqlite3"), doc["gaps"], SECRET, OPENINGS, slug=slug)
-        )
+        candidate = _make_desk(slug, doc["gaps"], sync_catalogue=False)
         if candidate.gaps.keys() & GAP_DESKS.keys():
             raise ValueError("duplicate public task")
         problems[slug] = doc
@@ -438,7 +437,7 @@ def _stage_desk_visibility(slug, visibility, *, profile_override=None):
                     else:
                         doc.pop("materials", None)
                 _validate_problem_doc(doc)
-                candidate = Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
+                candidate = _make_desk(slug, doc["gaps"], sync_catalogue=False)
                 if candidate.gaps.keys() & GAP_DESKS.keys():
                     raise ValueError("duplicate public task")
                 problems[slug] = doc
