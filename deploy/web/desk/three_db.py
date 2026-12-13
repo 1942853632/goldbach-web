@@ -204,6 +204,22 @@ class DeskConnection:
               AND (t.id IS NULL OR (t.visibility='public' AND d.visibility='public'))
         """, (run_id, attempt)).fetchone()
 
+    def verdict_filter(self, hidden, *, indexed=False):
+        """Keep short lists inline and bound SQL size for large private catalogues."""
+        if not hidden:
+            return "", ()
+        key = "lemma" if indexed else "json_extract(CAST(body AS TEXT), '$.lemma_id')"
+        if len(hidden) <= 512:
+            marks = ",".join("?" for _ in hidden)
+            return f"WHERE coalesce({key} NOT IN ({marks}), 1)", tuple(hidden)
+        return self._large_verdict_filter(key, hidden)
+
+    def _large_verdict_filter(self, key, hidden):
+        # SQLite desk connections live for one transaction. Reuse its immutable
+        # set without a temp table, a write, or relaxing the read authorizer.
+        self._db.create_function("desk_task_hidden", 1, frozenset(hidden).__contains__, deterministic=True)
+        return f"WHERE NOT desk_task_hidden({key})", ()
+
     def ordered_cut_tasks(self):
         """Preserve the original per-desk insertion order, independent of the PK index."""
         # A historical descriptor must never re-introduce a task hidden by

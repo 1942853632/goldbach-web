@@ -344,8 +344,8 @@ class GetRoutesMixin:
                 rows = []
                 total = 0
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='verdicts'").fetchone():
-                    source, hidden = public_verdicts(conn)
-                    total = conn.execute(f"SELECT COUNT(*) FROM {source}", hidden).fetchone()[0]
+                    source, params = public_verdicts(conn)
+                    total = conn.execute(f"SELECT COUNT(*) FROM {source}", params).fetchone()[0]
                     if use_page:
                         total_pages = max(1, (total + limit - 1) // limit)
                         page_num = min(page_num, total_pages)
@@ -353,14 +353,14 @@ class GetRoutesMixin:
                         rows = conn.execute(
                             f"SELECT run_id, attempt, {projection} FROM {source} "
                             "ORDER BY run_id DESC, attempt DESC LIMIT ? OFFSET ?",
-                            (*hidden, limit + 1, offset),
+                            (*params, limit + 1, offset),
                         ).fetchall()
                     else:
                         where = "WHERE (run_id, attempt) < (?, ?)" if cursor else ""
                         rows = conn.execute(
                             f"SELECT run_id, attempt, {projection} FROM {source} {where} "
                             "ORDER BY run_id DESC, attempt DESC LIMIT 13",
-                            (*hidden, *cursor),
+                            (*params, *cursor),
                         ).fetchall()
                 results = [json.loads(row[2]) for row in rows[:limit]]
                 desk.annotate_verdicts(results, conn)

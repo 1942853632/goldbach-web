@@ -295,6 +295,7 @@ def translate(sql, schema):
     sql = sql.replace("json(convert_from(body,'UTF8'))", "convert_from(body,'UTF8')::jsonb")
     sql = re.sub(r"CAST\((json_set\(.*?\)) AS BLOB\)", r"convert_to(\1,'UTF8')", sql, flags=re.I | re.S)
     sql = re.sub(r"\bjson_object\(", "json_build_object(", sql, flags=re.I)
+    sql = sql.replace("SELECT value FROM json_each(?)", "SELECT value FROM json_array_elements_text(?::json)")
     sql = re.sub(r"json_extract\((convert_from\([\w.]+,'UTF8'\)),\s*'\$\.check_id'\)",
                  r"(\1::jsonb->'check_id')",sql,flags=re.I)
     sql = re.sub(r"\bjson_extract\(\s*convert_from\(([\w.]*body),'UTF8'\)\s*,",

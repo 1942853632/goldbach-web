@@ -49,10 +49,10 @@ class LatestBoardTests(unittest.TestCase):
 
         def ordered_summary():
             with desk.transaction() as conn:
-                source, hidden = board.public_verdicts(conn)
+                source, params = board.public_verdicts(conn)
                 return [json.loads(body) for (body,) in conn.execute(
                     f"SELECT {board.verdict_summary()} FROM {source} ORDER BY run_id DESC, attempt DESC LIMIT ?",
-                    (*hidden, 1),
+                    (*params, 1),
                 )]
 
         self.assertEqual(latest()["results"], [])
@@ -176,6 +176,52 @@ class LatestBoardTests(unittest.TestCase):
     @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
     def test_postgres_global_visibility(self):
         self.check_visibility(postgres=True)
+
+    def check_large_history(self):
+        desk = Desk.from_three_db(self.work, [dict(id="g", statement="g")], b"test")
+        app = SimpleNamespace(DESK=None, DESKS={"goldbach": desk}, RELEASE_SHA="local", TASK_ROUTE={},
+                              BOARD_CACHE=board.BoardCache(), ZHIHU=SimpleNamespace(public_profiles=lambda _: {}))
+        special = 'L-中文-"quoted"-\\path'
+        with desk.transaction(write=True) as conn:
+            for run, lemma in enumerate(("g", None, special, "retired", "h"), 1):
+                body = dict(lemma_id=lemma, verdict="ACCEPTED", run_id=run, run_attempt=1)
+                conn.execute("INSERT INTO verdicts VALUES(?,1,?)", (run, json.dumps(body).encode()))
+        handler = SimpleNamespace(headers={}, reply=lambda code, body: (code, json.loads(body)))
+
+        def page(query):
+            url = urlsplit("/api/records?" + query)
+            status, result = GetRoutesMixin._get_api_records(handler, desk, url)
+            self.assertEqual(status, 200)
+            self.assertEqual(result["total"], 3)
+            return result
+
+        # Exercise both sides of the cutoff and exceed both drivers' bind limits.
+        for size in (512, 513, 70_000):
+            hidden = frozenset({"h", special} | {f"reserved-{i}" for i in range(size-2)})
+            with self.subTest(size=size), patch.object(DeskConnection, "hidden_task_ids", return_value=hidden):
+                first = page("view=summary&page=1&limit=1")
+                self.assertEqual(first["results"][0]["lemma_id"], "retired")
+                self.assertEqual((first["pages"], first["next"]), (3, "4-1"))
+                rest = page("before=" + first["next"])
+                self.assertEqual([v["lemma_id"] for v in rest["results"]], [None, "g"])
+                history = board.research_status(app, desk, compact=True, board=True, index=True)
+                self.assertEqual(history["counts"]["attempts"], 3)
+                self.assertEqual(history["results"][0]["lemma_id"], "retired")
+            # Same cardinality, different visibility. A cached board must
+            # never return an item that has just been removed from public view.
+            changed = hidden.difference({"h"}).union({"retired"})
+            with self.subTest(swapped=size), patch.object(DeskConnection, "hidden_task_ids", return_value=changed):
+                history = board.research_status(app, desk, compact=True, board=True, index=True)
+                self.assertEqual(history["counts"]["attempts"], 3)
+                self.assertEqual(history["results"][0]["lemma_id"], "h")
+
+    def test_sqlite_bounded_visibility_parameters(self):
+        self.check_large_history()
+
+    @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
+    def test_postgres_bounded_visibility_parameters(self):
+        self.configure_postgres()
+        self.check_large_history()
 
     def test_sqlite_keeps_ordered_query(self):
         self.check_history()

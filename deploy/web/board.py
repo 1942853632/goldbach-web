@@ -242,14 +242,14 @@ def desk_claim_counts_refresh(cache, desk):
     return counts
 
 
-def public_verdicts(conn):
+def public_verdicts(conn, hidden=None):
     """Filter before counting and pagination. Retired IDs absent from tasks stay public."""
-    hidden = conn.hidden_task_ids() if hasattr(conn, "hidden_task_ids") else frozenset()
+    if hidden is None:
+        hidden = conn.hidden_task_ids() if hasattr(conn, "hidden_task_ids") else ()
     if not hidden:
         return "verdicts", ()
-    marks = ",".join("?" for _ in hidden)
-    return (f"(SELECT * FROM verdicts WHERE coalesce("
-            f"json_extract(CAST(body AS TEXT), '$.lemma_id') NOT IN ({marks}), 1))", tuple(hidden))
+    where, params = conn.verdict_filter(hidden)
+    return f"(SELECT * FROM verdicts {where})", params
 
 
 def verdict_summary(prefix="", *, manifest=False):
@@ -657,7 +657,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
             if desk is app.DESKS.get("quadratic-primes"):
                 extra["lpf_record"] = exponent_record(desk, conn)
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdicts'").fetchone():
-                source, hidden = public_verdicts(conn)
+                hidden = conn.hidden_task_ids() if hasattr(conn, "hidden_task_ids") else ()
                 cache_key = None
                 cached_verdicts = None
                 if board and index:
@@ -672,10 +672,11 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                 else:
                     scoped_index = index and hasattr(conn, "indexed_verdicts")
                     if not (board and scoped_index):
+                        source, params = public_verdicts(conn, hidden)
                         projection = verdict_summary() if board else "body"
                         results = [json.loads(body) for (body,) in conn.execute(
                             f"SELECT {projection} FROM {source} ORDER BY run_id DESC, attempt DESC LIMIT ?",
-                            (*hidden, 1 if board else 12),
+                            (*params, 1 if board else 12),
                         )]
                     if scoped_index:
                         rows = conn.indexed_verdicts(hidden)
@@ -701,7 +702,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                             )
                             SELECT lemma, {payload}, proved, attempts FROM ranked
                             JOIN verdicts AS v USING (run_id, attempt) WHERE position = 1
-                        """, hidden)
+                        """, params)
                     for lemma, body, proved, count in rows:
                         latest[lemma] = (json.loads(body), bool(proved))
                         attempts += count

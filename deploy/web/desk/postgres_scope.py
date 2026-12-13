@@ -1,5 +1,6 @@
 """Desk-scoped PostgreSQL projections. Validate application SELECTs against their public columns."""
 from functools import lru_cache
+import json
 import re
 import sqlite3
 from threading import Lock
@@ -125,12 +126,14 @@ class PostgresDesk(DeskConnection):
             (refuted if is_refutation else proved).add(gap)
         return proved, refuted
 
+    def _large_verdict_filter(self, key, hidden):
+        # A single collection also fits the SQLite projection validator.
+        ids = json.dumps(tuple(hidden), ensure_ascii=False, separators=(",", ":"))
+        return f"WHERE coalesce({key} NOT IN (SELECT value FROM json_each(?)), true)", (ids,)
+
     def indexed_verdicts(self, hidden):
         """Parse each scoped verdict once. Keep the SELECT valid for projection checks."""
-        where = ""
-        if hidden:
-            marks = ",".join("?" for _ in hidden)
-            where = f"WHERE coalesce(lemma NOT IN ({marks}), 1)"
+        where, params = self.verdict_filter(hidden, indexed=True)
         # PostgreSQL's unbounded LIMIT NULL OFFSET 0 keeps the planner from
         # flattening these projections. Decode once per row, then discard the
         # manifest before sorting, without spooling all decoded documents.
@@ -158,4 +161,4 @@ class PostgresDesk(DeskConnection):
                        'run_attempt', attempt, 'check_id', check_id, 'head_sha', head_sha
                    ), proved, attempts
             FROM ranked WHERE position = 1
-        """, hidden)
+        """, params)
