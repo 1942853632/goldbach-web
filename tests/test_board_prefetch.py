@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -87,6 +87,33 @@ class PeerPrefetchTests(unittest.TestCase):
             owner.result()
         self.assertEqual(follower.result()[0], {"retry"})
         self.assertEqual(resolve.call_count, 2)
+
+    def test_persistent_failure_does_not_serialize_follower_retries(self):
+        self.sqlite_desks()
+        first = Event()
+        joined, retries = Barrier(3, timeout=5), Barrier(2, timeout=5)
+
+        class Pending(Event):
+            def wait(self):
+                joined.wait()
+                if not super().wait(5):
+                    raise AssertionError("peer reader was never notified")
+
+        def fail(conn):
+            if not first.is_set():
+                first.set()
+                joined.wait()  # Both followers are waiting for this read.
+            else:
+                retries.wait()  # Both followers must be able to retry independently.
+            raise sqlite3.OperationalError("persistent failure")
+
+        with patch.object(board, "Event", Pending), patch.object(self.peer, "resolution_sets", fail), \
+                ThreadPoolExecutor(3) as pool:
+            results = [pool.submit(self.desk.prefetch_external_state) for _ in range(3)]
+            for result in results:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "persistent failure"):
+                    result.result(timeout=10)
+        self.assertEqual(self.cache.resolution_reads, {})
 
     def test_follower_does_not_reuse_an_expired_result(self):
         self.sqlite_desks()

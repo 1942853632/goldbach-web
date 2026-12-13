@@ -367,24 +367,25 @@ def bind_dependencies(cache, desks, desk):
 
 def _prefetch_resolved(cache, target_desk):
     """Only callers that have not opened a local transaction may wait for a peer."""
-    while True:
-        with cache.refresh_lock:
-            cached = cache.resolved_cache.get(target_desk)
-            if cached and cached[0] > time.monotonic():
-                return cached[1]
-            key = (target_desk, cache.gen.get(target_desk, 0))
-            pending = cache.resolution_reads.get(key)
-            if pending is None:
-                pending = cache.resolution_reads[key] = Event()
-                break
-        # Recheck the cache after a failure, invalidation or expiry during the wait.
+    with cache.refresh_lock:
+        cached = cache.resolved_cache.get(target_desk)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        key = (target_desk, cache.gen.get(target_desk, 0))
+        pending = cache.resolution_reads.get(key)
+        if pending is None:
+            cache.resolution_reads[key] = Event()
+    if pending is not None:
+        # Recheck once through the normal path. Repeated failures must not
+        # serialize all waiting requests behind successive retries.
         pending.wait()
+        return desk_resolved_fast(cache, target_desk)
     try:
         return desk_resolved_fast(cache, target_desk)
     finally:
         with cache.refresh_lock:
-            del cache.resolution_reads[key]
-        pending.set()
+            ready = cache.resolution_reads.pop(key)
+        ready.set()
 
 
 def external_resolved_for(cache, desks, current_desk, *, prefetch=False):
