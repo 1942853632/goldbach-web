@@ -99,15 +99,18 @@ class ControlPlane:
         """Return lock details if `task_id` or a covering ancestor has an active assembly job."""
         if not desk or not task_id:
             return None
-        active = self.store.active_assembly_jobs(desk)
-        if not active:
-            self._asm_lock_cache.pop(desk, None)
-            return None
-        cache_key = tuple(jid for jid, _dk, _pid in active)
+        # The existing key only needs active job IDs. Avoid loading Lean sources
+        # on a hit and recheck the cache after waiting for the platform lock.
+        current_ids = self.store.active_assembly_job_ids(desk) if desk in self._asm_lock_cache else None
         cached = self._asm_lock_cache.get(desk)
-        if cached is not None and cached[0] == cache_key:
+        if cached is not None and cached[0] == current_ids:
             locked_map = cached[1]
         else:
+            active = self.store.active_assembly_jobs(desk)
+            if not active:
+                self._asm_lock_cache.pop(desk, None)
+                return None
+            cache_key = tuple(jid for jid, _dk, _pid in active)
             parent_ids = {pid for _jid, _dk, pid in active if pid}
             locked_map = self.store.native_assembly_locked_tasks(desk, parent_ids)
             if self.app_view is not None and parent_ids:

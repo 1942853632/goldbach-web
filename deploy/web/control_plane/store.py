@@ -4030,20 +4030,22 @@ class PlatformStore:
             ).fetchone()
             return str(row["desk"]) if row else None
 
+    def _active_assembly_rows_locked(self, desk: str | None, *, ids_only: bool = False):
+        columns = "id" if ids_only else "id, desk, payload_json"
+        scope = " AND desk = ?" if desk else ""
+        return self._conn.execute(
+            f"SELECT {columns} FROM jobs WHERE kind = 'assembly'{scope} "
+            "AND state IN ('queued', 'running') ORDER BY id ASC",
+            (desk,) if desk else (),
+        ).fetchall()
+
+    def active_assembly_job_ids(self, desk: str) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(str(row["id"]) for row in self._active_assembly_rows_locked(desk, ids_only=True))
+
     def _active_assembly_jobs_locked(self, desk: str | None = None) -> list[tuple[str, str, str]]:
-        if desk:
-            rows = self._conn.execute(
-                "SELECT id, desk, payload_json FROM jobs "
-                "WHERE kind = 'assembly' AND desk = ? AND state IN ('queued', 'running') ORDER BY id ASC",
-                (desk,),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT id, desk, payload_json FROM jobs "
-                "WHERE kind = 'assembly' AND state IN ('queued', 'running') ORDER BY id ASC"
-            ).fetchall()
         out: list[tuple[str, str, str]] = []
-        for r in rows:
+        for r in self._active_assembly_rows_locked(desk):
             try:
                 payload = json.loads(r["payload_json"] or "{}")
             except Exception:
