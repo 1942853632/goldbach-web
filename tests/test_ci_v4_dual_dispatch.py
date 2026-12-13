@@ -94,6 +94,47 @@ class _FakeHandler:
         return json.loads(self.resp_body.decode("utf-8"))
 
 
+class TestCiV4ExtensionCapability(unittest.TestCase):
+    def test_capability_requires_exact_authenticated_response(self):
+        client = ci_v4.CiV4Client(base_url='https://ci.example', token='test')
+        with patch.object(client, '_open', return_value=(200, {'verification_extension_seconds': 1800})) as opened:
+            self.assertTrue(client.supports_verification_extension('alice'))
+            request = opened.call_args.args[0]
+            self.assertEqual(request.get_method(), 'GET')
+            self.assertEqual(request.full_url, 'https://ci.example/ci/v4/capabilities?submitter=alice')
+            self.assertEqual(request.get_header('Authorization'), 'Bearer test')
+        for status, value in [(200, True), (200, 1800.0), (200, '1800'), (200, 0), (404, 1800)]:
+            with self.subTest(status=status, value=value), patch.object(
+                client, '_open', return_value=(status, {'verification_extension_seconds': value})
+            ):
+                self.assertFalse(client.supports_verification_extension('alice'))
+        with patch.object(client, '_open', side_effect=ci_v4.CiV4HttpError(404, {})):
+            self.assertFalse(client.supports_verification_extension('alice'))
+
+
+class TestCiV4PriorityCapability(unittest.TestCase):
+    def test_capability_requires_exact_authenticated_boolean(self):
+        client = ci_v4.CiV4Client(base_url='https://ci.example', token='test')
+        with patch.object(client, '_open', return_value=(200, {'verification_priority': True})) as opened:
+            self.assertTrue(client.supports_verification_priority('alice'))
+            request = opened.call_args.args[0]
+            self.assertEqual(request.get_method(), 'GET')
+            self.assertEqual(request.full_url, 'https://ci.example/ci/v4/capabilities?submitter=alice')
+            self.assertEqual(request.get_header('Authorization'), 'Bearer test')
+        for status, data in [(200, {}), (200, {'verification_priority': False}),
+                             (200, {'verification_priority': 1}), (200, {'verification_priority': 'true'}),
+                             (302, {'verification_priority': True}), (404, {'verification_priority': True})]:
+            with self.subTest(status=status, data=data), patch.object(client, '_open', return_value=(status, data)):
+                self.assertFalse(client.supports_verification_priority('alice'))
+        for exc in [ci_v4.CiV4HttpError(404, {}), TimeoutError(), ValueError()]:
+            with patch.object(client, '_open', side_effect=exc):
+                self.assertFalse(client.supports_verification_priority('alice'))
+        anonymous = ci_v4.CiV4Client(base_url='https://ci.example', token='')
+        with patch.object(anonymous, '_open') as opened:
+            self.assertFalse(anonymous.supports_verification_priority('alice'))
+            opened.assert_not_called()
+
+
 class TestCiV4DualDispatch(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -285,6 +326,7 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(meta["job_id"], sub_b["job_id"])
             self.assertEqual(meta["kind"], "verify_proof")
             self.assertEqual(meta["tier"], "grh")
+            self.assertNotIn("verification_extension_seconds", meta)
             self.assertEqual(meta["callback_url"], "https://staging.goldbach.tech/api/v1/ci-v4")
             assert archive is not None
             with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
