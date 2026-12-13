@@ -572,6 +572,7 @@ class PostgresConsoleTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture)
         self.assertEqual(tasks["tasks"][0]["id"], task["id"])
         self.assertEqual(tasks["desks"], routes["desks"])
         self.assertIn("goldbach", {d["slug"] for d in routes["desks"]})
+        self.assertEqual(get("dispatch?view=active")["job_ages"], {})
         created = store.create_submission(
             task_id=task["id"], kind="prove", actor=store.authenticate_token(tokens["publish"]),
             files={task["file"]: f"theorem demo : {task['statement']} := by sorry_free_proof\n".encode()},
@@ -590,10 +591,15 @@ class PostgresConsoleTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture)
         self.assertFalse(get("dispatch", "admin")["public_only"])
         active = get("dispatch?view=active")
         self.assertEqual(active["ci_queue"], dispatch["ci_queue"])
-        self.assertEqual(active["job_ages"], {})
+        jobs = get("jobs?id=" + created["job_id"])
+        self.assertEqual(jobs["total"], 1)
+        job, = jobs["jobs"]
+        self.assertEqual((job["id"], job["ci_backend"], job["state"]), (created["job_id"], "v4", "queued"))
+        self.assertEqual(active["job_ages"], {"v4_ready": {
+            "under_1h": 1, "from_1h_to_24h": 0, "at_least_24h": 0, "oldest_created_at": job["created_at"],
+        }})
         self.assertEqual(get("submissions?offset=1")["total"], 1)
         self.assertEqual(get("submissions?offset=1")["submissions"], [])
-        self.assertEqual(get("jobs?id=" + created["job_id"])["total"], 1)
         self.assertEqual(sum(t["total"] for t in get("overview")["trend"]), 1)
         self.assertEqual(get("audit?q=token.issue", "admin")["total"], 2)
         self.assertGreaterEqual(get("jobs")["total"], 1)
