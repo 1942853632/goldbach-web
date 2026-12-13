@@ -4402,7 +4402,10 @@ class PlatformStore:
             if dup:
                 return {"ok": True, "duplicate": True, "job_id": parent_job_id, "event_type": event_type}
 
-            job = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (parent_job_id,)).fetchone()
+            # A progress event can arrive for every statement in a batch.
+            # Keep the full inputs and prior results out of the progress path.
+            columns = "id, kind, target_id, state, stage, attempts" if event_type in ("running", "phase") else "*"
+            job = self._conn.execute(f"SELECT {columns} FROM jobs WHERE id = ?", (parent_job_id,)).fetchone()
             if not job:
                 return {"ok": True, "ignored": True, "reason": "unknown_job", "job_id": parent_job_id}
 

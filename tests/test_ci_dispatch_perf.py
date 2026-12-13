@@ -50,6 +50,22 @@ class StatementReplayTests(unittest.TestCase):
     def parent(self):
         return dict(self.store._conn.execute("SELECT * FROM jobs WHERE id='batch'").fetchone())
 
+    def test_progress_skips_batch_inputs_and_duplicate_receipts_skip_the_job(self):
+        statements = []
+        self.store._conn.set_trace_callback(statements.append)
+        try:
+            self.event("start", 0, "running")
+            self.event("progress", 1, "phase", phase="compiled")
+            self.assertTrue(self.event("progress", 1, "phase")["duplicate"])
+        finally:
+            self.store._conn.set_trace_callback(None)
+        lookups = [s.lower() for s in statements if "from jobs" in s.lower()]
+        self.assertEqual(len(lookups), 2)
+        for query in lookups:
+            self.assertNotIn("payload_json", query)
+            self.assertNotIn("*", query)
+        self.assertEqual(self.parent()["stage"], "compiled")
+
     def test_read_only_callbacks_preserve_counts_without_extending_expiry(self):
         self.enterContext(patch.object(ci, "get_ci_v4_token", return_value=""))
         clock = self.enterContext(patch("time.monotonic", return_value=100.0))
