@@ -83,12 +83,12 @@ def _paths(directory):
     return paths
 
 
-def _connect(path, write=False):
+def _connect(path, write=False, *, spare_for=None):
     # The macOS system SQLite cannot always open a clean WAL database with
     # mode=ro before the first -shm exists. rw never creates a missing database.
     # Only working copies pass _paths. Readers still forbid every SQL write.
     from ..core_postgres import connect
-    pg = connect(path, read_only=not write, pooled=True)
+    pg = connect(path, read_only=not write, pooled=True, spare_for=spare_for)
     if pg is not None:
         return pg
     db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=10)
@@ -318,13 +318,16 @@ class Lifecycle:
         return row[0]
 
     @contextmanager
-    def _db(self, path, phase=None):
+    def _db(self, path, phase=None, *, spare_for=None):
         _paths(path.parent)
-        with closing(_connect(path, bool(phase))) as db:
+        with closing(_connect(path, bool(phase), spare_for=spare_for)) as db:
             if self._workspace is not None:
                 _require(self._identity(db) == self._workspace, "工作副本批次不匹配")
             with db:
-                db.execute("BEGIN IMMEDIATE" if phase else "BEGIN")
+                # A borrowed PostgreSQL reader must see the visibility check,
+                # reductions and their premises in the same committed snapshot.
+                begin = "BEGIN ISOLATION LEVEL REPEATABLE READ" if spare_for is not None else "BEGIN"
+                db.execute("BEGIN IMMEDIATE" if phase else begin)
                 yield db
                 if phase:
                     self._checkpoint(phase + ".before_commit")

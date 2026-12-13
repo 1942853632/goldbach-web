@@ -7,7 +7,7 @@ only occur after the database transaction commits.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import graphlib
 import json
 import os
@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from ..core_pool import NoSpareSession
 from ..desk.models import submission_telemetry
 from ..desk.schema import ensure_submission_telemetry_columns
 from . import _queue_reads, _task_batch, _task_reads, ci_v4, policy
@@ -698,11 +699,28 @@ class PlatformStore:
         A separate reader is always bound and checked by the active lifecycle.
         """
         core = getattr(self, "three_db_lifecycle", None)
-        if short or core is None or getattr(self, "_tx_thread", None) == threading.get_ident():
+        nested = getattr(self, "_tx_thread", None) == threading.get_ident()
+        if core is None or nested or (short and getattr(self._conn, "pg", None) is None):
             with self._lock:
                 yield self._conn
-        else:
+        elif not short:
             with core._db(core.core_path) as db:
+                yield db
+        elif self._lock.acquire(blocking=False):
+            try:
+                yield self._conn
+            finally:
+                self._lock.release()
+        else:
+            # Only a contended PostgreSQL point read may use spare pool capacity.
+            # Catch capacity failures before yielding so a caller can never run twice.
+            target = self._conn.schema, self._conn.workspace
+            with ExitStack() as stack:
+                try:
+                    db = stack.enter_context(core._db(core.core_path, spare_for=target))
+                except NoSpareSession:
+                    stack.enter_context(self._lock)
+                    db = self._conn
                 yield db
 
     @contextmanager

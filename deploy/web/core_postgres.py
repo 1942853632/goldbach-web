@@ -11,7 +11,7 @@ import sqlite3
 from threading import Lock
 from types import MappingProxyType
 
-from .core_pool import SessionPool
+from .core_pool import NoSpareSession, SessionPool
 
 
 def _version(path):
@@ -198,8 +198,10 @@ def raw_connection(path, target, *, read_only=False, platform=False, timeout=10)
 
 
 def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10, pooled=False,
-            require_active=False, before_checkout=None):
+            require_active=False, before_checkout=None, spare_for=None):
     receipt = _receipt(path)
+    if spare_for is not None and (not receipt or receipt[0] != spare_for):
+        raise ValueError("PostgreSQL reader and platform workspace disagree")
     if receipt is None:
         return None
     if before_checkout is not None:
@@ -212,6 +214,8 @@ def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10
     # PlatformStore owns a persistent connection. Operator and implicit sessions
     # also retain their original ownership and never enter the transaction pool.
     pool = _session_pool() if pooled and not (platform or implicit or preview) else None
+    if spare_for is not None and pool is None:
+        raise NoSpareSession
     dsn = _dsn()
 
     def create():
@@ -230,7 +234,7 @@ def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10
 
     key = (sha256(dsn.encode()).digest(), target, read_only, timeout)
     try:
-        session = pool.checkout(key, create, check)
+        session = pool.checkout(key, create, check, spare_only=spare_for is not None)
     except ValueError:
         # A retired authority or mismatched workspace invalidates the entire generation.
         close_pools(expected=pool)
