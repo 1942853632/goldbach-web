@@ -29,31 +29,34 @@ class PostgresDesk(DeskConnection):
     def __init__(self, db, desk, write):
         if not isinstance(desk, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*",desk):
             raise ValueError("Invalid desk slug")
-        if not db.execute("SELECT 1 FROM main.desks WHERE slug=?", (desk,)).fetchone():
+        scope = "scope_" + db.schema.removeprefix("core_")
+        # Bind both settings only for an existing desk. Pool release resets the session.
+        if not db.execute("""
+            SELECT pg_catalog.set_config('goldbach.desk', slug, false),
+                   pg_catalog.set_config('search_path', ?, false)
+            FROM main.desks WHERE slug=?
+        """, (f"{scope}, {db.schema}, pg_catalog", desk)).fetchone():
             raise ValueError("Unknown desk")
         self._db, self.desk_slug, self._literal, self._write = db, desk, "'" + desk + "'", write
         self._versioned = True
-        scope = "scope_" + db.schema.removeprefix("core_")
         db.read_schema = scope
-        with db.pg.cursor() as cursor:
-            cursor.execute("SELECT set_config('goldbach.desk',%s,false)", (desk,))
-            cursor.execute(f"SET search_path TO {scope}, {db.schema}, pg_catalog")
-            # A checked-out session is exclusive and bound to a single schema.
-            # Only immutable column names are shared across desks, never query results.
-            cached = db.session.projection if db.session is not None else None
-            if cached is not None and cached[0] > monotonic():
-                self.model_fields = cached[1]
-            else:
+        # A checked-out session is exclusive and bound to a single schema.
+        # Only immutable column names are shared across desks, never query results.
+        cached = db.session.projection if db.session is not None else None
+        if cached is not None and cached[0] > monotonic():
+            self.model_fields = cached[1]
+        else:
+            with db.pg.cursor() as cursor:
                 cursor.execute("""SELECT table_name,column_name FROM information_schema.columns
                                   WHERE table_schema=%s ORDER BY table_name,ordinal_position""", (scope,))
                 fields = {}
                 for table, column in cursor:
                     fields.setdefault(table, []).append(column)
-                if set(fields) != _TABLES | _VIEWS:
-                    raise ValueError("Incomplete PostgreSQL desk projections")
-                self.model_fields = tuple((k,tuple(v)) for k,v in fields.items())
-                if db.session is not None:
-                    db.session.projection = (monotonic() + 60, self.model_fields)
+            if set(fields) != _TABLES | _VIEWS:
+                raise ValueError("Incomplete PostgreSQL desk projections")
+            self.model_fields = tuple((k,tuple(v)) for k,v in fields.items())
+            if db.session is not None:
+                db.session.projection = (monotonic() + 60, self.model_fields)
         self._fields = {k:[c for c in v if c != "rowid"] for k,v in self.model_fields}
 
     def _execute(self, cursor, sql, args):
