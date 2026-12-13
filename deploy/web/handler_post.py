@@ -21,6 +21,7 @@ except ImportError:
 from .desk.protocol import submission_files_digest, verify_contributor_pass, verify_upload_ticket
 from .desk.schema import ensure_verdicts_table
 from .logging_util import emit_event
+from .metrics import read_body_chunk
 from .analytics import browser_event, is_automated
 
 
@@ -43,7 +44,7 @@ class PostRoutesMixin:
             return self.reply(413, b'{}')
         try:
             self.connection.settimeout(2)
-            raw = self.rfile.read(size)
+            raw = read_body_chunk(self, size)
             if len(raw) != size:
                 return self.reply(400, b'{}')
             self._body_consumed = True
@@ -69,12 +70,12 @@ class PostRoutesMixin:
             if size > app.TRACK_BODY_LIMIT:
                 remaining = min(size, 262144)
                 while remaining > 0:
-                    chunk = self.rfile.read(min(remaining, 65536))
+                    chunk = read_body_chunk(self, min(remaining, 65536))
                     if not chunk:
                         break
                     remaining -= len(chunk)
                 return self.reply(413, b'{"error":"payload too large"}')
-            raw = self.rfile.read(size) if size else b""
+            raw = read_body_chunk(self, size) if size else b""
             self._body_consumed = True
             if len(raw) != size:
                 raise ValueError()
@@ -115,7 +116,7 @@ class PostRoutesMixin:
             if not 1 <= size <= limit:
                 return self.reply(413, b'{"error":"invalid request size"}')
             self.connection.settimeout(10)
-            raw = self.rfile.read(size)
+            raw = read_body_chunk(self, size)
             self._body_consumed = True
             if len(raw) != size:
                 raise ValueError()
@@ -329,7 +330,7 @@ class PostRoutesMixin:
             size = int(self.headers.get("Content-Length", "0"))
             if not 1 <= size <= 1024 * 1024:
                 return self.reply(413, b"{}")
-            body = self.rfile.read(size)
+            body = read_body_chunk(self, size)
             self._body_consumed = True
             if len(body) != size:
                 raise ValueError()
@@ -480,7 +481,7 @@ class PostRoutesMixin:
             return self.reply(400, b'{"ec":400001,"em":"params incomplete"}')
         try:
             self.connection.settimeout(8)
-            raw = self.rfile.read(size)
+            raw = read_body_chunk(self, size)
             self._body_consumed = True
             if len(raw) != size:
                 raise ValueError("incomplete")

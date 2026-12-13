@@ -17,6 +17,18 @@ from threading import Lock
 import time
 
 
+def read_body_chunk(handler, size):
+    """Count only time spent inside stream reads, including a failed or partial read."""
+    elapsed = getattr(handler, "_body_read_s", None)
+    if not isinstance(elapsed, (int, float)):
+        return handler.rfile.read(size)
+    start = time.monotonic()
+    try:
+        return handler.rfile.read(size)
+    finally:
+        handler._body_read_s = elapsed + (time.monotonic() - start)
+
+
 def classify_route_group(route):
     if not route:
         return "other"
@@ -94,17 +106,20 @@ class Metrics:
         self._by_endpoint = dict.fromkeys(self.ENDPOINTS + ("other",), 0)
         self._by_route_group = dict.fromkeys(self.ROUTE_GROUPS, 0)
         self._route_errors = {g: dict.fromkeys(("4xx", "429", "5xx"), 0) for g in self.ROUTE_GROUPS}
-        # Never index by URLs, query parameters, IDs or handles. Keep just one
-        # histogram per fixed group and derive the global totals on scrape.
+        # Never index by URLs, query parameters, IDs or handles. Derive global
+        # totals on scrape and preserve the original five disjoint buckets.
         self._labels = tuple(label for label, _ in self.LATENCY_BOUNDS) + (">1000",)
         self._buckets = {g: dict.fromkeys(self._labels, 0) for g in self.ROUTE_GROUPS}
         self._elapsed = dict.fromkeys(self.ROUTE_GROUPS, 0.0)
+        self._slow = {g: dict(sum_ms=0.0, over_10s=0, over_60s=0, timed=0,
+                              headers_ms=0.0, body_ms=0.0, handler_ms=0.0)
+                      for g in self.ROUTE_GROUPS}
 
     def record_sqlite_error(self):
         with self._lock:
             self._sqlite_errors += 1
 
-    def record(self, method, path, code, latency_ms=None):
+    def record(self, method, path, code, latency_ms=None, *, headers_ms=None, body_ms=0):
         try:
             route = path.partition("?")[0] if isinstance(path, str) else ""
             # Only reads of the endpoint are excluded; a rejected method still counts as an error.
@@ -145,6 +160,18 @@ class Metrics:
                 if bucket is not None:
                     self._buckets[group][bucket] += 1
                     self._elapsed[group] += lat_val
+                    if bucket == ">1000":
+                        slow = self._slow[group]
+                        slow["sum_ms"] += lat_val
+                        slow["over_10s"] += lat_val > 10_000
+                        slow["over_60s"] += lat_val > 60_000
+                        # An early parse error has no complete timing breakdown.
+                        if (isinstance(headers_ms, (int, float)) and 0 <= headers_ms <= lat_val
+                                and isinstance(body_ms, (int, float)) and 0 <= body_ms <= lat_val - headers_ms):
+                            slow["timed"] += 1
+                            slow["headers_ms"] += headers_ms
+                            slow["body_ms"] += body_ms
+                            slow["handler_ms"] += lat_val - headers_ms - body_ms
         except Exception:
             # Never let metrics break a response, but surface the loss instead of hiding it.
             try:
@@ -163,11 +190,14 @@ class Metrics:
             buckets = {g: row.copy() for g, row in self._buckets.items() if by_route_group[g]}
             route_errors = {g: self._route_errors[g].copy() for g in buckets}
             elapsed = self._elapsed.copy()
+            slow = {g: self._slow[g].copy() for g, row in buckets.items() if row[">1000"]}
         total_buckets = {k: sum(row[k] for row in buckets.values()) for k in self._labels}
         latency = _latency_summary(total_buckets, sum(elapsed.values()))
         latency["by_route_group"] = {
             group: _latency_summary(row, elapsed[group]) for group, row in buckets.items()
         }
+        for group, values in slow.items():
+            latency["by_route_group"][group]["slow"] = {k: round(v, 2) for k, v in values.items()}
         payload = {
             "started_at": self._started_wall,
             "uptime_seconds": time.monotonic() - self._started_mono,

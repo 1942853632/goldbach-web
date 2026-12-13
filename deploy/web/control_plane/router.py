@@ -20,6 +20,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import bridge, ci_v4, console, policy
+from ..metrics import read_body_chunk
 from .bundles import (
     bounded_gzip_decompress as _bounded_gzip_decompress,
     parse_submission_payload as _parse_submission_payload,
@@ -346,7 +347,7 @@ class ControlPlane:
             raise StoreError("invalid_content_length", "invalid Content-Length")
         if length < 0 or length > MAX_REQUEST_BODY_BYTES:
             raise StoreError("payload_too_large", f"body exceeds {MAX_REQUEST_BODY_BYTES} bytes", status=413)
-        data = handler.rfile.read(length) if length else b""
+        data = read_body_chunk(handler, length) if length else b""
         handler._body_consumed = True
         return data
 

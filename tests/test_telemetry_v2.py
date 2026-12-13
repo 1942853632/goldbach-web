@@ -5,7 +5,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "deploy"))
@@ -16,6 +17,36 @@ from web import logging_util, metrics as metrics_mod, storage
 
 
 class TelemetryAndLoggingV2Tests(unittest.TestCase):
+    def test_slow_request_stages_and_thresholds_are_bounded_and_independent(self):
+        m = metrics_mod.Metrics()
+        for ms in (1_000, 10_000, 60_000, 60_001):
+            m.record("PUT", "/api/v1/console/private-path", 200, ms, headers_ms=10, body_ms=90)
+        m.record("GET", "/api/v1/console/private-path", 408, 1100)
+        m.record("GET", "/api/v1/console/private-path", 400, 2000, headers_ms=1900, body_ms=101)
+        m.record("GET", "/api/tasks", 200, 999)
+        m.record("GET", "/api/metrics", 200, 70_000)
+        snapshot = m.snapshot()
+        self.assertNotIn("private", json.dumps(snapshot, allow_nan=False))
+        groups = snapshot["latency_ms"]["by_route_group"]
+        self.assertNotIn("slow", groups["tasks"])
+        self.assertEqual(groups["console"]["buckets"][">1000"], 5)
+        self.assertEqual(groups["console"]["slow"], {
+            "sum_ms": 133101, "over_10s": 2, "over_60s": 1, "timed": 3,
+            "headers_ms": 30, "body_ms": 270, "handler_ms": 129701,
+        })
+        groups["console"]["slow"].clear()
+        self.assertEqual(m.snapshot()["latency_ms"]["by_route_group"]["console"]["slow"]["timed"], 3)
+
+    def test_body_timing_accumulates_partial_reads_and_preserves_exceptions(self):
+        handler = SimpleNamespace(rfile=Mock(), _body_read_s=0.0)
+        handler.rfile.read.side_effect = [b"abc", TimeoutError()]
+        with patch.object(metrics_mod, "time") as clock:
+            clock.monotonic.side_effect = [1, 2, 7, 7.25]
+            self.assertEqual(metrics_mod.read_body_chunk(handler, 4), b"abc")
+            with self.assertRaises(TimeoutError):
+                metrics_mod.read_body_chunk(handler, 1)
+        self.assertEqual(handler._body_read_s, 1.25)
+
     def test_http_errors_use_fixed_route_labels_even_without_latency(self):
         m = metrics_mod.Metrics()
         m.record("POST", "/api/desk/heartbeat?token=private", 429, 11)

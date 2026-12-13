@@ -562,6 +562,8 @@ class Handler(
 
     def handle_one_request(self):
         self._req_started = time.monotonic()
+        self._headers_done = None
+        self._body_read_s = 0.0
         self._req_id = _logging_util.new_request_id()
         self._body_consumed = False
         token = _logging_util.set_request_id(self._req_id)
@@ -573,7 +575,13 @@ class Handler(
     def log_request(self, code="-", size="-"):
         started = getattr(self, "_req_started", None)
         latency_ms = round((time.monotonic() - started) * 1000.0, 2) if started is not None else None
-        METRICS.record(getattr(self, "command", ""), getattr(self, "path", ""), code, latency_ms=latency_ms)
+        headers_ms = None
+        body_ms = 0
+        if latency_ms is not None and latency_ms > 1000 and self._headers_done is not None:
+            headers_ms = min(latency_ms, (self._headers_done - started) * 1000)
+            body_ms = min(latency_ms - headers_ms, self._body_read_s * 1000)
+        METRICS.record(getattr(self, "command", ""), getattr(self, "path", ""), code,
+                       latency_ms=latency_ms, headers_ms=headers_ms, body_ms=body_ms)
         if getattr(self, "path", "").partition("?")[0].startswith(ZHIHU_PATH):
             self.log_message("Zhihu authorization request %s", code)
         else:
@@ -582,6 +590,7 @@ class Handler(
     def parse_request(self):
         if not super().parse_request():
             return False
+        self._headers_done = time.monotonic()
         limiter = getattr(self.APP, "RATE_LIMITER", None)
         hygiene = _rate_limit.validate_request_hygiene(self.command, self.path, self.headers)
         if hygiene is not None:

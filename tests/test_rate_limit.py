@@ -405,6 +405,19 @@ class HttpSecurityIntegrationTests(unittest.TestCase):
         self.assertEqual(snap["rate_limit"]["mode"], "enforce")
         self.assertIn("limited_total", snap["rate_limit"])
 
+    def test_slow_track_separates_header_body_and_handler_time(self):
+        # Patch only the handler and metric clocks. Socket, rate-limit and
+        # thread deadlines keep using the real monotonic clock.
+        with patch.object(self.app, "time") as request_clock, patch.object(self.app._metrics, "time") as body_clock:
+            request_clock.monotonic.side_effect = [1.0, 1.25, 3.5]
+            body_clock.monotonic.side_effect = [1.5, 2.0]
+            status, _, _ = self.request("POST", "/api/track", {"key": "zhihu-question"},
+                                       headers={"Origin": "https://www.goldbach.tech"})
+        self.assertEqual(status, 200)
+        slow = self.app.METRICS.snapshot()["latency_ms"]["by_route_group"]["platform"]["slow"]
+        self.assertEqual((slow["timed"], slow["headers_ms"], slow["body_ms"], slow["handler_ms"]),
+                         (1, 250, 500, 1750))
+
     def test_track_origin_gate_and_token_bucket(self):
         ip = "203.0.113.20"
         # Cross-site browser Origin rejected with 403 and does not increment clicks.
