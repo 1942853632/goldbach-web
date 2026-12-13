@@ -370,25 +370,34 @@ def _load_site(snapshot, work):
                         return False
                 return True
 
+            def render_asset(self, body, content_type, encoding=None):
+                if encoding not in (None, "gzip") or not (
+                    content_type.startswith("text/") or content_type in ("application/javascript", "application/json")
+                ):
+                    return body
+                if content_type in ("text/plain", "application/json") and not self.path.partition("?")[0].endswith(
+                    ("/join.txt", "/join-zh.txt")
+                ):
+                    return body
+                if encoding == "gzip":
+                    body = gzip.decompress(body)
+                origin = os.environ["PUBLIC_ORIGIN"].rstrip("/").encode() + b"/"
+                body = body.replace(b"https://www.movan.tech/goldbach/", origin).replace(b"https://www.goldbach.tech/", origin)
+                if content_type == "text/html":
+                    footer = '<footer><a href="/versions">Git versions / 版本对比</a></footer>'.encode()
+                    if STAGING:
+                        if os.getenv("PUBLIC_SNAPSHOT_DB"):
+                            body = body.replace(b"</head>", b'<meta name="goldbach-public-snapshot" content="independent"></head>', 1)
+                        banner = staging_banner(os.getenv("PUBLIC_SNAPSHOT_DB"))
+                        body = re.sub(rb"<body(?:\s[^>]*)?>", lambda m: m.group() + banner, body, count=1, flags=re.I)
+                    body = body.replace(b"</body>", footer + b"</body>") if b"</body>" in body else body + footer
+                return gzip.compress(body, mtime=0) if encoding == "gzip" else body
+
             def reply(self,status,body,content_type="application/json",*args,**kwargs):
-                textual=content_type.startswith("text/") or content_type in ("application/javascript","application/json")
-                rewrite_origin=textual and (content_type not in ("text/plain","application/json") or self.path.split("?")[0].endswith(("/join.txt","/join-zh.txt")))
-                inject_html=content_type=="text/html"
-                encoding=args[1] if len(args)>1 else kwargs.get("encoding")
-                if (rewrite_origin or inject_html) and status==200 and encoding in (None,"gzip"):
-                    if encoding=="gzip": body=gzip.decompress(body)
-                    origin=os.environ["PUBLIC_ORIGIN"].rstrip("/").encode()
-                    if rewrite_origin:
-                        body=body.replace(b"https://www.movan.tech/goldbach/",origin+b"/").replace(b"https://www.goldbach.tech/",origin+b"/")
-                    if inject_html:
-                        footer=b'<footer><a href="/versions">Git versions / '+ '版本对比'.encode()+b'</a></footer>'
-                        if STAGING:
-                            if os.getenv("PUBLIC_SNAPSHOT_DB"):
-                                body=body.replace(b"</head>", b'<meta name="goldbach-public-snapshot" content="independent"></head>',1)
-                            banner=staging_banner(os.getenv("PUBLIC_SNAPSHOT_DB"))
-                            body=re.sub(rb"<body(?:\s[^>]*)?>",lambda m:m.group()+banner,body,count=1,flags=re.I)
-                        body=body.replace(b"</body>",footer+b"</body>") if b"</body>" in body else body+footer
-                    if encoding=="gzip": body=gzip.compress(body,mtime=0)
+                # Conditional responses already carry a validator for their final bytes.
+                if status == 200 and not kwargs.get("etag"):
+                    encoding = args[1] if len(args) > 1 else kwargs.get("encoding")
+                    body = self.render_asset(body, content_type, encoding)
                 self._resp_bytes = 0 if (self.command == "HEAD" or status == 304) else len(body)
                 return super().reply(status,body,content_type,*args,**kwargs)
 

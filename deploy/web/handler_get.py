@@ -537,6 +537,10 @@ class GetRoutesMixin:
             return self.public_json(payload)
         return self.reply(status, body)
 
+    def render_asset(self, body, content_type):
+        """Apply site-specific changes before compression and ETag validation."""
+        return body
+
     def _get_asset(self, slug, path, url):
         app = self.APP
         if path in QR_CODES:
@@ -549,6 +553,7 @@ class GetRoutesMixin:
                 return self.reply(404, b"{}")
             content = asset.read_bytes()
         mime = app.ASSETS[path]
+        content = self.render_asset(content, mime)
         static = mime != "text/plain"
         compressible = static and mime in {"text/css", "text/javascript", "image/svg+xml"}
         encoding = None
