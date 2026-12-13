@@ -1,5 +1,5 @@
 """Check production operator identity and the independent database target pin."""
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -112,7 +112,7 @@ class OperatorConnectionTests(unittest.TestCase):
 class ProductionCoreCompatibilityTests(unittest.TestCase):
     def test_read_schema_accepts_production_layouts_without_mirrored_cdn_logos(self):
         fixture = (Path(__file__).parent / "fixtures/core-staging-schema.sql").read_text(encoding="utf-8")
-        with sqlite3.connect(":memory:") as db:
+        with closing(sqlite3.connect(":memory:")) as db, db:
             db.executescript(fixture)
             db.execute("DROP TABLE mirrored_cdn_logos")
             objects, tables = pg_schema.read_schema(db)
@@ -130,7 +130,7 @@ class ProductionCoreCompatibilityTests(unittest.TestCase):
             "    uses_grh         INTEGER NOT NULL DEFAULT 0,\n    priority         INTEGER NOT NULL DEFAULT 0,\n    state            TEXT NOT NULL DEFAULT 'queued',",
             1,
         )
-        with sqlite3.connect(":memory:") as db:
+        with closing(sqlite3.connect(":memory:")) as db, db:
             db.executescript(current_create)
             db.execute("DROP TABLE mirrored_cdn_logos")
             _, tables_cur = pg_schema.read_schema(db)
