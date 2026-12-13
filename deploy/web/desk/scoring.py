@@ -276,66 +276,60 @@ class ScoringMixin:
             for row in rows
         ]
 
+    @staticmethod
+    def _recent_activities(conn, now):
+        # Order narrow event keys from a single pass over leases. The branch
+        # and original lease cursor preserve same-second ties across backends.
+        # Only the final 30 events need attribution and publication details.
+        rows = conn.execute("""
+            WITH stages(branch, stage) AS (VALUES (0,0), (1,1), (2,2), (3,3), (4,3), (6,3)),
+            events AS (
+                SELECT CASE s.branch WHEN 0 THEN claimed_at WHEN 1 THEN submitted_at
+                           WHEN 2 THEN checking_at WHEN 3 THEN released_at
+                           WHEN 4 THEN finished_at ELSE expires_at END AS at,
+                       gap AS lemma_id, s.stage, s.branch, l.rowid AS event_seq
+                FROM goldbach_leases l CROSS JOIN stages s
+                WHERE CASE s.branch
+                    WHEN 0 THEN direct_submission=0
+                    WHEN 1 THEN submitted_at IS NOT NULL
+                    WHEN 2 THEN checking_at IS NOT NULL
+                    WHEN 3 THEN released_at IS NOT NULL
+                    WHEN 4 THEN verdict IS NOT NULL
+                    ELSE expires_at <= ? AND released_at IS NULL AND finished_at IS NULL
+                         AND NOT (reward_pool_id IS NOT NULL AND received_at IS NOT NULL)
+                END
+                UNION ALL
+                SELECT at, gap, 3, 5, run_id FROM goldbach_check_failures
+            ), latest AS (
+                SELECT * FROM events ORDER BY at DESC, stage DESC, lemma_id, branch, event_seq LIMIT 30
+            ), details AS (
+                SELECT p.*, l.verdict, l.release_reason, l.published_sha,
+                       COALESCE(f.handle, l.handle) AS handle, COALESCE(f.head, l.head) AS head,
+                       CASE WHEN p.branch=5 THEN f.run_id WHEN p.branch IN (2,4,6) THEN l.run_id END AS run_id,
+                       CASE WHEN p.branch=5 THEN f.pr
+                            WHEN p.branch IN (2,4) OR (p.branch=6 AND l.run_id IS NOT NULL) THEN l.pr
+                       END AS pr
+                FROM latest p
+                LEFT JOIN goldbach_leases l ON p.branch<>5 AND l.rowid=p.event_seq
+                LEFT JOIN goldbach_check_failures f ON p.branch=5 AND f.run_id=p.event_seq
+            )
+            SELECT at, CASE branch WHEN 0 THEN 'claimed' WHEN 1 THEN 'submitted'
+                       WHEN 2 THEN 'checking' WHEN 3 THEN 'released' WHEN 4 THEN lower(verdict)
+                       WHEN 5 THEN 'error' ELSE 'expired' END AS kind, lemma_id,
+                   CASE WHEN pr > 0 OR (branch=4 AND verdict='ACCEPTED') THEN handle END AS handle,
+                   CASE WHEN pr > 0 THEN pr END AS pr, run_id,
+                   CASE WHEN pr > 0 THEN head
+                        WHEN branch=4 AND verdict='ACCEPTED' THEN published_sha END AS head_sha,
+                   CASE WHEN branch=3 THEN release_reason END AS reason
+            FROM details ORDER BY at DESC, stage DESC, lemma_id, branch, event_seq
+        """, (now,))
+        return [{key: value for key, value in dict(row).items() if value is not None} for row in rows]
+
     def public_status(self):
         now = int(time.time())
         with self.transaction() as conn:
             sessions, active, assignments = self._assignment_summary(conn, now)
-            # Preserve the seven UNION branches' historical order at second-resolution
-            # ties. The scoped connection exposes the old lease cursor as rowid.
-            activities = [
-                {key: value for key, value in dict(row).items() if value is not None}
-                for row in conn.execute("""
-                    WITH events AS (
-                        SELECT claimed_at AS at, 'claimed' AS kind, gap AS lemma_id,
-                               NULL AS handle, CAST(NULL AS BIGINT) AS pr, CAST(NULL AS BIGINT) AS run_id,
-                               NULL AS head_sha, NULL AS reason, 0 AS stage, 0 AS branch, rowid AS event_seq
-                        FROM goldbach_leases WHERE direct_submission=0
-                        UNION ALL
-                        SELECT submitted_at, 'submitted', gap, NULL, NULL, NULL, NULL, NULL, 1, 1, rowid
-                        FROM goldbach_leases WHERE submitted_at IS NOT NULL
-                        UNION ALL
-                        SELECT checking_at, 'checking', gap,
-                               CASE WHEN pr > 0 THEN handle END,
-                               CASE WHEN pr > 0 THEN pr END,
-                               run_id,
-                               CASE WHEN pr > 0 THEN head END,
-                               NULL, 2, 2, rowid
-                        FROM goldbach_leases WHERE checking_at IS NOT NULL
-                        UNION ALL
-                        SELECT released_at, 'released', gap, NULL, NULL, NULL, NULL, release_reason, 3, 3, rowid
-                        FROM goldbach_leases WHERE released_at IS NOT NULL
-                        UNION ALL
-                        SELECT finished_at, lower(verdict), gap,
-                               CASE WHEN pr > 0 OR verdict = 'ACCEPTED' THEN handle END,
-                               CASE WHEN pr > 0 THEN pr END,
-                               run_id,
-                               CASE WHEN pr > 0 THEN head
-                                    WHEN verdict = 'ACCEPTED' AND published_sha IS NOT NULL THEN published_sha
-                               END,
-                               NULL, 3, 4, rowid
-                        FROM goldbach_leases WHERE verdict IS NOT NULL
-                        UNION ALL
-                        SELECT at, 'error', gap,
-                               CASE WHEN pr > 0 THEN handle END,
-                               CASE WHEN pr > 0 THEN pr END,
-                               run_id,
-                               CASE WHEN pr > 0 THEN head END,
-                               NULL, 3, 5, run_id FROM goldbach_check_failures
-                        UNION ALL
-                        SELECT expires_at, 'expired', gap,
-                               CASE WHEN run_id IS NOT NULL AND pr > 0 THEN handle END,
-                               CASE WHEN run_id IS NOT NULL AND pr > 0 THEN pr END,
-                               run_id,
-                               CASE WHEN run_id IS NOT NULL AND pr > 0 THEN head END,
-                               NULL, 3, 6, rowid
-                        FROM goldbach_leases
-                        WHERE expires_at <= ? AND released_at IS NULL AND finished_at IS NULL
-                          AND NOT (reward_pool_id IS NOT NULL AND received_at IS NOT NULL)
-                    )
-                    SELECT at, kind, lemma_id, handle, pr, run_id, head_sha, reason FROM events
-                    ORDER BY at DESC, stage DESC, lemma_id, branch, event_seq LIMIT 30
-                """, (now,))
-            ]
+            activities = self._recent_activities(conn, now)
             # The same qualified windows feed both the leaderboard and the
             # duplicate-proof count. The aggregate always returns one row,
             # even for an empty desk, so no second full window scan is needed.
