@@ -23,10 +23,10 @@ import re
 import sqlite3
 from .three_db_guard import connect_service
 
-try:
-    import sponsors
-except ImportError:
+if __package__ and __package__.startswith("deploy."):
     from .. import sponsors
+else:
+    import sponsors
 
 from .community import QR_CODES, qr_asset
 from . import image_cdn

@@ -4,17 +4,18 @@ import sqlite3
 import time
 from urllib.parse import parse_qs, urlsplit
 from . import community_submissions, image_cdn
+from .metrics import read_body_chunk
 
-try:
-    from desk import canonical_handle
-    from github_identity import GithubProofError
-    import sponsors
-    from zhihu_oauth import BASE as ZHIHU_PATH
-except ImportError:
+if __package__ and __package__.startswith("deploy."):
     from ..desk import canonical_handle
     from ..github_identity import GithubProofError
     from .. import sponsors
     from ..zhihu_oauth import BASE as ZHIHU_PATH
+else:
+    from desk import canonical_handle
+    from github_identity import GithubProofError
+    import sponsors
+    from zhihu_oauth import BASE as ZHIHU_PATH
 
 
 class AuthAndSponsorMixin:
@@ -37,7 +38,7 @@ class AuthAndSponsorMixin:
                 if not 0 < size <= limit or self.headers.get_content_type() != "application/x-www-form-urlencoded":
                     return self.reply(400, b"{}")
                 self.connection.settimeout(8)
-                raw = self.rfile.read(size)
+                raw = read_body_chunk(self, size)
                 if len(raw) != size:
                     return self.reply(400, b"{}")
                 query = raw.decode("utf-8")
@@ -87,7 +88,7 @@ class AuthAndSponsorMixin:
                 self.discard_upload(size)
                 return self.oauth_response(path, sponsors.upload_error(lang, busy=True, kind=kind))
             try:
-                raw = self.rfile.read(size) if size > 0 else b""
+                raw = read_body_chunk(self, size) if size > 0 else b""
                 if len(raw) != size or self.headers.get_content_type() != "multipart/form-data":
                     raise ValueError("incomplete upload")
                 fields = sponsors.upload_fields(self.headers["Content-Type"], raw)
@@ -108,7 +109,7 @@ class AuthAndSponsorMixin:
         # Drain a buffered proxy request so closing the TLS connection keeps the error response.
         remaining = min(size, 5 * 1024 * 1024)
         while remaining > 0:
-            chunk = self.rfile.read(min(remaining, 64 * 1024))
+            chunk = read_body_chunk(self, min(remaining, 64 * 1024))
             if not chunk:
                 break
             remaining -= len(chunk)

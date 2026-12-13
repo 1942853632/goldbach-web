@@ -175,9 +175,11 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(page["total"], 4)
         self.assertEqual([(t["id"], t["readiness"]) for t in page["tasks"]],
                          [(prefix + "c", "ready"), (prefix + "b", "deps_incomplete")])
-        details = [s for s in statements if "SELECT t.* FROM tasks t" in s]
+        details = [s for s in statements if "SELECT t.* FROM json_each(" in s]
         self.assertEqual(len(details), 1)
-        self.assertIn("t.id IN (", details[0])
+        page_ids = json.dumps([prefix + "c", prefix + "b"])
+        self.assertIn(f"json_each('{page_ids}')", details[0])
+        self.assertIn("t.id=ids.value", details[0])
         self.assertIn("d.visibility = 'public'", details[0])
         self.assertIn("t.visibility = 'public'", details[0])
         self.assertNotIn(prefix + "a", details[0])
@@ -207,8 +209,10 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         fields = ("id", "desk", "status", "statement_sha256", "updated_at", "points", "readiness")
         self.assertIn("statement", full["tasks"][0])
         self.assertEqual(small, {**full, "tasks": [{k: t[k] for k in fields} for t in full["tasks"]]})
-        pages = [s for s in statements if "t.id IN (" in s]
+        pages = [s for s in statements if "t.id=ids.value" in s]
         self.assertEqual(len(pages), 1)
+        page_ids = json.dumps([t["id"] for t in full["tasks"]])
+        self.assertIn(f"json_each('{page_ids}')", pages[0])
         self.assertNotIn("t.*", pages[0])
         self.assertIn("d.visibility = 'public'", pages[0])
         self.assertIn("t.visibility = 'public'", pages[0])

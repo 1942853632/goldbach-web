@@ -8,19 +8,20 @@ import time
 import traceback
 from urllib.parse import parse_qs, urlsplit
 
-try:
+if __package__ and __package__.startswith("deploy."):
+    from ..desk import WORKBENCH_WINDOW, model_catalog_payload
+    from .. import donations, sponsors
+    from ..zhihu_oauth import BASE as ZHIHU_PATH
+else:
     from desk import WORKBENCH_WINDOW, model_catalog_payload
     import donations
     import sponsors
     from zhihu_oauth import BASE as ZHIHU_PATH
-except ImportError:
-    from ..desk import WORKBENCH_WINDOW, model_catalog_payload
-    from .. import donations, sponsors
-    from ..zhihu_oauth import BASE as ZHIHU_PATH
 
 from . import community_showcase, core_postgres, static_release
 from .board import accepts_gzip, desk_has_task, public_verdicts, verdict_summary
 from .community import QR_CODES, qr_asset
+from .desk.workbench import online_counts
 from .logging_util import emit_event
 from .pages import (
     TWIN_PRIMES_SLUG,
@@ -40,6 +41,10 @@ TASK_CLI_UPGRADE = (
     "for smaller listings. https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
 )
 LEGACY_TASK_PAGE_MAX_BYTES = 256 * 1024
+
+
+def json_bytes(payload):
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def disclosure(app, lang, prefix=""):
@@ -102,6 +107,11 @@ def render_homepage(app, slug, lang, headers):
 
 
 class GetRoutesMixin:
+    def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
+        """Serialize once for live traffic, read-only previews and handoff captures."""
+        return self.public_json_body(json_bytes(payload), cache=cache,
+                                     catalogue=catalogue, reuse_encoding=reuse_encoding)
+
     def _get_admin_page(self):
         app = self.APP
         asset = app.ROOT / "admin" / "index.html"
@@ -120,11 +130,7 @@ class GetRoutesMixin:
             if not app.ZHIHU.is_site_admin(self.headers):
                 return self.reply(403, b'{"error":"admin_required"}')
             now = int(time.time())
-            workers = {
-                (handle, instance)
-                for desk in app.DESKS.values()
-                for handle, instance in desk.online_workers(now)
-            }
+            instances, handles = online_counts(app.DESKS, now)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"workbench_unavailable"}')
         return self.reply(
@@ -132,8 +138,8 @@ class GetRoutesMixin:
             json.dumps({
                 "observed_at": now,
                 "window_seconds": WORKBENCH_WINDOW,
-                "online_instances": len(workers),
-                "online_handles": len({h for h, _ in workers}),
+                "online_instances": instances,
+                "online_handles": handles,
             }).encode(),
         )
 
@@ -218,13 +224,15 @@ class GetRoutesMixin:
                 ]
             elif view == ["legacy"]:
                 payload["cli_upgrade"] = TASK_CLI_UPGRADE
-                if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) > LEGACY_TASK_PAGE_MAX_BYTES:
-                    payload = {
-                        "problem": payload["problem"],
-                        "tasks": [],
-                        "upgrade_required": True,
-                        "cli_upgrade": TASK_CLI_UPGRADE,
-                    }
+                body = json_bytes(payload)
+                if len(body) <= LEGACY_TASK_PAGE_MAX_BYTES:
+                    return self.public_json_body(body, reuse_encoding=True)
+                payload = {
+                    "problem": payload["problem"],
+                    "tasks": [],
+                    "upgrade_required": True,
+                    "cli_upgrade": TASK_CLI_UPGRADE,
+                }
             return self.public_json(payload, reuse_encoding=True)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"tasks unavailable"}')
@@ -289,11 +297,14 @@ class GetRoutesMixin:
             return self.reply(400, b'{"error":"invalid record"}')
         try:
             with desk.transaction() as conn:
-                source, hidden = public_verdicts(conn)
-                row = conn.execute(
-                    f"SELECT json_extract(CAST(body AS TEXT), '$.manifest') FROM {source} WHERE run_id=? AND attempt=?",
-                    (*hidden, int(run[0]), int(attempt[0])),
-                ).fetchone()
+                key = int(run[0]), int(attempt[0])
+                if hasattr(conn, "public_verdict_manifest"):
+                    row = conn.public_verdict_manifest(*key)
+                else:
+                    row = conn.execute(
+                        "SELECT json_extract(CAST(body AS TEXT), '$.manifest') FROM verdicts WHERE run_id=? AND attempt=?",
+                        key,
+                    ).fetchone()
         except sqlite3.Error:
             return self.reply(503, b'{"error":"record unavailable"}')
         if row is None or row[0] is None:
@@ -333,8 +344,8 @@ class GetRoutesMixin:
                 rows = []
                 total = 0
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='verdicts'").fetchone():
-                    source, hidden = public_verdicts(conn)
-                    total = conn.execute(f"SELECT COUNT(*) FROM {source}", hidden).fetchone()[0]
+                    source, params = public_verdicts(conn)
+                    total = conn.execute(f"SELECT COUNT(*) FROM {source}", params).fetchone()[0]
                     if use_page:
                         total_pages = max(1, (total + limit - 1) // limit)
                         page_num = min(page_num, total_pages)
@@ -342,14 +353,14 @@ class GetRoutesMixin:
                         rows = conn.execute(
                             f"SELECT run_id, attempt, {projection} FROM {source} "
                             "ORDER BY run_id DESC, attempt DESC LIMIT ? OFFSET ?",
-                            (*hidden, limit + 1, offset),
+                            (*params, limit + 1, offset),
                         ).fetchall()
                     else:
                         where = "WHERE (run_id, attempt) < (?, ?)" if cursor else ""
                         rows = conn.execute(
                             f"SELECT run_id, attempt, {projection} FROM {source} {where} "
                             "ORDER BY run_id DESC, attempt DESC LIMIT 13",
-                            (*hidden, *cursor),
+                            (*params, *cursor),
                         ).fetchall()
                 results = [json.loads(row[2]) for row in rows[:limit]]
                 desk.annotate_verdicts(results, conn)
@@ -400,16 +411,7 @@ class GetRoutesMixin:
             offset=int(offset_param[0]),
             limit=limit,
         )
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
-        compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
-        if compress:
-            body = gzip.compress(body, compresslevel=3)
-        return self.public_conditional(
-            body,
-            encoding="gzip" if compress else None,
-            cache="public, max-age=60",
-            vary=True,
-        )
+        return self.public_json(payload, cache="public, max-age=60")
 
     def _get_api_rankings(self, desk, url):
         app = self.APP
@@ -501,9 +503,6 @@ class GetRoutesMixin:
             or int(query.get("limit", "24")) > 48
         ):
             return self.reply(400, b'{"error":"invalid board query"}')
-        status = 200
-        body = None
-        catalogue = False
         try:
             data = app.board_snapshot(desk)
             if path == "/api/overview":
@@ -512,10 +511,8 @@ class GetRoutesMixin:
                 payload = app.task_page(desk, data, query)
             else:
                 payload = app.catalogue_status(desk, data, query)
-                catalogue = True
         except sqlite3.Error:
-            status = 503
-            body = b'{"error":"board unavailable"}'
+            return self.reply(503, b'{"error":"board unavailable"}')
         except Exception as error:
             # Never let the logging path mask the original failure: the 500 must always be sent.
             try:
@@ -530,13 +527,16 @@ class GetRoutesMixin:
                 self.log_error("Board snapshot failed for %s: %r", path, error)
             except Exception:
                 pass
-            status = 500
-            body = b'{"error":"board_internal_error"}'
-        if status == 200:
-            if catalogue:
-                return self.public_json(payload, catalogue=True)
-            return self.public_json(payload)
-        return self.reply(status, body)
+            return self.reply(500, b'{"error":"board_internal_error"}')
+        # Keep response writes outside the snapshot error handling. A peer
+        # disconnect must not trigger a second response or a board alert.
+        if path == "/api/catalogue-status":
+            return self.public_json(payload, catalogue=True)
+        return self.public_json(payload)
+
+    def render_asset(self, body, content_type):
+        """Apply site-specific changes before compression and ETag validation."""
+        return body
 
     def _get_asset(self, slug, path, url):
         app = self.APP
@@ -550,6 +550,7 @@ class GetRoutesMixin:
                 return self.reply(404, b"{}")
             content = asset.read_bytes()
         mime = app.ASSETS[path]
+        content = self.render_asset(content, mime)
         static = mime != "text/plain"
         compressible = static and mime in {"text/css", "text/javascript", "image/svg+xml"}
         encoding = None
@@ -585,6 +586,9 @@ class GetRoutesMixin:
             return self._get_workbench_online()
         if url.path == "/api/metrics":
             snapshot = app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())
+            gateway_stats = getattr(getattr(self, "server", None), "gateway_stats", None)
+            if gateway_stats is not None:
+                snapshot["gateway"] = gateway_stats()
             pool = core_postgres.pool_stats()
             if pool is not None:
                 snapshot["db"]["postgres_pool"] = pool

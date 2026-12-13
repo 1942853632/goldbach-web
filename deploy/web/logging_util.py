@@ -80,7 +80,7 @@ def resolve_log_dir():
     return None
 
 
-def get_jsonl_logger(name, filename, log_dir=None):
+def get_jsonl_logger(name, filename, log_dir=None, *, handler_class=TimedRotatingFileHandler):
     target_dir = Path(log_dir) if log_dir is not None else resolve_log_dir()
     if target_dir is None:
         return None
@@ -96,7 +96,7 @@ def get_jsonl_logger(name, filename, log_dir=None):
             logger.setLevel(logging.INFO)
             logger.propagate = False
             if not logger.handlers:
-                rotator = TimedRotatingFileHandler(
+                rotator = handler_class(
                     str(target_dir / filename),
                     when="H",
                     interval=1,

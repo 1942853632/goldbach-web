@@ -1,4 +1,5 @@
 """Persist checked reductions and their premises alongside a desk's lease ledger."""
+from functools import cache
 import hashlib
 import json
 import os
@@ -1341,223 +1342,160 @@ def live_cut_children(conn):
     return grouped
 
 
-def _is_verified_refuted(gid, gap, refuted_ids):
-    if gid in refuted_ids:
-        return True
-    ref = gap.get("refutation") if isinstance(gap, dict) else None
-    return isinstance(ref, dict) and ref.get("status") == "verified"
+class DependencyIndex(dict):
+    """Reverse edges and static reductions for one catalogue snapshot.
+
+    Resolution, refutations and active cuts are evaluated per request. The
+    static index belongs to the snapshot, not a process-wide last-used graph.
+    """
+
+    def __init__(self, gaps, dependents=None):
+        super().__init__(dependents or {})
+        self.gaps = gaps
+        self.reduction_parents = {}
+        self.bridge_targets = {}
+        self.reduction_ids = []
+        for parent, gap in gaps.items():
+            if dependents is None:
+                for dep in gap.get("depends_on") or ():
+                    bucket = self.setdefault(dep, [])
+                    if not bucket or bucket[-1] != parent:
+                        bucket.append(parent)
+            reductions = gap.get("static_reductions")
+            if not reductions:
+                continue
+            self.reduction_ids.append(parent)
+            for sr in reductions:
+                bridge = sr.get("bridge")
+                if bridge and not sr.get("bridge_verified"):
+                    self.reduction_parents.setdefault(bridge, set()).add(parent)
+                    self.bridge_targets.setdefault(bridge, set()).add(parent)
+                for child in sr.get("inputs", ()):
+                    self.reduction_parents.setdefault(child, set()).add(parent)
 
 
-_SR_INDEX_LOCK = Lock()
-_SR_INDEX_CACHE = None
+def _dependency_index(gaps, dependents):
+    if isinstance(dependents, DependencyIndex) and dependents.gaps is gaps:
+        return dependents
+    return DependencyIndex(gaps, dependents)
 
 
-def _sr_index_for(all_gaps):
-    """Build or reuse static_reductions reverse indexes for a global_gaps mapping."""
-    global _SR_INDEX_CACHE
-    with _SR_INDEX_LOCK:
-        cached = _SR_INDEX_CACHE
-        if cached is not None and cached[0] is all_gaps and cached[1] == len(all_gaps):
-            return cached[2], cached[3]
-    sr_parents_of = {}
-    bridge_targets_of = {}
-    for pid, pgap in all_gaps.items():
-        for sr in pgap.get("static_reductions", ()):
-            bridge = sr.get("bridge")
-            if bridge and not sr.get("bridge_verified"):
-                sr_parents_of.setdefault(bridge, set()).add(pid)
-                bridge_targets_of.setdefault(bridge, set()).add(pid)
-            for inp in sr.get("inputs", ()):
-                sr_parents_of.setdefault(inp, set()).add(pid)
-    with _SR_INDEX_LOCK:
-        _SR_INDEX_CACHE = (all_gaps, len(all_gaps), sr_parents_of, bridge_targets_of)
-    return sr_parents_of, bridge_targets_of
+def _refutation_check(local, global_gaps, refuted):
+    """Look up both descriptors lazily, including a desk override of a global task."""
+    def verified(gap):
+        ref = gap.get("refutation") if gap else None
+        return isinstance(ref, dict) and ref.get("status") == "verified"
+
+    def check(gid):
+        gap = global_gaps.get(gid)
+        other = local.get(gid)
+        return verified(gap) or (other is not gap and verified(other)) or refuted(gid)
+    return check
+
+
+def _static_lemma(gap):
+    return (gap is not None and gap.get("role") == "lemma"
+            and not gap.get("dynamic") and not gap.get("claims_closed"))
+
+
+def _unsettled_consumers(root, index, resolved, refuted):
+    """Find terminal consumers still needed, or None if retirement is impossible.
+
+    Follow conditionals and unverified bridges to the actual targets, even if
+    the implication itself has a proof. A refutation, a missing target or a
+    dangling implication keeps the original lemma open.
+    """
+    stack = list(index.get(root, ()))
+    stack.extend(index.reduction_parents.get(root, ()))
+    seen = {root}
+    pending = []
+    terminal = False
+    while stack:
+        gid = stack.pop()
+        if gid in seen:
+            continue
+        seen.add(gid)
+        gap = index.gaps.get(gid)
+        if gap is None or refuted(gid):
+            return None
+        if gap.get("role") == "conditional" or gid in index.bridge_targets:
+            targets = set(index.get(gid, ()))
+            targets.update(index.bridge_targets.get(gid, ()))
+            targets.discard(root)
+            if not targets:
+                return None
+            stack.extend(targets - seen)
+        else:
+            terminal = True
+            if not resolved(gid):
+                if not _static_lemma(gap):
+                    return None
+                pending.append(gid)
+    return pending if terminal else None
+
+
+def _superseded(roots, index, resolved, refuted):
+    """Propagate settled consumers back to their prerequisites.
+
+    Each reachable static lemma is evaluated once. Cycles with unsatisfied
+    consumers never enter the ready list and cannot retire themselves.
+    """
+    todo = list(roots)
+    checked = set()
+    missing = {}
+    waiting = {}
+    ready = []
+    while todo:
+        gid = todo.pop()
+        if gid in checked:
+            continue
+        checked.add(gid)
+        if not _static_lemma(index.gaps.get(gid)) or refuted(gid) or resolved(gid):
+            continue
+        pending = _unsettled_consumers(gid, index, resolved, refuted)
+        if pending is None:
+            continue
+        if pending:
+            missing[gid] = len(pending)
+            for consumer in pending:
+                waiting.setdefault(consumer, []).append(gid)
+                if consumer not in checked:
+                    todo.append(consumer)
+        else:
+            ready.append(gid)
+
+    superseded = set()
+    while ready:
+        consumer = ready.pop()
+        superseded.add(consumer)
+        for gid in waiting.get(consumer, ()):
+            missing[gid] -= 1
+            if not missing[gid]:
+                ready.append(gid)
+    return superseded
 
 
 def is_static_task_superseded(
     gap_id, static_gaps, is_resolved_fn, is_refuted_fn, *, global_gaps=None, global_dependents=None,
 ):
-    """Single-task equivalent of ``gap_id in superseded_static_tasks(...)`` without full-graph fixed point."""
-    if gap_id not in static_gaps:
-        return False
+    """Only visit the selected lemma's reachable consumers for a single claim."""
     all_gaps = global_gaps if global_gaps is not None else static_gaps
-    cgap = all_gaps.get(gap_id)
-    if (
-        cgap is None
-        or cgap.get("dynamic")
-        or cgap.get("claims_closed")
-        or cgap.get("role") != "lemma"
-    ):
+    if gap_id not in static_gaps or not _static_lemma(all_gaps.get(gap_id)):
         return False
-    if global_dependents is not None:
-        dependents = global_dependents
-    else:
-        dependents = {}
-        for gid, gap in all_gaps.items():
-            for dep in gap.get("depends_on", ()):
-                dependents.setdefault(dep, []).append(gid)
-    sr_parents_of, bridge_targets_of = _sr_index_for(all_gaps)
-
-    resolved_memo = {}
-    refuted_memo = {}
-    superseded_memo = {}
-    evaluating = set()
-
-    def _refuted(gid):
-        res = refuted_memo.get(gid)
-        if res is None:
-            g1 = all_gaps.get(gid)
-            g2 = static_gaps.get(gid)
-            res = bool(
-                (g1 is not None and _is_verified_refuted(gid, g1, ()))
-                or (g2 is not None and _is_verified_refuted(gid, g2, ()))
-                or is_refuted_fn(gid)
-            )
-            refuted_memo[gid] = res
-        return res
-
-    def _resolved(gid):
-        res = resolved_memo.get(gid)
-        if res is None:
-            res = bool(is_resolved_fn(gid))
-            resolved_memo[gid] = res
-        return res
-
-    def _eval(cid):
-        if cid in superseded_memo:
-            return superseded_memo[cid]
-        if cid in evaluating:
-            return False
-        gap = all_gaps.get(cid)
-        if (
-            gap is None
-            or gap.get("dynamic")
-            or gap.get("claims_closed")
-            or gap.get("role") != "lemma"
-            or _refuted(cid)
-            or _resolved(cid)
-        ):
-            superseded_memo[cid] = False
-            return False
-        direct = set(dependents.get(cid, ())) | sr_parents_of.get(cid, set())
-        if not direct:
-            superseded_memo[cid] = False
-            return False
-        evaluating.add(cid)
-        try:
-            queue = list(direct)
-            visited = {cid}
-            terminal_settled = 0
-            still_needed = False
-            while queue:
-                u = queue.pop(0)
-                if u in visited:
-                    continue
-                visited.add(u)
-                ugap = all_gaps.get(u)
-                if ugap is None or _refuted(u):
-                    still_needed = True
-                    break
-                is_implication = ugap.get("role") == "conditional" or u in bridge_targets_of
-                if is_implication:
-                    outs = (set(dependents.get(u, ())) | bridge_targets_of.get(u, set())) - {cid}
-                    if not outs:
-                        still_needed = True
-                        break
-                    queue.extend(outs - visited)
-                else:
-                    positive_u = _resolved(u) and not _refuted(u)
-                    if not positive_u and not _eval(u):
-                        still_needed = True
-                        break
-                    terminal_settled += 1
-            result = (not still_needed) and terminal_settled > 0
-        finally:
-            evaluating.discard(cid)
-        if result or not evaluating:
-            superseded_memo[cid] = result
-        return result
-
-    return _eval(gap_id)
+    index = _dependency_index(all_gaps, global_dependents)
+    refuted = _refutation_check(static_gaps, all_gaps, is_refuted_fn)
+    return gap_id in _superseded((gap_id,), index, cache(is_resolved_fn), cache(refuted))
 
 
 def superseded_static_tasks(
     static_gaps, resolved_ids, *, global_gaps=None, global_dependents=None, refuted_ids=frozenset(),
 ):
-    """Identify unresolved auxiliary static lemmas ('role' == 'lemma') whose every
-    non-conditional transitive downstream consumer is already positively resolved.
-
-    Guardrails:
-    - Never retires dynamic control-plane tasks ('dynamic' is truthy).
-    - Never retires standalone 'target' or 'endpoint' conjectures (or untyped tasks).
-    - Never treats a refuted downstream consumer as positively settled.
-    - Never treats a 'conditional' implication or a static reduction's 'bridge'
-      as a terminal settled consumer; traversal continues to the unconditional target.
-    """
+    """Retire only static auxiliary lemmas with positively settled downstream consumers."""
     all_gaps = global_gaps if global_gaps is not None else static_gaps
-    if global_dependents is not None:
-        dependents = global_dependents
-    else:
-        dependents = {}
-        for gid, gap in all_gaps.items():
-            for dep in gap.get("depends_on", ()):
-                dependents.setdefault(dep, []).append(gid)
-
-    all_refuted = set(refuted_ids)
-    for mapping in (all_gaps, static_gaps):
-        for gid, gap in mapping.items():
-            if _is_verified_refuted(gid, gap, ()):
-                all_refuted.add(gid)
-    positive_resolved = set(resolved_ids) - all_refuted
-
-    sr_parents_of, bridge_targets_of = _sr_index_for(all_gaps)
-
-    superseded = set()
-    changed = True
-    while changed:
-        changed = False
-        for cid, cgap in all_gaps.items():
-            if (
-                cid in superseded
-                or cid in resolved_ids
-                or cid in all_refuted
-                or cgap.get("dynamic")
-                or cgap.get("claims_closed")
-                or cgap.get("role") != "lemma"
-            ):
-                continue
-            direct = set(dependents.get(cid, ())) | sr_parents_of.get(cid, set())
-            if not direct:
-                continue
-            queue = list(direct)
-            visited = {cid}
-            terminal_settled = 0
-            still_needed = False
-            while queue:
-                u = queue.pop(0)
-                if u in visited:
-                    continue
-                visited.add(u)
-                ugap = all_gaps.get(u)
-                if ugap is None or u in all_refuted:
-                    still_needed = True
-                    break
-                is_implication = ugap.get("role") == "conditional" or u in bridge_targets_of
-                if is_implication:
-                    outs = (set(dependents.get(u, ())) | bridge_targets_of.get(u, set())) - {cid}
-                    if not outs:
-                        still_needed = True
-                        break
-                    queue.extend(outs - visited)
-                else:
-                    if u not in positive_resolved and u not in superseded:
-                        still_needed = True
-                        break
-                    terminal_settled += 1
-            if not still_needed and terminal_settled > 0:
-                superseded.add(cid)
-                changed = True
-    return superseded & static_gaps.keys()
+    index = _dependency_index(all_gaps, global_dependents)
+    refuted = _refutation_check(static_gaps, all_gaps, refuted_ids.__contains__)
+    settled = _superseded(static_gaps, index, resolved_ids.__contains__, refuted)
+    return settled & static_gaps.keys()
 
 
 def task_dispatch_metrics(
@@ -1566,26 +1504,14 @@ def task_dispatch_metrics(
 ):
     """Compute bottom-up DAG readiness and downstream unlock weights for task dispatch."""
     all_gaps = global_gaps if global_gaps is not None else gaps_by_id
-    if global_dependents is not None:
-        dependents = global_dependents
-    else:
-        dependents = {}
-        for gid, gap in all_gaps.items():
-            for dep in gap.get("depends_on", ()):
-                dependents.setdefault(dep, []).append(gid)
+    dependents = _dependency_index(all_gaps, global_dependents)
+    refuted = _refutation_check(gaps_by_id, all_gaps, refuted_ids.__contains__)
 
-    all_refuted = set(refuted_ids)
-    for mapping in (gaps_by_id, all_gaps):
-        for gid, gap in mapping.items():
-            if _is_verified_refuted(gid, gap, ()):
-                all_refuted.add(gid)
-    positive_resolved = set(resolved_ids) - all_refuted
+    def proved(gid):
+        return gid in resolved_ids and not refuted(gid)
 
     if superseded_ids is None:
-        superseded_ids = superseded_static_tasks(
-            all_gaps, positive_resolved,
-            global_gaps=all_gaps, global_dependents=dependents, refuted_ids=all_refuted,
-        )
+        superseded_ids = _superseded(all_gaps, dependents, resolved_ids.__contains__, refuted)
 
     def _lookup_gap(gid):
         return gaps_by_id.get(gid) or all_gaps.get(gid) or {}
@@ -1593,12 +1519,12 @@ def task_dispatch_metrics(
     def _premise_blocked(cid):
         cgap = _lookup_gap(cid)
         if not cgap:
-            return cid not in positive_resolved
-        if cid in all_refuted or cgap.get("refutation"):
+            return not proved(cid)
+        if refuted(cid) or cgap.get("refutation"):
             return True
         # Stalled or manually closed unresolved children (e.g. PR #23 closed cut families)
         # must not keep pinning their parent in awaiting_premises.
-        return cid not in positive_resolved and bool(cgap.get("claims_closed"))
+        return cid not in resolved_ids and bool(cgap.get("claims_closed"))
 
     parents_awaiting = set()
     premise_best = {}
@@ -1608,19 +1534,19 @@ def task_dispatch_metrics(
         total = len(c_list)
         if not total:
             return
-        done = sum(1 for c in c_list if c in positive_resolved)
+        done = sum(1 for c in c_list if proved(c))
         score = (1000 if done == total - 1 else 100) + (100 * done) // total
         prog = f"{done}/{total}"
         for c in c_list:
             extra_dependents.setdefault(c, set()).add(pid)
-            if c not in positive_resolved and not _lookup_gap(c).get("claims_closed"):
+            if not proved(c) and not _lookup_gap(c).get("claims_closed"):
                 prev = premise_best.get(c)
                 if prev is None or score > prev[0]:
                     premise_best[c] = (score, prog)
 
     for pid, cut_lists in (live_cuts or {}).items():
         pgap = _lookup_gap(pid)
-        if not pgap or pid in resolved_ids or pid in all_refuted or pgap.get("refutation"):
+        if not pgap or pid in resolved_ids or refuted(pid) or pgap.get("refutation"):
             continue
         valid = [
             c_list for c_list in cut_lists
@@ -1632,8 +1558,9 @@ def task_dispatch_metrics(
                 _register_reduction(pid, c_list)
 
     sr_ready_parents = {}
-    for pid, pgap in all_gaps.items():
-        if pid in resolved_ids or pid in all_refuted or pgap.get("refutation"):
+    for pid in dependents.reduction_ids:
+        pgap = all_gaps[pid]
+        if pid in resolved_ids or refuted(pid) or pgap.get("refutation"):
             continue
         valid_srs = []
         ready_prog = None
@@ -1646,7 +1573,7 @@ def task_dispatch_metrics(
             c_list = list(dict.fromkeys(inputs if bridge_verified else [*inputs, bridge]))
             if any(_premise_blocked(c) for c in c_list):
                 continue
-            if all(c in positive_resolved for c in c_list):
+            if all(proved(c) for c in c_list):
                 ready_prog = f"{len(c_list)}/{len(c_list)}"
                 break
             valid_srs.append(c_list)
@@ -1661,26 +1588,16 @@ def task_dispatch_metrics(
 
     metrics = {}
     for gid, gap in gaps_by_id.items():
-        known_deps = [
+        unproved_deps = [] if gid in sr_ready_parents else [
             d for d in gap.get("depends_on", ())
-            if d in gaps_by_id or d in all_gaps
+            if (d in gaps_by_id or d in all_gaps) and not proved(d)
         ]
-        refuted_deps = (
-            []
-            if gid in sr_ready_parents
-            else [d for d in known_deps if d in all_refuted]
-        )
-        unproved_deps = (
-            []
-            if gid in sr_ready_parents
-            else [d for d in known_deps if d not in positive_resolved]
-        )
         awaiting = gid in parents_awaiting
         if awaiting:
             readiness, tier = "awaiting_premises", 2
         elif gid in sr_ready_parents:
             readiness, tier = "ready", 0
-        elif refuted_deps:
+        elif any(refuted(d) for d in unproved_deps):
             readiness, tier = "blocked_refuted", 3
         elif not unproved_deps:
             readiness, tier = "ready", 0
@@ -1694,7 +1611,7 @@ def task_dispatch_metrics(
         blocking_count = sum(
             1 for v in raw_deps
             if (v in gaps_by_id or v in all_gaps)
-            and v not in resolved_ids and v not in all_refuted and v not in superseded_ids
+            and v not in resolved_ids and not refuted(v) and v not in superseded_ids
             and v not in sr_ready_parents
             and not _lookup_gap(v).get("refutation")
         )
@@ -1724,7 +1641,7 @@ def cut_descriptor(data):
     return gap
 
 
-_CATALOGUE_CACHE_LOCK = __import__("threading").Lock()
+_CATALOGUE_CACHE_LOCK = Lock()
 _CATALOGUE_CACHE: dict[str, tuple[float, int, int, tuple[int, ...], dict]] = {}
 _CATALOGUE_CACHE_TTL = 10.0
 
@@ -1983,7 +1900,7 @@ def plan_hash(plan):
     return digest(json.dumps(plan, sort_keys=True, separators=(",", ":")))
 
 
-def complete(conn, desk, result):
+def complete(conn, desk, result, *, external_state=None):
     """Compare the worker's pinned plan again inside the transaction recording completion."""
     run, parent = result["run"], result["parent"]
     if type(run) is not int or run <= 0 or not isinstance(result["plan_hash"], str):
@@ -2003,5 +1920,5 @@ def complete(conn, desk, result):
     cert = {**result, "proof": plan["proof"], "module": module, "statement_sha256": digest(plan["statement"])}
     conn.execute("INSERT INTO assembled_proofs VALUES (?,?,?)", (parent, run, json.dumps(cert)))
     conn.execute("UPDATE reductions SET state='completed' WHERE run=?", (run,))
-    desk.settle(conn, parent, "prove", int(time.time()))
+    desk.settle(conn, parent, "prove", int(time.time()), external_state=external_state)
     return True

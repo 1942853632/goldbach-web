@@ -7,25 +7,25 @@ Strictly scoped to `/api/v1/*` and `/downloads/gb.py` so the original frontend (
 
 from __future__ import annotations
 
-import base64
-import gzip
 import hashlib
 import hmac
-import io
 import json
 import logging
 import os
 import re
-import struct
-import tarfile
 import time
 import traceback
-import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import bridge, ci_v4, console, policy
+from ..metrics import read_body_chunk
+from .bundles import (
+    bounded_gzip_decompress as _bounded_gzip_decompress,
+    parse_submission_payload as _parse_submission_payload,
+    parse_ticket_files,
+)
 from .store import (
     DEFAULT_PRIORITY_QUEUE_LEVEL,
     PlatformStore,
@@ -59,176 +59,6 @@ def should_close_unread_body(handler: Any, status: int) -> bool:
         return int(raw_len) != 0
     except ValueError:
         return True
-
-
-def _bounded_gzip_decompress(raw: bytes, max_bytes: int = policy.MAX_DECOMPRESSED_BYTES) -> bytes:
-    out = bytearray()
-    try:
-        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
-            while True:
-                chunk = gz.read(65536)
-                if not chunk:
-                    break
-                if len(out) + len(chunk) > max_bytes:
-                    raise StoreError(
-                        "decompressed_payload_too_large",
-                        f"decompressed bundle exceeds {max_bytes} bytes",
-                        status=413,
-                    )
-                out.extend(chunk)
-    except StoreError:
-        raise
-    except (OSError, EOFError, zlib.error) as exc:
-        raise StoreError("invalid_gzip", f"failed to decompress gzip body: {exc}")
-    return bytes(out)
-
-
-def _parse_submission_payload(
-    content_type: str,
-    raw_body: bytes,
-    qs: dict[str, list[str]],
-    *,
-    limits: policy.BundleLimits = policy.STANDARD_BUNDLE_LIMITS,
-) -> tuple[dict[str, Any], dict[str, bytes]]:
-    ct = (content_type or "").split(";", 1)[0].strip().lower()
-    max_files = limits.max_files
-    max_file_bytes = limits.max_file_bytes
-    if ct in ("", "application/json"):
-        try:
-            body = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise StoreError("invalid_json", f"invalid JSON body: {exc}")
-        if not isinstance(body, dict):
-            raise StoreError("invalid_json", "JSON body must be an object")
-        files: dict[str, bytes] = {}
-        total = 0
-        if isinstance(body.get("files"), list):
-            if max_files is not None and len(body["files"]) > max_files:
-                raise StoreError("too_many_files", f"file count exceeds {max_files}", status=413)
-            for item in body["files"]:
-                if not isinstance(item, dict) or "path" not in item:
-                    raise StoreError("invalid_files", "each file entry must have 'path'")
-                rel = str(item["path"]).lstrip("/")
-                if "content_b64" in item:
-                    raw = base64.b64decode(item["content_b64"])
-                elif "content" in item:
-                    raw = str(item["content"]).encode("utf-8")
-                else:
-                    raise StoreError("invalid_files", f"file {rel!r} missing content")
-                if max_file_bytes is not None and len(raw) > max_file_bytes:
-                    raise StoreError("file_too_large", f"{rel} exceeds {max_file_bytes} bytes", status=413)
-                total += len(raw)
-                if total > limits.max_source_bytes:
-                    raise StoreError("bundle_too_large", f"bundle exceeds {limits.max_source_bytes} bytes", status=413)
-                files[rel] = raw
-        elif "source" in body:
-            entry = str(body.get("entry_file") or "Proof.lean")
-            raw = str(body["source"]).encode("utf-8")
-            if max_file_bytes is not None and len(raw) > max_file_bytes:
-                raise StoreError("file_too_large", f"{entry} exceeds {max_file_bytes} bytes", status=413)
-            if len(raw) > limits.max_source_bytes:
-                raise StoreError("bundle_too_large", f"bundle exceeds {limits.max_source_bytes} bytes", status=413)
-            files[entry] = raw
-        else:
-            raise StoreError("missing_files", "submission requires 'files' list or 'source' string")
-        return body, files
-
-    if ct in ("application/gzip", "application/octet-stream"):
-        unpacked = _bounded_gzip_decompress(raw_body, limits.max_decompressed_bytes)
-        meta = {
-            "task_id": (qs.get("task_id") or [""])[0],
-            "kind": (qs.get("kind") or ["prove"])[0],
-            "model": (qs.get("model") or [""])[0],
-            "harness": (qs.get("harness") or [""])[0],
-            "harness_version": (qs.get("harness_version") or [""])[0],
-            "compile_profile": (qs.get("compile_profile") or [""])[0],
-            "no_priority": (qs.get("no_priority") or [""])[0],
-            "priority": (qs.get("priority") or [""])[0],
-        }
-        files = {}
-        total = 0
-        if unpacked.startswith(b"GBDL\x01"):
-            off = 5
-            if len(unpacked) < off + 4:
-                raise StoreError("invalid_bundle", "truncated GBDL v1 header")
-            lean_len = struct.unpack("<I", unpacked[off : off + 4])[0]
-            off += 4
-            if off + lean_len > len(unpacked) or (max_file_bytes is not None and lean_len > max_file_bytes):
-                raise StoreError("invalid_bundle", "invalid or oversized GBDL v1 payload", status=413)
-            files["Proof.lean"] = unpacked[off : off + lean_len]
-        elif unpacked.startswith(b"GBDL\x02"):
-            off = 5
-            if len(unpacked) < off + 4:
-                raise StoreError("invalid_bundle", "truncated GBDL v2 header")
-            count = struct.unpack("<I", unpacked[off : off + 4])[0]
-            off += 4
-            if count == 0:
-                raise StoreError("invalid_bundle", "GBDL v2 must contain at least one file")
-            if max_files is not None and count > max_files:
-                raise StoreError("too_many_files", f"GBDL v2 file count exceeds {max_files}", status=413)
-            for _ in range(count):
-                if off + 4 > len(unpacked):
-                    raise StoreError("invalid_bundle", "truncated GBDL v2 path length")
-                plen = struct.unpack("<I", unpacked[off : off + 4])[0]
-                off += 4
-                if plen == 0 or plen > 512 or off + plen + 36 > len(unpacked):
-                    raise StoreError("invalid_bundle", "invalid GBDL v2 entry header")
-                rel = unpacked[off : off + plen].decode("utf-8")
-                off += plen
-                expected_sha = unpacked[off : off + 32].hex()
-                off += 32
-                size = struct.unpack("<I", unpacked[off : off + 4])[0]
-                off += 4
-                if off + size > len(unpacked) or (max_file_bytes is not None and size > max_file_bytes):
-                    raise StoreError("file_too_large", f"{rel} invalid/oversized entry", status=413)
-                total += size
-                if total > limits.max_source_bytes:
-                    raise StoreError("bundle_too_large", f"bundle exceeds {limits.max_source_bytes} bytes", status=413)
-                data = unpacked[off : off + size]
-                off += size
-                if policy.sha256_bytes(data) != expected_sha:
-                    raise StoreError("digest_mismatch", f"SHA-256 mismatch for {rel}")
-                files[rel] = data
-        else:
-            try:
-                with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as tf:
-                    file_count = 0
-                    for member in tf:
-                        if member.size < 0:
-                            raise StoreError("invalid_bundle", f"tar member {member.name!r} has negative size")
-                        if member.isdir():
-                            continue
-                        if not member.isfile() or member.issparse():
-                            raise StoreError("invalid_bundle", f"tar member {member.name!r} must be a regular file")
-                        file_count += 1
-                        if max_files is not None and file_count > max_files:
-                            raise StoreError("too_many_files", f"tar exceeds {max_files} files", status=413)
-                        if max_file_bytes is not None and member.size > max_file_bytes:
-                            raise StoreError("file_too_large", f"tar member {member.name!r} exceeds {max_file_bytes} bytes", status=413)
-                        total += member.size
-                        if total > limits.max_source_bytes:
-                            raise StoreError("bundle_too_large", f"tar exceeds {limits.max_source_bytes} bytes", status=413)
-                        raw_name = member.name.replace("\\", "/")
-                        parts = [pt for pt in raw_name.split("/") if pt != ""]
-                        if raw_name.startswith("/") or ".." in parts:
-                            raise StoreError("invalid_path", f"unsafe tar path {member.name!r}")
-                        rel = raw_name
-                        while rel.startswith("./"):
-                            rel = rel[2:]
-                        if not rel or rel.startswith("/"):
-                            raise StoreError("invalid_path", f"unsafe tar path {member.name!r}")
-                        f = tf.extractfile(member)
-                        if f is None:
-                            raise StoreError("invalid_bundle", f"cannot read tar member {member.name!r}")
-                        data = f.read()
-                        files[rel] = data
-            except StoreError:
-                raise
-            except (tarfile.TarError, RecursionError) as exc:
-                raise StoreError("invalid_bundle", f"unsupported binary bundle: {exc}")
-        return meta, files
-
-    raise StoreError("unsupported_media_type", f"unsupported Content-Type {ct!r}", status=415)
 
 
 class ControlPlane:
@@ -269,15 +99,18 @@ class ControlPlane:
         """Return lock details if `task_id` or a covering ancestor has an active assembly job."""
         if not desk or not task_id:
             return None
-        active = self.store.active_assembly_jobs(desk)
-        if not active:
-            self._asm_lock_cache.pop(desk, None)
-            return None
-        cache_key = tuple(jid for jid, _dk, _pid in active)
+        # The existing key only needs active job IDs. Avoid loading Lean sources
+        # on a hit and recheck the cache after waiting for the platform lock.
+        current_ids = self.store.active_assembly_job_ids(desk) if desk in self._asm_lock_cache else None
         cached = self._asm_lock_cache.get(desk)
-        if cached is not None and cached[0] == cache_key:
+        if cached is not None and cached[0] == current_ids:
             locked_map = cached[1]
         else:
+            active = self.store.active_assembly_jobs(desk)
+            if not active:
+                self._asm_lock_cache.pop(desk, None)
+                return None
+            cache_key = tuple(jid for jid, _dk, _pid in active)
             parent_ids = {pid for _jid, _dk, pid in active if pid}
             locked_map = self.store.native_assembly_locked_tasks(desk, parent_ids)
             if self.app_view is not None and parent_ids:
@@ -517,7 +350,7 @@ class ControlPlane:
             raise StoreError("invalid_content_length", "invalid Content-Length")
         if length < 0 or length > MAX_REQUEST_BODY_BYTES:
             raise StoreError("payload_too_large", f"body exceeds {MAX_REQUEST_BODY_BYTES} bytes", status=413)
-        data = handler.rfile.read(length) if length else b""
+        data = read_body_chunk(handler, length) if length else b""
         handler._body_consumed = True
         return data
 
@@ -541,6 +374,33 @@ class ControlPlane:
         else:
             handler.reply(status, raw, "application/json")
 
+    def _console_view(
+        self, path: str, require_auth: Callable[[str], dict[str, Any]], query: console.Query,
+    ) -> dict[str, Any]:
+        """Resolve a read-only view and enforce the scope for this request."""
+        match path.removeprefix("/api/v1/console/"):
+            case "session":
+                return console.session(self.store, require_auth("publish"))
+            case "overview":
+                return console.overview(self.store, require_auth("publish"), query("range", "24h"),
+                                        view=query("view", ""))
+            case "dispatch":
+                return console.dispatch(self.store, require_auth("publish"), view=query("view", ""))
+            case "submissions":
+                return console.submissions(self.store, require_auth("publish"), query)
+            case "jobs":
+                return console.jobs(self.store, require_auth("publish"), query)
+            case "records":
+                require_auth("admin")
+                return console.records(self.app_view, query)
+            case "services":
+                require_auth("admin")
+                return console.services(self.app_view)
+            case "audit":
+                require_auth("admin")
+                return console.audit(self.store, query)
+        raise StoreError("not_found", f"unknown GET {path}", status=404)
+
     def handle_request(self, handler: Any, method: str) -> None:
         parsed = urlparse(handler.path)
         path = unquote(parsed.path).rstrip("/") or "/"
@@ -557,8 +417,9 @@ class ControlPlane:
         def optional_auth() -> dict[str, Any] | None:
             return self.store.try_authenticate_token(self._bearer_token(handler))
 
-        def task_access() -> dict[str, bool]:
-            scopes = set((optional_auth() or {}).get("scopes", ()))
+        def task_access(*, for_console: bool = False) -> dict[str, bool]:
+            viewer = require_auth("publish") if for_console else optional_auth()
+            scopes = set((viewer or {}).get("scopes", ()))
             return {"can_view_reserve": bool(scopes & {"admin", "publish"}), "can_view_deleted": "admin" in scopes}
 
         try:
@@ -579,32 +440,8 @@ class ControlPlane:
                 if path == "/api/v1/whoami":
                     self._send_json(handler, 200, require_auth())
                     return
-                if path == "/api/v1/console/session":
-                    self._send_json(handler, 200, console.session(self.store, require_auth("publish")))
-                    return
-                if path == "/api/v1/console/overview":
-                    actor = require_auth("publish")
-                    self._send_json(handler, 200, console.overview(self.store, actor, q1("range", "24h")))
-                    return
-                if path == "/api/v1/console/submissions":
-                    actor = require_auth("publish")
-                    self._send_json(handler, 200, console.submissions(self.store, actor, q1))
-                    return
-                if path == "/api/v1/console/jobs":
-                    actor = require_auth("publish")
-                    self._send_json(handler, 200, console.jobs(self.store, actor, q1))
-                    return
-                if path == "/api/v1/console/records":
-                    require_auth("admin")
-                    self._send_json(handler, 200, console.records(self.app_view, q1))
-                    return
-                if path == "/api/v1/console/services":
-                    require_auth("admin")
-                    self._send_json(handler, 200, console.services(self.app_view))
-                    return
-                if path == "/api/v1/console/audit":
-                    require_auth("admin")
-                    self._send_json(handler, 200, console.audit(self.store, q1))
+                if path.startswith("/api/v1/console/"):
+                    self._send_json(handler, 200, self._console_view(path, require_auth, q1))
                     return
                 if path == "/api/v1/desks":
                     viewer = optional_auth()
@@ -633,10 +470,9 @@ class ControlPlane:
                     self._send_json(handler, 200, self.store.get_desk(m.group(1), **task_access()))
                     return
                 if path == "/api/v1/routes":
-                    viewer = optional_auth()
-                    scopes = set(viewer.get("scopes", ())) if viewer else set()
-                    is_admin = "admin" in scopes
-                    can_see_non_approved = is_admin or ("publish" in scopes)
+                    for_console = q1("view") == "console"
+                    access = task_access(for_console=for_console)
+                    can_see_non_approved = access["can_view_reserve"]
                     req_status = (q1("status", "approved") or "approved").strip().lower()
                     if req_status != "approved" and not can_see_non_approved:
                         raise StoreError("forbidden", "viewing non-approved routes requires publish or admin scope", status=403)
@@ -645,10 +481,14 @@ class ControlPlane:
                         status=req_status,
                         include_all=can_see_non_approved and req_status != "approved",
                     )
-                    self._send_json(handler, 200, {"routes": routes})
+                    res = {"routes": routes}
+                    if for_console:
+                        res = console.research_list(self.store, "routes", res, include_deleted=access["can_view_deleted"])
+                    self._send_json(handler, 200, res)
                     return
                 if path == "/api/v1/tasks":
-                    access = task_access()
+                    for_console = q1("view") == "console"
+                    access = task_access(for_console=for_console)
                     can_view_reserve = access["can_view_reserve"]
                     req_vis = (q1("visibility", "public") or "public").strip().lower()
                     if req_vis != "public" and not can_view_reserve:
@@ -664,6 +504,8 @@ class ControlPlane:
                         limit=int(q1("limit", "50")),
                         offset=int(q1("offset", "0")),
                     )
+                    if for_console:
+                        res = console.research_list(self.store, "tasks", res, include_deleted=access["can_view_deleted"])
                     self._send_json(handler, 200, res)
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
@@ -1074,6 +916,7 @@ class ControlPlane:
                     meta, files = _parse_submission_payload(
                         handler.headers.get("Content-Type", ""), raw_body, qs, limits=limits,
                     )
+                    del raw_body
                     sub_task_id = str(meta.get("task_id", "")).strip()
                     sub_desk = self.store.get_task_desk(sub_task_id, allow_reserved=True)
                     if not sub_desk:
@@ -1442,9 +1285,9 @@ class ControlPlane:
         if self.app_view is None:
             raise StoreError("desk_unavailable", "desk bridge unavailable", status=503)
         try:
-            from ..desk.protocol import submission_files_digest, verify_upload_ticket
+            from ..desk.protocol import verify_upload_ticket
         except ImportError:
-            from web.desk.protocol import submission_files_digest, verify_upload_ticket  # type: ignore[no-redef]
+            from web.desk.protocol import verify_upload_ticket  # type: ignore[no-redef]
 
         raw_body = self._read_body(handler)
         ticket_tok = (handler.headers.get("X-Goldbach-Upload-Ticket") or "").strip()
@@ -1453,56 +1296,9 @@ class ControlPlane:
         if not ticket:
             raise StoreError("invalid_upload_ticket", "missing, invalid, or expired upload ticket", status=401)
 
-        unpacked = _bounded_gzip_decompress(raw_body)
-        files: dict[str, bytes] = {}
+        files = parse_ticket_files(raw_body, ticket)
+        del raw_body
         entry_file = str(ticket.get("file") or "").strip()
-        if unpacked.startswith(b"GBDL\x01"):
-            if len(unpacked) < 9:
-                raise StoreError("invalid_bundle", "truncated GBDL v1 header")
-            lean_len = struct.unpack("<I", unpacked[5:9])[0]
-            if lean_len > policy.MAX_FILE_BYTES or 9 + lean_len > len(unpacked):
-                raise StoreError("invalid_bundle", "invalid or oversized GBDL v1 payload", status=413)
-            lean_bytes = unpacked[9 : 9 + lean_len]
-            if hashlib.sha256(lean_bytes).hexdigest() != ticket.get("source_sha256"):
-                raise StoreError("source_sha256_mismatch", "uploaded Lean source does not match signed ticket", status=400)
-            files[entry_file or "Proof.lean"] = lean_bytes
-        elif unpacked.startswith(b"GBDL\x02"):
-            if len(unpacked) < 9:
-                raise StoreError("invalid_bundle", "truncated GBDL v2 header")
-            count = struct.unpack("<I", unpacked[5:9])[0]
-            if count < 1 or count > policy.MAX_BUNDLE_FILES:
-                raise StoreError("too_many_files", f"GBDL v2 file count must be 1..{policy.MAX_BUNDLE_FILES}", status=413)
-            off = 9
-            total = 0
-            manifest_rows: list[dict[str, Any]] = []
-            for _ in range(count):
-                if off + 4 > len(unpacked):
-                    raise StoreError("invalid_bundle", "truncated GBDL v2 path length")
-                plen = struct.unpack("<I", unpacked[off : off + 4])[0]
-                off += 4
-                if plen == 0 or plen > 512 or off + plen + 36 > len(unpacked):
-                    raise StoreError("invalid_bundle", "invalid GBDL v2 entry header")
-                rel = unpacked[off : off + plen].decode("utf-8", "strict")
-                off += plen
-                sha_bytes = unpacked[off : off + 32]
-                off += 32
-                flen = struct.unpack("<I", unpacked[off : off + 4])[0]
-                off += 4
-                if flen > policy.MAX_FILE_BYTES or off + flen > len(unpacked):
-                    raise StoreError("file_too_large", f"{rel} exceeds size limit", status=413)
-                content = unpacked[off : off + flen]
-                off += flen
-                if hashlib.sha256(content).digest() != sha_bytes:
-                    raise StoreError("sha256_mismatch", f"SHA-256 mismatch for {rel}")
-                total += flen
-                if total > policy.MAX_BUNDLE_BYTES:
-                    raise StoreError("bundle_too_large", "bundle exceeds size limit", status=413)
-                files[rel] = content
-                manifest_rows.append({"path": rel, "sha256": sha_bytes.hex(), "bytes": flen})
-            if submission_files_digest(manifest_rows) != ticket.get("source_sha256"):
-                raise StoreError("source_sha256_mismatch", "uploaded bundle files digest does not match signed ticket", status=400)
-        else:
-            raise StoreError("invalid_bundle", "expected GBDL v1 or v2 gzipped bundle")
 
         desk_slug = str(ticket.get("problem") or "goldbach")
         desk_sub_id = str(ticket.get("submission_id") or "").strip()

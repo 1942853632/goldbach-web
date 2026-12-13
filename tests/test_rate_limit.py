@@ -404,6 +404,57 @@ class HttpSecurityIntegrationTests(unittest.TestCase):
         snap = json.loads(m_body)
         self.assertEqual(snap["rate_limit"]["mode"], "enforce")
         self.assertIn("limited_total", snap["rate_limit"])
+        self.assertNotIn("gateway", snap)
+        self.httpd.gateway_stats = lambda: {"started": 120, "rejected": 2}
+        _, _, body = self.request("GET", "/api/metrics")
+        self.assertEqual(json.loads(body)["gateway"], {"started": 120, "rejected": 2})
+
+    def test_live_request_is_visible_before_status_and_cleared_after_response(self):
+        entered, release = threading.Event(), threading.Event()
+        sending, finish = threading.Event(), threading.Event()
+        seen = []
+
+        def serve(handler, *args):
+            entered.set()
+            release.wait(5)
+            handler.send_response(200)
+            sending.set()
+            finish.wait(5)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        with patch.object(self.app.Handler, "_get_api_tasks", serve), ThreadPoolExecutor(1) as pool:
+            client = pool.submit(self.request, "GET", "/api/tasks?query=private")
+            try:
+                for event, unlock in [(entered, release), (sending, finish)]:
+                    self.assertTrue(event.wait(5))
+                    status, _, body = self.request("GET", "/api/metrics")
+                    self.assertEqual(status, 200)
+                    self.assertNotIn(b"private", body)
+                    sample = json.loads(body)
+                    self.assertEqual(set(sample["inflight"]), {"tasks"})
+                    seen.append((sample["inflight"]["tasks"], sample["requests"]["total"]))
+                    unlock.set()
+            finally:
+                release.set()
+                finish.set()
+            self.assertEqual(client.result(timeout=5)[0], 200)
+        self.assertEqual((seen[0][0]["handler"], seen[0][1]), (1, 0))
+        self.assertEqual((seen[1][0]["response"], seen[1][1]), (1, 1))
+        self.assertEqual(json.loads(self.request("GET", "/api/metrics")[2])["inflight"], {})
+
+    def test_slow_track_separates_header_body_and_handler_time(self):
+        # Patch only the handler and metric clocks. Socket, rate-limit and
+        # thread deadlines keep using the real monotonic clock.
+        with patch.object(self.app, "time") as request_clock, patch.object(self.app._metrics, "time") as body_clock:
+            request_clock.monotonic.side_effect = [1.0, 1.25, 3.5]
+            body_clock.monotonic.side_effect = [1.5, 2.0]
+            status, _, _ = self.request("POST", "/api/track", {"key": "zhihu-question"},
+                                       headers={"Origin": "https://www.goldbach.tech"})
+        self.assertEqual(status, 200)
+        slow = self.app.METRICS.snapshot()["latency_ms"]["by_route_group"]["platform"]["slow"]
+        self.assertEqual((slow["timed"], slow["headers_ms"], slow["body_ms"], slow["handler_ms"]),
+                         (1, 250, 500, 1750))
 
     def test_track_origin_gate_and_token_bucket(self):
         ip = "203.0.113.20"

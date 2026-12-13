@@ -8,10 +8,6 @@ import os
 import re
 import secrets
 import sqlite3
-if __package__:
-    from .web.three_db_guard import connect_service
-else:
-    from web.three_db_guard import connect_service
 import time
 from contextlib import closing
 from html import escape
@@ -19,10 +15,17 @@ from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from github_identity import GITHUB_DEVICE_URL, GithubProofError, PROOF_FILENAME, new_challenge, proof_text, verify_gist
-import donations
-import sponsors
-from web import community_submissions as community
+if __package__:
+    from . import donations, sponsors
+    from .github_identity import GITHUB_DEVICE_URL, GithubProofError, PROOF_FILENAME, new_challenge, proof_text, verify_gist
+    from .web import community_submissions as community
+    from .web.three_db_guard import connect_service
+else:
+    import donations
+    import sponsors
+    from github_identity import GITHUB_DEVICE_URL, GithubProofError, PROOF_FILENAME, new_challenge, proof_text, verify_gist
+    from web import community_submissions as community
+    from web.three_db_guard import connect_service
 
 
 ORIGIN = os.getenv("PUBLIC_ORIGIN", "http://localhost").rstrip("/")
@@ -245,7 +248,7 @@ class ZhihuOAuth:
         sid = self.session_id(headers)
         if not sid:
             return False
-        with closing(self._connect(timeout=15)) as db:
+        with closing(connect_service(self.db, timeout=15, pooled_read=True)) as db:
             return db.execute("""
                 SELECT 1 FROM sessions s JOIN site_admins a ON s.subject=a.subject
                 WHERE s.sid=? AND s.expires>?

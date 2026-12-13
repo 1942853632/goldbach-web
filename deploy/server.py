@@ -32,22 +32,15 @@ try:
 except Exception:
     pass
 
-from desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_catalog_payload
-import donations
-from github_identity import GithubDeviceAuth, GithubProofError
-from landau import BASELINE, exponent_record
-from presence import SitePresence
-import qr
-import reductions
-import sponsors
-from zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
-
-
-@lru_cache(maxsize=16)
-def _gzip_task_listing(body):
-    return gzip.compress(body, compresslevel=3, mtime=0)
-
-try:
+# Keep each site in one import namespace. Mixed imports duplicate dependency
+# indexes, exception classes, connection pools and process-level locks.
+if __package__:
+    from . import donations, qr, reductions, sponsors
+    from .desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_catalog_payload
+    from .github_identity import GithubDeviceAuth, GithubProofError
+    from .landau import BASELINE, exponent_record
+    from .presence import SitePresence
+    from .zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
     from .web import (
         core_postgres as _core_postgres,
         analytics as _analytics,
@@ -66,7 +59,16 @@ try:
         share as _share,
         storage as _storage,
     )
-except ImportError:
+else:
+    from desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_catalog_payload
+    import donations
+    from github_identity import GithubDeviceAuth, GithubProofError
+    from landau import BASELINE, exponent_record
+    from presence import SitePresence
+    import qr
+    import reductions
+    import sponsors
+    from zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
     from web import (
         core_postgres as _core_postgres,
         analytics as _analytics,
@@ -85,6 +87,12 @@ except ImportError:
         share as _share,
         storage as _storage,
     )
+
+
+@lru_cache(maxsize=16)
+def _gzip_task_listing(body):
+    return gzip.compress(body, compresslevel=3, mtime=0)
+
 
 # Re-exported constants and pure helpers for backward compatibility.
 ADMIN_ASSETS = _storage.ADMIN_ASSETS
@@ -117,7 +125,6 @@ BOARD_TASK_FIELDS = _board.BOARD_TASK_FIELDS
 accepts_gzip = _board.accepts_gzip
 available_tasks = lambda desk, limit, offset=0, **kw: _board.available_tasks_cached(_APP, desk, limit, offset, **kw)
 catalogue_gzip = _board.catalogue_gzip
-catalogue_status = _board.catalogue_status
 claimable = _board.claimable
 program_key = _board.program_key
 search_task_details = _board.search_task_details
@@ -178,6 +185,11 @@ catalogue_openings = lambda: _storage.catalogue_openings(CATALOGUE_ROOT, RELEASE
 OPENINGS = catalogue_openings()
 PROBLEM_FILE = CATALOGUE_ROOT / "problems.json"
 if THREE_DB_DIR:
+    if __package__:
+        from .web.desk.three_db_lifecycle import Lifecycle
+    else:
+        from web.desk.three_db_lifecycle import Lifecycle
+    _DESK_WORKSPACE = Lifecycle(THREE_DB_DIR)
     GOLDBACH_CATALOGUE = MERGED_CATALOGUES["goldbach"]
     PROBLEMS = {slug: doc for slug, doc in MERGED_CATALOGUES.items() if slug != "goldbach"}
 else:
@@ -192,9 +204,10 @@ GOLDBACH_CATALOGUE, PROBLEMS = _dep_overlay.apply_dependency_overlay(
 GAPS = GOLDBACH_CATALOGUE["gaps"]
 
 
-def _make_desk(slug, gaps):
+def _make_desk(slug, gaps, *, sync_catalogue=True):
     if THREE_DB_DIR:
-        return Desk.from_three_db(THREE_DB_DIR, gaps, SECRET, slug=slug, openings=OPENINGS, sync_catalogue=True)
+        return Desk.from_three_db(_DESK_WORKSPACE, gaps, SECRET, slug=slug, openings=OPENINGS,
+                                  sync_catalogue=sync_catalogue)
     path = DB if slug == "goldbach" else DB.with_name(slug + ".sqlite3")
     return Desk(path, gaps, SECRET, OPENINGS, slug=slug)
 
@@ -320,10 +333,8 @@ def _publish_desks(desks, problems, routes):
     # A fresh cache also drops cross-desk graph edges, rankings and cached claims.
     cache = _board.BoardCache()
     for slug, desk in desks.items():
-        desk.external_resolved_fn = _board.external_resolved_for(cache, desks, desk)
-        desk.external_refuted_fn = _board.external_refuted_for(cache, desks, desk)
+        _board.bind_dependencies(cache, desks, desk)
         desk.external_pending_fn = lambda s=slug: CONTROL_PLANE.store.pending_v3_only_counts(s)
-        desk.global_graph_fn = lambda: _board.global_graph_snapshot(cache, desks)
     globals().update(
         DESKS=desks, PROBLEMS=problems, TASK_ROUTE=routes,
         GAP_DESKS={gid: slug for slug, desk in desks.items() for gid in desk.gaps},
@@ -398,11 +409,7 @@ def _stage_desk_upsert(slug, doc):
         desks = dict(DESKS)
         problems = dict(PROBLEMS)
         routes = dict(TASK_ROUTE)
-        candidate = (
-            Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
-            if THREE_DB_DIR
-            else Desk(DB.with_name(slug + ".sqlite3"), doc["gaps"], SECRET, OPENINGS, slug=slug)
-        )
+        candidate = _make_desk(slug, doc["gaps"], sync_catalogue=False)
         if candidate.gaps.keys() & GAP_DESKS.keys():
             raise ValueError("duplicate public task")
         problems[slug] = doc
@@ -439,7 +446,7 @@ def _stage_desk_visibility(slug, visibility, *, profile_override=None):
                     else:
                         doc.pop("materials", None)
                 _validate_problem_doc(doc)
-                candidate = Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
+                candidate = _make_desk(slug, doc["gaps"], sync_catalogue=False)
                 if candidate.gaps.keys() & GAP_DESKS.keys():
                     raise ValueError("duplicate public task")
                 problems[slug] = doc
@@ -510,6 +517,7 @@ research_status = lambda desk=DESK, *, compact=False, board=False, index=False: 
 invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False: BOARD_CACHE.invalidate(
     desk, verdicts=verdicts, desks=DESKS, soft=soft
 )
+invalidate_rejection = lambda desk: BOARD_CACHE.invalidate_rejection(desk, DESKS)
 desk_claim_counts = lambda desk: _board.desk_claim_counts(BOARD_CACHE, desk)
 board_snapshot_bundle = lambda desk: _board.board_snapshot_bundle(_APP, desk)
 board_snapshot = lambda desk: _board.board_snapshot(_APP, desk)
@@ -517,10 +525,11 @@ available_tasks_cached = lambda desk, limit, offset=0, **kw: _board.available_ta
 task_detail_cached = lambda desk, gap_id: _board.task_detail_cached(_APP, desk, gap_id)
 map_route = lambda desk, gap: _board.map_route(DESK, desk, gap)
 board_overview = lambda desk, data, lang=None, known_tracks=None: _board.board_overview(
-    DESK, desk, data, lang=lang, known_tracks=known_tracks
+    DESK, desk, data, lang=lang, known_tracks=known_tracks, cache=BOARD_CACHE
 )
+catalogue_status = lambda desk, data, query: _board.catalogue_status(desk, data, query, cache=BOARD_CACHE)
 board_task = lambda desk, data, gap, counts=None: _board.board_task(DESK, desk, data, gap, counts)
-task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query)
+task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query, cache=BOARD_CACHE)
 desk_routes = lambda slug, lang: _board.desk_routes(
     slug,
     lang,
@@ -541,8 +550,7 @@ twin_primes_page = lambda lang: _pages.twin_primes_page(_APP, lang)
 directory_page = lambda lang: _pages.directory_page(_APP, lang)
 
 china_networks = lambda: _geo.china_networks(ROOT / "china-apnic.txt")
-NETWORKS = tuple(china_networks())
-CN_IP_RANGES = _geo.build_ip_ranges(NETWORKS)
+CN_IP_RANGES = _geo.china_ip_ranges(ROOT / "china-apnic.txt")
 is_china_ip = lambda addr: _geo.is_ip_in_ranges(addr, CN_IP_RANGES)
 METRICS = _metrics.Metrics()
 RATE_LIMITER = globals().get("SHARED_RATE_LIMITER")
@@ -563,26 +571,45 @@ class Handler(
 
     def handle_one_request(self):
         self._req_started = time.monotonic()
+        self._headers_done = None
+        self._body_read_s = 0.0
         self._req_id = _logging_util.new_request_id()
         self._body_consumed = False
         token = _logging_util.set_request_id(self._req_id)
+        self._active_request = METRICS.begin_request(self._req_started)
         try:
             super().handle_one_request()
         finally:
+            METRICS.end_request(self._active_request)
             _logging_util.reset_request_id(token)
 
     def log_request(self, code="-", size="-"):
+        self._active_request.phase("response")
         started = getattr(self, "_req_started", None)
         latency_ms = round((time.monotonic() - started) * 1000.0, 2) if started is not None else None
-        METRICS.record(getattr(self, "command", ""), getattr(self, "path", ""), code, latency_ms=latency_ms)
-        if getattr(self, "path", "").partition("?")[0].startswith(ZHIHU_PATH):
+        headers_ms = None
+        body_ms = 0
+        if latency_ms is not None and latency_ms > 1000 and self._headers_done is not None:
+            headers_ms = min(latency_ms, (self._headers_done - started) * 1000)
+            body_ms = min(latency_ms - headers_ms, self._body_read_s * 1000)
+        METRICS.record(getattr(self, "command", ""), getattr(self, "path", ""), code,
+                       latency_ms=latency_ms, headers_ms=headers_ms, body_ms=body_ms)
+        self.log_access(code, size, latency_ms)
+
+    def log_access(self, code, size, latency_ms):
+        route = getattr(self, "path", "").partition("?")[0]
+        if route.startswith(ZHIHU_PATH):
             self.log_message("Zhihu authorization request %s", code)
+        elif "?" in getattr(self, "requestline", ""):
+            self.log_message('"%s %s %s" %s %s', self.command or "-", route or "-", self.request_version, code, size)
         else:
             super().log_request(code, size)
 
     def parse_request(self):
         if not super().parse_request():
             return False
+        self._headers_done = time.monotonic()
+        self._active_request.parsed(self.command, self.path)
         limiter = getattr(self.APP, "RATE_LIMITER", None)
         hygiene = _rate_limit.validate_request_hygiene(self.command, self.path, self.headers)
         if hygiene is not None:
@@ -700,20 +727,21 @@ class Handler(
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def public_conditional(self, body, content_type="application/json", encoding=None, cache="public, max-age=10", vary=False):
-        etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+    def public_conditional(self, body, content_type="application/json", encoding=None, cache="public, max-age=10", vary=False, *, etag=None):
+        if etag is None:
+            etag = '"' + hashlib.sha256(body).hexdigest() + '"'
         validators = {item.strip().removeprefix("W/") for item in self.headers.get("If-None-Match", "").split(",")}
         if etag in validators or "*" in validators:
             return self.reply(304, b"", content_type, cache=cache, etag=etag, vary=vary)
         return self.reply(200, body, content_type, encoding=encoding, cache=cache, etag=etag, vary=vary)
 
-    def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
+    def public_json_body(self, body, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
         # Keep ETag revalidation without allowing a cached public page to outlive a hide.
         if THREE_DB_DIR and self.path.partition("?")[0].rsplit("/", 1)[-1] in {
             "overview", "task", "tasks", "task-page", "task-search", "catalogue-status", "record-manifest",
+            "models", "rankings",
         }:
             cache = "public, no-cache"
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
         if compress:
             if catalogue:

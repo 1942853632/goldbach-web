@@ -1,9 +1,12 @@
 """End-to-end tests use only generated, disposable databases."""
 from contextlib import closing
+from functools import cache
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import Lock
 import unittest
 from unittest.mock import patch
 
@@ -11,20 +14,16 @@ from ops import migrate_sqlite_3db as cli
 from ops.sqlite_3db import audit, convert, files, schema
 
 
-class SnapshotFixture(unittest.TestCase):
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.parent = Path(folder.name).resolve()
-        self.root = self.parent / "备份 #1?"
-        self.state = self.root / "state"
-        self.platform = self.state / "control-plane/platform.sqlite3"
-        self.graph = self.root / "content/current/fact-graph.sqlite"
-        self.out = self.parent / "new"
-        self.paths = {s: self.state / (s + ".sqlite3") for s in schema.SOURCES}
-        self.paths.update({"platform": self.platform, "fact-graph": self.graph})
-        for name, path in self.paths.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
+_source_init = Lock()
+
+
+@cache
+def _source_images():
+    """Keep only the bytes of the closed, pristine source databases."""
+    images = []
+    with tempfile.TemporaryDirectory() as folder:
+        for name in schema.SOURCES:
+            path = Path(folder) / (name + ".sqlite3")
             with closing(sqlite3.connect(path)) as db, db:
                 if name == "platform":  # WAL header, but no unmerged frames after close.
                     db.execute("PRAGMA journal_mode=WAL")
@@ -35,6 +34,29 @@ class SnapshotFixture(unittest.TestCase):
                 elif name == "fact-graph":
                     db.executemany("INSERT INTO meta VALUES(?,?)", [
                         ("built_at", "2026-12-07T12:00:00Z"), ("node_count", "0"), ("edge_count", "0")])
+            images.append((name, path.read_bytes()))
+    return tuple(images)
+
+
+class SnapshotFixture(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.parent = Path(folder.name).resolve()
+        self.root = self.parent / ("备份 #1%" if os.name == "nt" else "备份 #1?")
+        self.state = self.root / "state"
+        self.platform = self.state / "control-plane/platform.sqlite3"
+        self.graph = self.root / "content/current/fact-graph.sqlite"
+        self.out = self.parent / "new"
+        self.paths = {s: self.state / (s + ".sqlite3") for s in schema.SOURCES}
+        self.paths.update({"platform": self.platform, "fact-graph": self.graph})
+        with _source_init:
+            images = _source_images()
+        for name, image in images:
+            path = self.paths[name]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as output:
+                output.write(image)
         self.archive = self.state / "archive/old.sqlite3"
         self.archive.parent.mkdir()
         self.archive.write_bytes(b"never touch")
@@ -56,6 +78,19 @@ class SnapshotFixture(unittest.TestCase):
 
 
 class MigrationTests(SnapshotFixture):
+    def test_snapshot_copies_preserve_wal_without_sharing_files(self):
+        peer = SnapshotFixture()
+        self.addCleanup(peer.doCleanups)
+        peer.setUp()
+        for name, path in self.paths.items():
+            self.assertFalse(path.samefile(peer.paths[name]))
+            self.assertEqual(files.digest(path), files.digest(peer.paths[name]))
+        self.edit("platform", "DELETE FROM desks")
+        with closing(sqlite3.connect(peer.platform)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM desks").fetchone(), (len(schema.DESKS),))
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
     def add_incidental_tables(self, path):
         with closing(sqlite3.connect(path)) as db:
             db.executescript(schema._sections()["desk"] + schema._sections()["recovery"])

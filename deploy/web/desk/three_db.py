@@ -5,7 +5,7 @@ unqualified reads (including joins, windows and nested SELECTs) through TEMP
 views. Writes go to the physical table, preserving native rowcount, RETURNING,
 conflict handling and SAVEPOINT semantics. No global monkey patches.
 """
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, ExitStack
 from functools import lru_cache
 import re
 import sqlite3
@@ -172,10 +172,53 @@ class DeskConnection:
 
     def hidden_task_ids(self):
         """Exclude explicitly hidden IDs anywhere, including old verdicts on a previous desk."""
+        # idx_tasks_visibility starts with (visibility, desk). Seek to the
+        # next owner of public tasks instead of joining every public task.
+        # Both columns are NOT NULL. The two ranges skip the public key, and
+        # the LEFT JOIN also hides tasks whose owner is missing.
         return frozenset(row[0] for row in self._db.execute("""
-            SELECT t.id FROM main.tasks t LEFT JOIN main.desks d ON d.slug=t.desk
-            WHERE t.visibility IS NOT 'public' OR d.visibility IS NOT 'public'
+            WITH RECURSIVE owners(slug) AS (
+                SELECT MIN(desk) FROM main.tasks WHERE visibility='public'
+                UNION ALL
+                SELECT (SELECT MIN(desk) FROM main.tasks WHERE visibility='public' AND desk>o.slug)
+                FROM owners o WHERE o.slug IS NOT NULL
+            )
+            SELECT id FROM main.tasks WHERE visibility<'public' OR visibility>'public'
+            UNION ALL
+            SELECT id FROM main.tasks WHERE visibility='public' AND desk IN (
+                SELECT o.slug FROM owners o LEFT JOIN main.desks d ON d.slug=o.slug
+                WHERE o.slug IS NOT NULL AND d.visibility IS NOT 'public'
+            )
         """))
+
+    def public_verdict_manifest(self, run_id, attempt):
+        """Check one scoped verdict against its task's current owner, including after a move."""
+        # Keep the desk-scoped verdicts view. Only the task and its owner are
+        # global lookups. A retired ID has no task row and remains visible.
+        return self._db.execute("""
+            SELECT json_extract(CAST(v.body AS TEXT), '$.manifest')
+            FROM verdicts v
+            LEFT JOIN main.tasks t ON t.id=json_extract(CAST(v.body AS TEXT), '$.lemma_id')
+            LEFT JOIN main.desks d ON d.slug=t.desk
+            WHERE v.run_id=? AND v.attempt=?
+              AND (t.id IS NULL OR (t.visibility='public' AND d.visibility='public'))
+        """, (run_id, attempt)).fetchone()
+
+    def verdict_filter(self, hidden, *, indexed=False):
+        """Keep short lists inline and bound SQL size for large private catalogues."""
+        if not hidden:
+            return "", ()
+        key = "lemma" if indexed else "json_extract(CAST(body AS TEXT), '$.lemma_id')"
+        if len(hidden) <= 512:
+            marks = ",".join("?" for _ in hidden)
+            return f"WHERE coalesce({key} NOT IN ({marks}), 1)", tuple(hidden)
+        return self._large_verdict_filter(key, hidden)
+
+    def _large_verdict_filter(self, key, hidden):
+        # SQLite desk connections live for one transaction. Reuse its immutable
+        # set without a temp table, a write, or relaxing the read authorizer.
+        self._db.create_function("desk_task_hidden", 1, frozenset(hidden).__contains__, deterministic=True)
+        return f"WHERE NOT desk_task_hidden({key})", ()
 
     def ordered_cut_tasks(self):
         """Preserve the original per-desk insertion order, independent of the PK index."""
@@ -384,20 +427,29 @@ def catalogue_bindings(desk, openings, *, sync):
 
 @contextmanager
 def transaction(lifecycle, desk, *, write=False):
-    """Set up views before acquiring the single writer lock."""
+    """Queue PostgreSQL writers before checkout. Build SQLite views before locking."""
     path, _ = _paths(lifecycle.core_path.parent)
     from ..core_postgres import connect
     from .postgres_scope import PostgresDesk
-    pg = connect(path, read_only=not write, pooled=True)
-    with closing(pg or sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)) as db:
+    with ExitStack() as stack:
+        def lock_writer():
+            # Match moderation_tx's lock order without tying up a pool slot.
+            stack.enter_context(db_write_lock(path))
+            if _paths(lifecycle.core_path.parent)[0] != path:
+                raise LifecycleError('工作副本路径已改变')
+
+        pg = connect(path, read_only=not write, pooled=True, before_checkout=lock_writer if write else None)
+        db = stack.enter_context(closing(pg or sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)))
         if lifecycle._identity(db) != lifecycle._workspace:
             raise LifecycleError('工作副本批次不匹配')
         db.row_factory = sqlite3.Row
         if pg is None:
             db.execute('PRAGMA synchronous=FULL')
             scope = scoped_connection(db, desk, write=write)
+            if write:
+                stack.enter_context(db_write_lock(path))
         else:
             scope = PostgresDesk(db, desk, write)
-        with db_write_lock(path) if write else nullcontext(), db:
+        with db:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             yield scope

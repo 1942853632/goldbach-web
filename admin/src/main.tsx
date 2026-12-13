@@ -12,7 +12,7 @@ import Login, { Brand } from './Login'
 import Overview from './Overview'
 import Governance from './Governance'
 import Research from './Research'
-import { Audit, Rankings, Runtime, Policy, Workers } from './Operations'
+import { Audit, Rankings, Runtime, Policy, Workers, type Health } from './Operations'
 import Submissions from './Submissions'
 import Records from './Records'
 
@@ -27,12 +27,12 @@ const envName: Record<string, string> = {local: '本地环境', production: '生
 const role = (user: Session) => user.scopes.includes('super_admin') ? '超级管理员' : user.is_admin ? '管理员' : '发布者'
 const route = () => location.hash.slice(1) || 'overview'
 
-function CurrentPage({page}: {page: string}) {
+function CurrentPage({page, health}: {page: string; health: ReturnType<typeof useQuery<Health>>}) {
   switch (page) {
     case 'desks': case 'routes': case 'tasks': return <Research page={page}/>
     case 'flags': case 'permissions': case 'tokens': return <Governance page={page}/>
     case 'overview': case 'progress': return <Overview progress={page === 'progress'}/>
-    case 'runtime': return <Runtime/>
+    case 'runtime': return <Runtime health={health}/>
     case 'policy': return <Policy/>
     case 'workers': return <Workers/>
     case 'rankings': return <Rankings/>
@@ -67,7 +67,8 @@ function Shell({logout}: {logout: () => void}) {
   const [dialog, setDialog] = useState<'search'|'profile'|'help'|null>(null)
   const [busy, setBusy] = useState(false)
   const [automatic, setAutomatic] = useState(false)
-  const health = useQuery<{status: string; environment?:string}>('/health')
+  const health = useQuery<Health>('/health')
+  const reloadHealth = health.reload
   const ok = health.data?.status === 'ok'
   const allowed = (item: Item) => item[3] === 'tokens' ? user.can_manage_tokens : !item[3] || isAdmin
   const all = groups.flatMap(g => g[1]).filter(allowed)
@@ -78,7 +79,11 @@ function Shell({logout}: {logout: () => void}) {
   const canAuto = ['overview','progress','submissions','workers','runtime'].includes(page)
   useEffect(() => {
     document.title = title + ' · Goldbach 控制台'
-    const change = () => { setPath(route()); setDrawer(false); setDialog(null); window.scrollTo(0,0) }
+    const change = () => {
+      const next = route()
+      if (next === 'runtime') reloadHealth()
+      setPath(next); setDrawer(false); setDialog(null); window.scrollTo(0,0)
+    }
     const key = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setDrawer(false)
       if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey) && !document.querySelector('dialog[open]')) {
@@ -88,7 +93,7 @@ function Shell({logout}: {logout: () => void}) {
     window.addEventListener('keydown',key)
     window.addEventListener('hashchange',change)
     return () => {window.removeEventListener('keydown',key); window.removeEventListener('hashchange',change)}
-  }, [title])
+  }, [title, reloadHealth])
   useEffect(() => {
     const check = () => {
       if (document.hidden || document.querySelector('dialog[open] [data-onetime-secret]')) return
@@ -141,7 +146,7 @@ function Shell({logout}: {logout: () => void}) {
           <div className="actions">{canAuto && <label className="auto"><input type="checkbox" checked={automatic} onChange={e=>setAutomatic(e.target.checked)}/>每分钟刷新</label>}
             <button onClick={update} disabled={busy} aria-label="刷新数据"><RefreshCw className={busy ? 'spin' : ''}/><span>刷新</span></button></div>
         </div>
-        <CurrentPage key={[path,user.scopes.join(','),user.can_manage_tokens].join(':')} page={page}/>
+        <CurrentPage key={[path,user.scopes.join(','),user.can_manage_tokens].join(':')} page={page} health={health}/>
       </div>
     </main>
     {dialog === 'search' && <Palette items={all} close={()=>setDialog(null)}/>}

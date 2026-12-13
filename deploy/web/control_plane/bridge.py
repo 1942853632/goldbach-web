@@ -4,8 +4,6 @@ Responsibilities:
 - Seed existing catalogue tasks from `deploy/server.py` DESKS into PlatformStore (idempotent, <100ms).
 - Mirror accepted v3 pull-worker proofs back into the original Desk `verdicts` table and invalidate
   BOARD_CACHE so the untouched original frontend immediately displays newly verified lemmas.
-- Merge control-plane verified proofs on top of the snapshot `verified-imports.json` so existing
-  verified proofs are never lost or emptied on startup.
 """
 
 from __future__ import annotations
@@ -384,12 +382,16 @@ def _invalidate_desk_cache(
     verdicts: bool = False,
     soft: bool = False,
     trigger_refresh: bool = False,
+    rejection: bool = False,
 ) -> None:
     """Invalidate a desk's board cache, tolerating legacy test mocks without a `soft` kwarg."""
     snapshots = getattr(getattr(app, "BOARD_CACHE", None), "snapshots", None)
     warm = trigger_refresh and isinstance(snapshots, dict) and desk_obj in snapshots
     inv = getattr(app, "invalidate_desk_cache", None)
-    if callable(inv):
+    local = getattr(app, "invalidate_rejection", None) if rejection else None
+    if callable(local):
+        local(desk_obj)
+    elif callable(inv):
         if soft:
             try:
                 inv(desk_obj, verdicts=verdicts, soft=True)
@@ -852,18 +854,19 @@ def _restore_proofs(store, payload, *, verified_map: dict[str, str] | None = Non
 
 def _pending_receipt_rows(store, target_job: str | None) -> list[Any]:
     with store._lock:
+        # As in sync_task_fences, keep SQLite's pending index usable for ordered replay.
         if target_job:
             return store._conn.execute(
                 """SELECT payload_json FROM core_outbox
                    WHERE kind=? AND processed_at IS NULL
                      AND json_extract(payload_json,'$.job_id')=?
-                   ORDER BY seq""",
+                   ORDER BY +seq""",
                 (RECEIPT_EVENT, target_job),
             ).fetchall()
         return store._conn.execute(
             """SELECT payload_json FROM core_outbox
                WHERE kind=? AND processed_at IS NULL
-               ORDER BY seq""",
+               ORDER BY +seq""",
             (RECEIPT_EVENT,),
         ).fetchall()
 
@@ -1135,7 +1138,10 @@ def _apply_bound_job(app, store, job_id, outcome, result=None):
     # while evicting the verdict index for actual verdicts. Visibility changes still
     # call invalidate_desk_views and must evict the snapshot immediately.
     lease_only = outcome in ("cancelled", "error")
-    _invalidate_desk_cache(app, desk, verdicts=not lease_only, soft=True, trigger_refresh=True)
+    # Bound rejections only finish an undecided lease. They do not settle a
+    # task, revoke a prior acceptance, or alter any cross-desk prerequisites.
+    _invalidate_desk_cache(app, desk, verdicts=not lease_only, soft=True, trigger_refresh=True,
+                           rejection=outcome == "rejected")
     return True
 
 
@@ -1147,22 +1153,31 @@ def _sync_bound_archives(app, service, entries):
 
 def apply_bound_archives_locked(db, entries, desks):
     updated = 0
+    # Reuse a validated binding only across adjacent reads in this writer.
+    # Iterating a generator or writing a lease can change the underlying rows.
+    reuse = type(entries) in (list, tuple) and len(entries) > 1 and db.in_transaction
+    previous = None
     for item in entries:
         _require_binding(isinstance(item, dict))
         module, sha = item.get("module"), str(item.get("commit_sha", "")).lower()
         _require_binding(isinstance(module, str) and module and re.fullmatch("[0-9a-f]{40}", sha))
-        proof = db.execute("""SELECT * FROM verified_proofs WHERE module=? AND archived_commit_sha=?
-            AND archived_at IS NOT NULL""", (module, sha)).fetchone()
+        proof = db.execute("""SELECT desk,task_id,submission_id,entry_file,entry_sha256
+            FROM verified_proofs WHERE module=? AND archived_commit_sha=? AND archived_at IS NOT NULL""",
+            (module, sha)).fetchone()
         _require_binding(proof and proof["desk"] in desks, "三库归档缺少已确认的模块和提交")
-        jobs = db.execute("""SELECT id FROM jobs WHERE target_id=? AND desk=? AND kind='verify' LIMIT 2""",
-                          (proof["submission_id"], proof["desk"])).fetchall()
-        _require_binding(len(jobs) == 1)
-        job, lease, hashes = _bound_submission(db, jobs[0][0], proof["desk"], "accepted")
+        receipt = (proof["desk"], proof["submission_id"], sha)
+        if receipt != previous:
+            jobs = db.execute("""SELECT id FROM jobs WHERE target_id=? AND desk=? AND kind='verify' LIMIT 2""",
+                              (proof["submission_id"], proof["desk"])).fetchall()
+            _require_binding(len(jobs) == 1)
+            job, lease, hashes = _bound_submission(db, jobs[0][0], proof["desk"], "accepted")
         _require_binding(proof["task_id"] == job["task_id"] and job["sub_state"] == "accepted"
                          and hashes.get(proof["entry_file"]) == proof["entry_sha256"]
                          and policy.relpath_to_module(proof["entry_file"]) == module
                          and lease["verdict"] == "ACCEPTED" and lease["finished_at"] is not None
                          and lease["run_id"] is not None and _valid_bound_lease_release(lease))
+        if receipt == previous:
+            continue
         # A helper alone cannot publish the parent proof's receipt.
         canonical = db.execute("""SELECT 1 FROM verified_proofs WHERE submission_id=? AND module=?
             AND archived_commit_sha=? AND archived_at IS NOT NULL""", (job["sub_id"], job["module"], sha)).fetchone()
@@ -1176,6 +1191,9 @@ def apply_bound_archives_locked(db, entries, desks):
                 WHERE desk=? AND token_hash=? AND task_rev=?""", key).fetchone()
             _require_binding(cur.rowcount == 1 and check and check[0] == sha, "三库归档写入后核对失败")
             updated += 1
+            previous = None
+        elif reuse:
+            previous = receipt
     return updated
 
 
@@ -1285,6 +1303,11 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
         if _reductions is None:
             return False
         try:
+            external_state = (
+                desk_obj.prefetch_external_state()
+                if hasattr(desk_obj, "prefetch_external_state")
+                else None
+            )
             with desk_obj.transaction(write=True) as conn:
                 ok = _reductions.complete(
                     conn,
@@ -1299,6 +1322,7 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                             "defs": [],
                         },
                     },
+                    external_state=external_state,
                 )
             if service is not None:
                 _require_binding(ok, "三库组装计划已改变")
@@ -1513,7 +1537,10 @@ def sync_rejected_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                 )
                 updated_lease = cur.rowcount > 0
         if inserted_verdict or updated_lease:
-            _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=True)
+            # Native three-database jobs have no Desk lease above. Leave legacy
+            # callbacks on the broad path because they can overwrite a verdict.
+            _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=True,
+                                   rejection=service is not None and inserted_verdict)
         if service is not None and verdict:
             _ack_job(store, job_id, "rejected")
         return inserted_verdict or updated_lease
@@ -1825,9 +1852,38 @@ def _normalize_brief(raw: Any) -> dict[str, str]:
     return {"zh": "", "en": ""}
 
 
-def _upsert_gap_list(gap_list: Any, tid: str, gap: dict[str, Any]) -> None:
+def _gap_positions(gaps: list) -> dict[str, int]:
+    positions = {}
+    for idx, gap in enumerate(gaps):
+        tid = gap.get("id") if isinstance(gap, dict) else None
+        if not isinstance(tid, str) or tid in positions:
+            return {}  # Preserve the linear scan's first-match behavior.
+        positions[tid] = idx
+    return positions
+
+
+def _upsert_gap_list(
+    gap_list: Any, tid: str, gap: dict[str, Any], *, indexes: dict[int, dict[str, int]] | None = None,
+) -> None:
     if not isinstance(gap_list, list):
         return
+    if indexes is not None:
+        key = id(gap_list)
+        if key not in indexes:
+            indexes[key] = _gap_positions(gap_list)
+        positions = indexes[key]
+        idx = positions.get(tid)
+        if idx is not None:
+            # A move or visibility change can shift slots during a full sync.
+            # Only replace a confirmed match. Even a miss must scan before appending.
+            try:
+                current = gap_list[idx]
+                if len(positions) == len(gap_list) and isinstance(current, dict) and current.get("id") == tid:
+                    gap_list[idx] = gap
+                    return
+            except IndexError:
+                pass
+            del indexes[key]
     for idx, existing in enumerate(gap_list):
         if isinstance(existing, dict) and existing.get("id") == tid:
             gap_list[idx] = gap
@@ -2141,6 +2197,8 @@ def sync_dynamic_tasks_to_desks(
     goldbach_gaps = getattr(app, "GAPS", None)
     problems = getattr(app, "PROBLEMS", None)
 
+    # The merged catalogue already contains the dynamic tasks in presentation order.
+    gap_indexes = {} if task_ids is None and len(rows) > 1 else None
     projected = None
     restored = set()
     membership_changed = False
@@ -2305,9 +2363,9 @@ def sync_dynamic_tasks_to_desks(
             if isinstance(gap_desks, dict):
                 gap_desks[tid] = slug
             if slug == "goldbach":
-                _upsert_gap_list(goldbach_gaps, tid, gap)
+                _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
             elif isinstance(problems, dict) and slug in problems:
-                _upsert_gap_list(problems[slug].get("gaps"), tid, gap)
+                _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
             if status == "closed" and closed_reason != "seed_claims_closed":
                 _release_closed_task_leases(desk_obj, tid, closed_reason)
             touched_desks.add(slug)
@@ -2358,9 +2416,9 @@ def sync_dynamic_tasks_to_desks(
                 remove_task_from_desk(app, other_slug, tid, reason="moved", invalidate=False)
                 touched_desks.add(other_slug)
         if slug == "goldbach":
-            _upsert_gap_list(goldbach_gaps, tid, gap)
+            _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
         elif isinstance(problems, dict) and slug in problems:
-            _upsert_gap_list(problems[slug].get("gaps"), tid, gap)
+            _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
         if service is None:
             try:
                 with desk_obj.transaction(write=True) as dconn:
@@ -2434,16 +2492,3 @@ def sync_dynamic_tasks_to_desks(
                 except Exception:
                     pass
     return synced
-
-
-def merge_verified_imports_bytes(snapshot_map: dict[str, str] | None, store: PlatformStore | None) -> bytes:
-    """Merge snapshot verified-imports.json with newly verified control-plane proofs (never losing snapshot entries)."""
-    merged: dict[str, str] = dict(snapshot_map or {})
-    if store is not None:
-        try:
-            cp_map = json.loads(store.get_verified_imports_bytes())
-            if isinstance(cp_map, dict):
-                merged.update(cp_map)
-        except (ValueError, OSError):
-            pass
-    return (json.dumps(merged, sort_keys=True, indent=2) + "\n").encode("utf-8")

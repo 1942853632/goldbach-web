@@ -26,6 +26,7 @@ interface Desk {
   reserve_tasks: number
   total_tasks: number
 }
+type DeskOption = Pick<Desk, 'slug' | 'title_zh' | 'title_en' | 'visibility'>
 interface Route {
   desk: string
   id: string
@@ -78,7 +79,7 @@ const label = (value: string) => Object.hasOwn(names, value) ? names[value] : va
 const pathPart = encodeURIComponent
 const text = (form: FormData, key: string) => String(form.get(key) ?? '').trim()
 const list = (form: FormData, key: string) => [...new Set(text(form, key).split(/[,，\s]+/).filter(Boolean))]
-const deskName = (desk: Desk) => desk.title_zh || desk.title_en || desk.slug
+const deskName = (desk: DeskOption) => desk.title_zh || desk.title_en || desk.slug
 const pair = (form: FormData, key: string) => ({ zh: text(form, key + '_zh'), en: text(form, key + '_en') })
 const settled = (t: Task) => ['proved', 'refuted'].includes(t.status)
 const params = () => new URLSearchParams(window.location.hash.split('?')[1])
@@ -94,7 +95,7 @@ function options(dict: Record<string, string>) {
   return Object.entries(dict).map(([key, title]) => <option key={key} value={key}>{title}</option>)
 }
 
-function deskOptions(desks: Desk[], writable = false) {
+function deskOptions(desks: DeskOption[], writable = false) {
   return desks.filter(d => !writable || d.visibility !== 'deleted').map(d =>
     <option key={d.slug} value={d.slug}>{deskName(d)}{d.visibility !== 'public' ? ' · ' + label(d.visibility) : ''}</option>)
 }
@@ -239,12 +240,30 @@ function editDesk(desk?: Desk): Action {
   }
 }
 
-type SectionProps = { desks: Desk[]; open: OpenAction }
+type SectionProps = { open: OpenAction }
+const deskPath = '/api/v1/desks?include_hidden=1'
 
-function Desks({ desks, open }: SectionProps) {
+function useResearchList<T>(path: string) {
+  const list = useQuery<T & { desks?: DeskOption[] }>(path)
+  // Older servers ignore the console view. Only those need a separate lookup.
+  const legacy = list.data && !list.data.desks
+  const fallback = useQuery<{ desks: DeskOption[] }>(legacy ? deskPath : null)
+  const state = legacy ? fallback : list
+  const current = list.data?.desks ?? fallback.data?.desks
+  // Keep filter choices stable while paging. This state belongs to the
+  // current page and is discarded on role changes, logout or a failed read.
+  const [previous, setPrevious] = useState<DeskOption[]>()
+  useEffect(() => { if (!state.loading) setPrevious(current) }, [state.loading, current])
+  return { ...state, data: current ? list.data : undefined, desks: current ?? (state.loading ? previous : undefined) ?? [] }
+}
+
+function Desks({ open }: SectionProps) {
   const { isAdmin, canPublish, go } = useConsole()
+  const result = useQuery<{ desks: Desk[] }>(deskPath)
   const [query, setQuery] = useState('')
   const [vis, setVis] = useState('')
+  if (!result.data) return <State {...result} retry={result.reload} />
+  const desks = result.data.desks
   const filtered = desks.filter(d => (!vis || vis === d.visibility)
     && [d.slug, d.title_zh, d.title_en].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
   return <div className="stack">
@@ -301,9 +320,10 @@ function Desks({ desks, open }: SectionProps) {
   </div>
 }
 
-function Routes({ desks, open }: SectionProps) {
+function Routes({ open }: SectionProps) {
   const { isAdmin, canPublish } = useConsole()
-  const query = useQuery<{ routes: Route[] }>(canPublish ? '/api/v1/routes?status=all' : '/api/v1/routes')
+  const query = useResearchList<{ routes: Route[] }>('/api/v1/routes?view=console&status=' + (canPublish ? 'all' : 'approved'))
+  const desks = query.desks
   const [desk, setDesk] = useState(params().get('desk') || '')
   const [status, setStatus] = useState(params().get('status') || '')
   const [search, setSearch] = useState('')
@@ -401,7 +421,7 @@ function Routes({ desks, open }: SectionProps) {
   </section>
 }
 
-function TaskFields({ desks, desk, task, move }: { desks: Desk[]; desk: string; task?: Task; move?: boolean }) {
+function TaskFields({ desks, desk, task, move }: { desks: DeskOption[]; desk: string; task?: Task; move?: boolean }) {
   const { isAdmin } = useConsole()
   const [target, setTarget] = useState(desks.find(d => d.slug === desk)?.slug || desks.find(d => d.slug === 'goldbach')?.slug || desks[0]?.slug)
   const [batch, setBatch] = useState(false)
@@ -458,7 +478,7 @@ function TaskFields({ desks, desk, task, move }: { desks: Desk[]; desk: string; 
   </div>
 }
 
-function editTask(desks: Desk[], desk: string, task?: Task, move = false): Action {
+function editTask(desks: DeskOption[], desk: string, task?: Task, move = false): Action {
   const path = '/api/v1/tasks' + (task ? '/' + pathPart(task.id) : '')
   return {
     title: task ? (move ? '移动任务 · ' : '编辑任务 · ') + task.id : '新建任务',
@@ -522,7 +542,9 @@ function visibilityAction(tasks: Task[], next: string): Action {
   }
 }
 
-function TaskDetail({ id, desks, open, close, jump }: SectionProps & { id: string; close: () => void; jump: (id: string) => void }) {
+function TaskDetail({ id, desks, open, close, jump }: SectionProps & {
+  id: string; desks: DeskOption[]; close: () => void; jump: (id: string) => void
+}) {
   const { isAdmin, canPublish, go } = useConsole()
   const path = '/api/v1/tasks/' + pathPart(id)
   const query = useQuery<Task>(path)
@@ -593,7 +615,7 @@ function TaskDetail({ id, desks, open, close, jump }: SectionProps & { id: strin
 
 const pageSize = 20
 
-function Tasks({ desks, open }: SectionProps) {
+function Tasks({ open }: SectionProps) {
   const { isAdmin, canPublish, revision } = useConsole()
   const initial = params()
   const [field, setField] = useState(initial.get('q') || '')
@@ -606,7 +628,8 @@ function Tasks({ desks, open }: SectionProps) {
   const [ids, setIds] = useState<string[]>([])
   useEffect(() => setIds([]), [revision])
   const search = new URLSearchParams({ ...filters, offset: String(offset), limit: String(pageSize) })
-  const query = useQuery<{ tasks: Task[]; total: number }>('/api/v1/tasks?' + search)
+  const query = useResearchList<{ tasks: Task[]; total: number }>('/api/v1/tasks?view=console&' + search)
+  const desks = query.desks
   const tasks = query.data?.tasks || []
   const selected = tasks.filter(t => ids.includes(t.id))
   const bySlug = new Map(desks.map(d => [d.slug, d]))
@@ -679,11 +702,9 @@ function Tasks({ desks, open }: SectionProps) {
 export default function Research({ page }: { page: 'desks' | 'routes' | 'tasks' }) {
   const { refresh } = useConsole()
   const [action, setAction] = useState<Action>()
-  const desks = useQuery<{ desks: Desk[] }>('/api/v1/desks?include_hidden=1')
   const Section = { desks: Desks, routes: Routes, tasks: Tasks }[page]
   return <div className="rs-page">
-    {!desks.data && <State loading={desks.loading} error={desks.error} retry={desks.reload} />}
-    {desks.data && <Section key={location.hash} open={setAction} desks={desks.data.desks} />}
+    <Section key={location.hash} open={setAction} />
     {action && <ActionDialog action={action} close={saved => { setAction(undefined); if (saved) refresh() }} />}
   </div>
 }

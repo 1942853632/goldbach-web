@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import os
 import socket
 import socketserver
@@ -175,6 +176,21 @@ class GatewayTestCase(unittest.TestCase):
         return client
 
 
+class GatewayErrorTests(unittest.TestCase):
+    def test_gateway_handle_error_suppresses_disconnect_tracebacks(self):
+        gateway = socket_server.Gateway.__new__(socket_server.Gateway)
+        for exc_cls in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, RuntimeError):
+            with self.subTest(exc_cls=exc_cls), patch("sys.stderr", new_callable=io.StringIO) as buf:
+                try:
+                    raise exc_cls("test failure")
+                except exc_cls:
+                    gateway.handle_error(None, ("127.0.0.1", 12345))
+                if exc_cls is RuntimeError:
+                    self.assertIn("RuntimeError: test failure", buf.getvalue())
+                else:
+                    self.assertEqual(buf.getvalue(), "")
+
+
 class WorkerCountTests(GatewayTestCase):
     def test_default_worker_count_is_64(self):
         server = self.start_server(Recorder().serve)
@@ -195,7 +211,96 @@ class WorkerCountTests(GatewayTestCase):
 
 
 class ConcurrencyTests(GatewayTestCase):
+    def fake_clock(self):
+        return self.enterContext(patch.object(socket_server, "monotonic_ns", return_value=0))
+
+    def test_gateway_counts_queue_wait_once_per_started_connection(self):
+        clock = self.fake_clock()
+        recorder = Recorder(block=True)
+        server = self.start_server(recorder.serve, max_workers=1, max_queued=1)
+        self.addCleanup(recorder.release)
+
+        def check_route():
+            clock.return_value = 1_000_000_000
+            return True
+
+        server.route_active = check_route
+        self.connect(server)
+        server.handle_request()
+        self.assertEqual(recorder.wait_for(lambda r: r.started == 1)[2], 1)
+        server.route_active = None
+        clock.return_value = 2_000_000_000
+        self.connect(server)
+        server.handle_request()
+        # A scrape sees the ongoing queue occupancy before wait_ms counts it.
+        clock.return_value = 3_250_000_000
+        current = server.gateway_stats()
+        self.assertEqual((current["busy"], current["pending"], current["started"]), (1, 1, 1))
+        self.assertEqual((current["busy_ms"], current["pending_ms"], current["wait_ms"]), (2250, 2250, 1000))
+        self.assertEqual(server.gateway_stats(), current)
+        recorder.release(0)
+        self.assertEqual(recorder.wait_for(lambda r: r.started == 2)[2], 2)
+        clock.return_value = 4_000_000_000
+        recorder.release()
+        self.assertTrue(wait_until(lambda: server.gateway_stats()["busy"] == 0))
+        clock.return_value = 4_500_000_000
+        result = server.gateway_stats()
+        self.assertEqual((result["over_1s"], result["wait_ms"], result["max_wait_ms"]), (1, 2250, 1250))
+        self.assertEqual((result["pending"], result["busy"], result["started"]), (0, 0, 2))
+        self.assertEqual((result["rejected"], result["cancelled"]), (0, 0))
+        self.assertEqual((result["busy_ms"], result["pending_ms"], result["saturated_ms"]), (3000, 2250, 3000))
+        self.assertEqual(result["uptime_seconds"], 4.5)
+
+    def test_shutdown_releases_a_queued_socket_without_starting_its_handler(self):
+        clock = self.fake_clock()
+        recorder = Recorder(block=True)
+        server = self.start_server(recorder.serve, max_workers=1, max_queued=1)
+        self.addCleanup(recorder.release)
+        self.connect(server)
+        server.handle_request()
+        self.assertEqual(recorder.wait_for(lambda r: r.started == 1)[2], 1)
+        queued = self.connect(server)
+        server.handle_request()
+        self.assertEqual(server.gateway_stats()["pending"], 1)
+        clock.return_value = 1_000_000_000
+        server.server_close()
+        queued.settimeout(3)
+        self.assertEqual(queued.recv(1), b"")
+        stats = server.gateway_stats()
+        self.assertEqual((stats["cancelled"], stats["pending"], stats["busy"]), (1, 0, 1))
+        clock.return_value = 2_000_000_000
+        recorder.release()
+        self.assertTrue(wait_until(lambda: server.gateway_stats()["busy"] == 0))
+        stats = server.gateway_stats()
+        self.assertEqual((stats["started"], stats["wait_ms"]), (1, 0))
+        self.assertEqual((stats["busy_ms"], stats["pending_ms"], stats["saturated_ms"]), (2000, 1000, 2000))
+
+    def test_failed_submission_frees_capacity_for_the_next_connection(self):
+        clock = self.fake_clock()
+
+        def fail(*args):
+            clock.return_value = 1_000_000_000
+            raise RuntimeError("stopped")
+
+        recorder = Recorder()
+        server = self.start_server(recorder.serve, max_workers=1, max_queued=0)
+        client = self.connect(server)
+        request, address = server.get_request()
+        with patch.object(server._pool, "submit", side_effect=fail):
+            with self.assertRaises(RuntimeError):
+                server.process_request(request, address)
+        client.settimeout(3)
+        self.assertEqual(client.recv(1), b"")
+        clock.return_value = 2_000_000_000
+        stats = server.gateway_stats()
+        self.assertEqual((stats["pending"], stats["pending_ms"], stats["busy_ms"], stats["wait_ms"]), (0, 1000, 0, 0))
+        self.connect(server)
+        server.handle_request()
+        self.assertEqual(recorder.wait_for(lambda r: r.finished == 1)[-1], 1)
+        self.assertEqual(server.gateway_stats()["rejected"], 0)
+
     def test_queued_request_uses_maintenance_handler_after_hold(self):
+        clock = self.fake_clock()
         active, maintenance = Recorder(block=True), Recorder()
         server = self.start_server(active.serve, max_workers=1, max_queued=1)
         self.addCleanup(active.release)
@@ -203,26 +308,78 @@ class ConcurrencyTests(GatewayTestCase):
         self.connect(server)
         server.handle_request()
         self.assertEqual(active.wait_for(lambda r: r.started == 1)[2], 1)
+        clock.return_value = 1_000_000_000
+        server.route_active = lambda: True
         self.connect(server)
         server.handle_request()
-        with patch.object(socket_server, "request_handler", return_value=maintenance.serve):
+        clock.return_value = 2_000_000_000
+        server.route_active = lambda: False
+        arrivals = []
+
+        def held(request, address, gateway):
+            arrivals.append(gateway.connection.arrived_active)
+            maintenance.serve(request, address, gateway)
+
+        with patch.object(socket_server, "request_handler", return_value=held):
             active.release()
             self.assertEqual(maintenance.wait_for(lambda r: r.finished == 1)[3], 1)
         self.assertEqual(active.state()[2:], (1, 1))
+        self.assertEqual(arrivals, [True])
+        self.assertTrue(wait_until(lambda: server.gateway_stats()["busy"] == 0))
+        stats = server.gateway_stats()
+        self.assertEqual((stats["busy_ms"], stats["pending_ms"], stats["saturated_ms"]), (2000, 1000, 2000))
+        fresh = self.start_server(maintenance.serve, max_workers=1).gateway_stats()
+        self.assertEqual((fresh["uptime_seconds"], fresh["busy_ms"], fresh["pending_ms"], fresh["saturated_ms"]),
+                         (0, 0, 0, 0))
+
+    def test_occupancy_accumulates_across_scrapes_and_between_them(self):
+        clock = self.fake_clock()
+        recorder = Recorder(block=True)
+        server = self.start_server(recorder.serve, max_workers=2)
+        self.addCleanup(recorder.release)
+        self.connect(server)
+        server.handle_request()
+        self.assertEqual(recorder.wait_for(lambda r: r.started == 1)[2], 1)
+        clock.return_value = 1_000_000_000
+        before = server.gateway_stats()
+        self.assertEqual((before["busy"], before["busy_ms"], before["saturated_ms"]), (1, 1000, 0))
+
+        # The second worker starts and finishes entirely between two scrapes.
+        second = self.connect(server)
+        server.handle_request()
+        self.assertEqual(recorder.wait_for(lambda r: r.started == 2)[2], 2)
+        clock.return_value = 3_000_000_000
+        recorder.release(1)
+        self.assertEqual(second.recv(1), b"")
+        clock.return_value = 4_000_000_000
+        after = server.gateway_stats()
+        self.assertEqual((after["busy"], after["busy_ms"], after["saturated_ms"]), (1, 6000, 2000))
+        self.assertEqual(after["uptime_seconds"] - before["uptime_seconds"], 3)
+        recorder.release()
+        self.assertTrue(wait_until(lambda: server.gateway_stats()["busy"] == 0))
 
     def test_bounded_workers_queue_extra_requests_and_close_cleanly(self):
+        clock = self.fake_clock()
         recorder = Recorder(block=True)
         server = self.start_server(recorder.serve, max_workers=2)
         self.serve_in_thread(server)
         self.addCleanup(recorder.release)
         clients = [self.connect(server) for _ in range(5)]
         self.assertEqual(recorder.wait_for(lambda r: r.started == 2), (2, 2, 2, 0))
-        time.sleep(0.2)
+        self.assertTrue(wait_until(lambda: server.gateway_stats()["pending"] == 3))
         self.assertEqual(recorder.state(), (2, 2, 2, 0))
-        recorder.release(0)
-        self.assertEqual(recorder.wait_for(lambda r: r.started == 3), (2, 2, 3, 1))
+        # Start one queued connection per second, keeping both workers occupied.
+        for step in range(1, 4):
+            clock.return_value = step * 1_000_000_000
+            recorder.release(step - 1)
+            self.assertEqual(recorder.wait_for(lambda r: r.started == step + 2), (2, 2, step + 2, step))
+        clock.return_value = 4_000_000_000
         recorder.release()
         self.assertEqual(recorder.wait_for(lambda r: r.finished == 5), (0, 2, 5, 5))
+        self.assertTrue(wait_until(lambda: server.gateway_stats()["busy"] == 0))
+        stats = server.gateway_stats()
+        self.assertEqual((stats["busy_ms"], stats["pending_ms"], stats["saturated_ms"]), (8000, 6000, 4000))
+        self.assertEqual(stats["wait_ms"], stats["pending_ms"])
         self.assertTrue(all(client.fileno() >= 0 for client in clients))
 
     def test_process_request_returns_without_waiting_for_a_worker(self):
@@ -267,11 +424,13 @@ class ConcurrencyTests(GatewayTestCase):
         self.assertIsNone(running.result(5))
 
     def test_handler_error_releases_the_worker_and_keeps_serving(self):
+        clock = self.fake_clock()
         recorder = Recorder()
         errors = []
         remaining_failures = [2]
 
         def serve(request, address, server):
+            clock.return_value += 1_000_000_000
             recorder.serve(request, address, server)
             if remaining_failures[0]:
                 remaining_failures[0] -= 1
@@ -287,8 +446,11 @@ class ConcurrencyTests(GatewayTestCase):
         for client in clients:
             client.settimeout(5)
             self.assertEqual(client.recv(1), b"")
+        stats = server.gateway_stats()
+        self.assertEqual((stats["busy"], stats["busy_ms"], stats["saturated_ms"]), (0, 4000, 4000))
 
     def test_bounded_pending_queue_returns_503_when_overloaded(self):
+        clock = self.fake_clock()
         recorder = Recorder(block=True)
         server = self.start_server(recorder.serve, max_workers=1, max_queued=1)
         self.serve_in_thread(server)
@@ -297,10 +459,12 @@ class ConcurrencyTests(GatewayTestCase):
         # Client 1 occupies the worker; client 2 fills the single queued slot.
         c1 = self.connect(server)
         self.assertEqual(recorder.wait_for(lambda r: r.started == 1), (1, 1, 1, 0))
+        clock.return_value = 1_000_000_000
         c2 = self.connect(server)
-        time.sleep(0.05)
+        self.assertTrue(wait_until(lambda: server.gateway_stats()["pending"] == 1))
 
         # Client 3 exceeds max_workers + max_queued and gets immediate 503 backpressure.
+        clock.return_value = 2_000_000_000
         c3 = self.connect(server)
         c3.settimeout(5)
         raw = b""
@@ -312,9 +476,16 @@ class ConcurrencyTests(GatewayTestCase):
         self.assertIn(b"HTTP/1.1 503 Service Unavailable", raw)
         self.assertIn(b"Retry-After: 2", raw)
         self.assertIn(b'{"error":"server_overloaded"}', raw)
+        clock.return_value = 3_000_000_000
+        stats = server.gateway_stats()
+        self.assertEqual((stats["workers"], stats["max_queued"]), (1, 1))
+        self.assertEqual((stats["busy"], stats["pending"], stats["rejected"]), (1, 1, 1))
+        self.assertEqual((stats["busy_ms"], stats["pending_ms"], stats["saturated_ms"]), (3000, 2000, 3000))
 
         # Once c1 and c2 finish, slots recover and a new client is accepted cleanly.
-        recorder.release()
+        recorder.release(0)
+        self.assertEqual(recorder.wait_for(lambda r: r.started == 2), (1, 1, 2, 1))
+        recorder.release(1)
         self.assertEqual(recorder.wait_for(lambda r: r.finished == 2), (0, 1, 2, 2))
         c4 = self.connect(server)
         self.assertEqual(recorder.wait_for(lambda r: r.started == 3), (1, 1, 3, 2))

@@ -72,7 +72,7 @@ class ModerationMixin:
             ).fetchone()
             return int(row["github_uid"]) if row else None
 
-    def _cached_ban_rows(self):
+    def _cached_ban_rows(self, *, load=True):
         key = str(Path(self.moderation_db).resolve())
         sig = _moderation_file_sig(self.moderation_db)
         now_m = time.monotonic()
@@ -81,6 +81,8 @@ class ModerationMixin:
                 cached = _BAN_CACHE.get(key)
                 if cached is not None and cached[0] == sig and cached[1] > now_m:
                     return cached[2]
+        if not load:
+            return None
         with self.moderation_tx() as mconn:
             rows = tuple(
                 (
@@ -106,6 +108,28 @@ class ModerationMixin:
         if not rows:
             return None
         uid = github_uid if positive_id(github_uid) else self.lookup_uid(handle)
+        return self._matching_ban(rows, uid, handle, now)
+
+    def _lease_moderation(self, conn, github_uid, handle, now, *, fleet_lookup=False):
+        """Only a verified fleet request may assign an identity found by handle."""
+        from .postgres_scope import PostgresDesk
+        if not isinstance(conn, PostgresDesk) or not conn.pooled:
+            if fleet_lookup:
+                github_uid = self.lookup_uid(handle)
+            return github_uid, self.ban_status(github_uid, handle, now)
+
+        # A pooled desk transaction can own the last slot. Keep global cache hits,
+        # but never publish the restricted result of a single actor lookup.
+        rows = self._cached_ban_rows(load=False)
+        uid = github_uid if positive_id(github_uid) else None
+        if rows is None or fleet_lookup or (rows and uid is None):
+            uid, selected = conn.lease_actor(self, uid, handle)
+            if rows is None:
+                rows = selected
+        return (uid if fleet_lookup else github_uid), self._matching_ban(rows, uid, handle, now)
+
+    @staticmethod
+    def _matching_ban(rows, uid, handle, now):
         if uid is None and not handle:
             return None
         uid_key = f"uid:{uid}" if uid is not None else None

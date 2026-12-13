@@ -3,7 +3,6 @@ and Root Cause 2 (soft cache invalidation, /api/task 404 fast-path, and rankings
 """
 
 from contextlib import closing, contextmanager
-import importlib.util
 import io
 import json
 import logging
@@ -226,24 +225,6 @@ class ClientDisconnectHandlingTests(unittest.TestCase):
 
     def test_router_swallows_connection_reset_without_sending_500_or_logging_error(self):
         self._run_disconnect(ConnectionResetError)
-
-    def test_gateway_handle_error_suppresses_disconnect_tracebacks(self):
-        spec = importlib.util.spec_from_file_location(
-            "_test_socket_server", ROOT / "ops" / "compose" / "socket_server.py"
-        )
-        mod = importlib.util.module_from_spec(spec)
-        stub_runtime = SimpleNamespace(request_handler=lambda: None)
-        with mock.patch.dict(sys.modules, {"runtime": stub_runtime}):
-            spec.loader.exec_module(mod)
-        gateway = mod.Gateway.__new__(mod.Gateway)
-        for exc_cls in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
-            buf = io.StringIO()
-            with mock.patch("sys.stderr", buf):
-                try:
-                    raise exc_cls("peer closed")
-                except exc_cls:
-                    gateway.handle_error(None, ("127.0.0.1", 12345))
-            self.assertEqual(buf.getvalue(), "")
 
 
 class BridgeIncrementalAndSoftInvalidateTests(unittest.TestCase):

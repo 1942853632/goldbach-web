@@ -97,9 +97,15 @@ class BridgeTests(unittest.TestCase):
             self.assertFalse(bridge.sync_verified_to_desk(self.app, store, "j", {"verdict": "accepted"}))
             self.assertEqual(self.verdict_count(), 1)
 
-    def _check_board_refresh(self, apply_outcome):
+    def _check_board_refresh(self, apply_outcome, *, rejection=False):
         cache = self.app.BOARD_CACHE = board.BoardCache()
-        self.app.invalidate_desk_cache = cache.invalidate
+        desks = self.app.DESKS
+        peer = desks["erdos"] = Desk.from_three_db(
+            self.root, [dict(id="h", statement="h", depends_on=["g"])], b"local", slug="erdos")
+        self.app.invalidate_desk_cache = lambda d, **kw: cache.invalidate(d, desks=desks, **kw)
+        self.app.invalidate_rejection = lambda d: cache.invalidate_rejection(d, desks)
+        graph = board.global_graph_snapshot(cache, desks)
+        fresh = cache.snapshots[peer] = (time.monotonic() + 30, {}, {})
         updated = {"gaps": [], "counts": {"accepted": 1, "published": 1}}
         self.app.research_status = lambda *args, **kwargs: updated
         old = {"gaps": [], "counts": {"accepted": 0, "published": 1}}
@@ -109,6 +115,14 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(apply_outcome())
             self.assertNotIn(self.desk, cache.verdict_cache)
             self.assertEqual(cache.verdict_gen[self.desk], 1)
+            if rejection:
+                self.assertNotIn(peer, cache.gen)
+                self.assertIs(cache.snapshots[peer], fresh)
+                self.assertIs(cache.global_graph[2], graph[1])
+            else:
+                self.assertEqual(cache.gen[peer], 1)
+                self.assertLess(cache.snapshots[peer][0], time.monotonic())
+                self.assertIsNone(cache.global_graph)
             # Hold the refresh until after the read, as when both build slots are busy.
             self.assertIs(board.board_snapshot(self.app, self.desk), old)
             self.assertEqual(cache.snapshot_misses, 0)
@@ -118,6 +132,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(cache.snapshot_builds, 1)
         bridge.invalidate_desk_views(self.app, {"goldbach"})
         self.assertNotIn(self.desk, cache.snapshots)
+        self.assertLess(cache.snapshots[peer][0], time.monotonic())
+        self.assertIsNone(cache.global_graph)
 
     def test_accepted_job_refreshes_board_without_blocking_reads(self):
         self._check_board_refresh(self.verified)
@@ -125,7 +141,32 @@ class BridgeTests(unittest.TestCase):
     def test_rejected_job_refreshes_board_without_blocking_reads(self):
         self._set_outcome("rejected")
         self._check_board_refresh(lambda: bridge.sync_rejected_to_desk(
-            self.app, self.store, "j", {"verdict": "rejected"}))
+            self.app, self.store, "j", {"verdict": "rejected"}), rejection=True)
+
+    def test_native_rejection_without_a_receipt_only_refreshes_its_own_desk(self):
+        self._set_outcome("rejected")
+        self.payload.pop("desk_submission_id")
+        self.db.execute("UPDATE jobs SET payload_json=?", (json.dumps(self.payload),))
+        self.store.three_db_lifecycle = self.desk.three_db_lifecycle
+        self.store._tx = lambda: self.db
+        self.store.get_job = lambda job_id, viewer: dict(
+            id=job_id, kind="verify", desk="goldbach", state="completed",
+            result={"verdict": "rejected"}, payload=self.payload, finished_at=FINISHED)
+        self.store.get_task = lambda task_id: dict(id=task_id, desk="goldbach", module=M)
+        self._check_board_refresh(lambda: bridge.sync_rejected_to_desk(
+            self.app, self.store, "j", {"verdict": "rejected"}), rejection=True)
+        self.assertIsNone(self.lease()["verdict"])
+
+    def test_rejection_after_catalogue_swap_keeps_broad_invalidation(self):
+        cache = board.BoardCache()
+        live = Desk.from_three_db(self.root, [dict(id="g", statement="g")], b"local")
+        desks = {"goldbach": live}
+        cache.snapshots[live] = (time.monotonic() + 30, {}, {})
+        board.global_graph_snapshot(cache, desks)
+        cache.invalidate_rejection(self.desk, desks)
+        self.assertIsNone(cache.global_graph)
+        self.assertLess(cache.snapshots[live][0], time.monotonic())
+        self.assertEqual(cache.gen, {live: 1, self.desk: 1})
 
     def test_exact_receipt_archive_and_replays(self):
         self.assertTrue(self.verified())

@@ -32,7 +32,13 @@ def unchanged_databases(work):
 
 
 def preview(state, root, doc, scratch, origin, load_app):
+    from web.geo import china_ip_ranges
     from web.handler_get import render_homepage
+
+    # This immutable release asset does not depend on the live writer. Parse
+    # it while the old slot still handles writes, before the promotion window.
+    with writer.timed('preview_geo'):
+        china_ip_ranges(Path(__file__).resolve().parents[1] / 'deploy' / 'china-apnic.txt')
 
     # An SQLite online backup includes committed WAL frames. The separate snapshots
     # are used only for code compatibility, never for restore or promotion.

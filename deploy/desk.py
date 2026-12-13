@@ -149,12 +149,14 @@ class Desk(
     @classmethod
     def from_three_db(cls, directory, gaps, secret, *, slug="goldbach", upload_url=None,
                       openings=None, sync_catalogue=False):
-        """Bind this desk to a verified workspace. Read-only callers skip catalogue updates."""
+        """Bind to a workspace directory or the site's already verified Lifecycle."""
         if __package__:
             from .web.desk.three_db_lifecycle import Lifecycle
         else:
             from web.desk.three_db_lifecycle import Lifecycle
-        lifecycle = Lifecycle(directory)
+        # The binding holds the expected workspace identity, never a connection.
+        # Each desk transaction still validates its own connection against it.
+        lifecycle = directory if isinstance(directory, Lifecycle) else Lifecycle(directory)
         return cls(lifecycle.core_path, gaps, secret, openings, slug=slug, upload_url=upload_url,
                    _lifecycle=lifecycle, _sync_catalogue=sync_catalogue)
 
@@ -186,6 +188,7 @@ class Desk(
                     self.refutation_targets[gap_id] = targets[0]
         self.secret = secret
         self.external_resolved_fn = None
+        self.prefetch_resolved_fn = None
         self.external_refuted_fn = None
         self.external_pending_fn = None
         self.global_graph_fn = None
@@ -204,8 +207,11 @@ class Desk(
         _schema.init_desk_db(self, openings)
 
     def prefetch_external_state(self):
-        """Read cross-desk snapshots outside write transactions to avoid holding BEGIN IMMEDIATE."""
-        ext_resolved = self.external_resolved_fn() if self.external_resolved_fn is not None else set()
+        """Coalesce cross-desk reads before taking a database connection or writer lock."""
+        return self._external_state(self.prefetch_resolved_fn or self.external_resolved_fn)
+
+    def _external_state(self, resolved_fn):
+        ext_resolved = resolved_fn() if resolved_fn is not None else set()
         ext_refuted = self.external_refuted_fn() if self.external_refuted_fn is not None else set()
         return ext_resolved, ext_refuted, self.global_graph()
 
@@ -227,7 +233,7 @@ class Desk(
         )
 
     def dispatch_context(self, conn, gaps, refs, *, external_state=None):
-        proved = self.resolved_gaps(conn)
+        proved, refuted = self.resolution_sets(conn, refs)
         if external_state is not None:
             ext_resolved, ext_refuted, (gg, gd) = external_state
         else:
@@ -235,7 +241,7 @@ class Desk(
             ext_refuted = self.external_refuted_fn() if self.external_refuted_fn is not None else set()
             gg, gd = self.global_graph()
         all_resolved = proved | ext_resolved
-        all_refuted = set(refs) | ext_refuted
+        all_refuted = refuted | ext_refuted
         superseded = reductions.superseded_static_tasks(
             self.gaps, all_resolved, global_gaps=gg, global_dependents=gd, refuted_ids=all_refuted,
         )
@@ -296,8 +302,9 @@ class Desk(
         if path == "/api/desk/publication-window":
             return self.publication_window(body, headers.get("X-Goldbach-Signature", ""), raw_body, now)
         if path == "/api/desk/prepare-task":
+            external_state = self._prefetch_external_for_gap(body.get("gap"))
             with self.transaction() as conn:
-                return self.direct_task(conn, body)
+                return self.direct_task(conn, body, now, external_state=external_state)
         if path == "/api/desk/submit-direct":
             return self.submit_direct(body, headers.get("Authorization", ""), headers.get("X-Goldbach-Auth"), client_ip, now)
         if path in {"/api/desk/display-register", "/api/desk/display-renew", "/api/desk/display-switch"}:

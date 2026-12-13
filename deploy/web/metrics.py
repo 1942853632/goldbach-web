@@ -12,13 +12,37 @@
 """
 
 from collections import Counter
+from math import isfinite
 from threading import Lock
 import time
+
+
+def read_body_chunk(handler, size):
+    """Count only time spent inside stream reads, including a failed or partial read."""
+    elapsed = getattr(handler, "_body_read_s", None)
+    if not isinstance(elapsed, (int, float)):
+        return handler.rfile.read(size)
+    active = getattr(handler, "_active_request", None)
+    if active is not None:
+        active.phase("body")
+    start = time.monotonic()
+    try:
+        return handler.rfile.read(size)
+    finally:
+        handler._body_read_s = elapsed + (time.monotonic() - start)
+        if active is not None:
+            active.phase("handler")
 
 
 def classify_route_group(route):
     if not route:
         return "other"
+    if route.startswith("/api/v1/"):
+        if route.startswith("/api/v1/console/"):
+            return "console"
+        if route in ("/api/v1/ci-v4/events", "/api/v1/ci-v4/archived"):
+            return "ci_callback"
+        return "control_plane"
     if route.startswith("/internal/ops"):
         return "ops"
     if route.startswith("/internal/"):
@@ -29,7 +53,7 @@ def classify_route_group(route):
         return "verdict"
     if "/api/desk/" in route:
         return "desk_write"
-    if route.endswith("/api/overview") or route == "/api/overview":
+    if route.endswith("/api/overview"):
         return "overview"
     if route.endswith(("/api/tasks", "/api/task-page", "/api/task-search")):
         return "tasks"
@@ -44,6 +68,54 @@ def classify_route_group(route):
     return "other"
 
 
+def _latency_summary(buckets, elapsed_ms):
+    count = sum(buckets.values())
+    return {
+        "count": count,
+        "sum_ms": round(elapsed_ms, 2),
+        "avg_ms": round(elapsed_ms / count, 2) if count else 0.0,
+        "buckets": buckets,
+    }
+
+
+class _ActiveRequest:
+    """One writer per request. Publish route and phase as one immutable pair."""
+
+    __slots__ = ("started", "state")
+
+    def __init__(self, started):
+        self.started = started
+        self.state = ("unparsed", "headers")
+
+    def parsed(self, method, path):
+        route = path.partition("?")[0]
+        group = None if route == Metrics.SELF_PATH and method in ("GET", "HEAD") else classify_route_group(route)
+        self.state = (group, "handler")
+
+    def phase(self, name):
+        self.state = (self.state[0], name)
+
+
+def _inflight_summary(requests, now):
+    # Instantaneous gauges, independent of counters recorded at send_response.
+    rows = {}
+    for started, (group, phase) in requests:
+        if group is None:
+            continue
+        age = max(0, now - started)
+        if group not in rows:
+            rows[group] = dict(count=0, headers=0, body=0, handler=0, response=0,
+                               over_1s=0, over_10s=0, over_60s=0, oldest_ms=0)
+        row = rows[group]
+        row["count"] += 1
+        row[phase] += 1
+        row["over_1s"] += age > 1
+        row["over_10s"] += age > 10
+        row["over_60s"] += age > 60
+        row["oldest_ms"] = max(row["oldest_ms"], round(age * 1000, 2))
+    return rows
+
+
 class Metrics:
     """In-memory request counters exposed by GET /api/metrics. No I/O on the hot path."""
 
@@ -53,6 +125,7 @@ class Metrics:
     ROUTE_GROUPS = (
         "html", "overview", "tasks", "task_detail", "desk_write",
         "verdict", "graph", "ops", "internal", "platform", "static", "other",
+        "control_plane", "console", "ci_callback",
     )
     LATENCY_BOUNDS = (
         ("<=10", 10.0),
@@ -64,6 +137,7 @@ class Metrics:
 
     def __init__(self):
         self._lock = Lock()
+        self._active = set()
         self._started_wall = time.time()
         self._started_mono = time.monotonic()
         self._total = 0
@@ -71,19 +145,36 @@ class Metrics:
         self._failed = 0
         self._sqlite_errors = 0
         self._by_status = Counter()
-        self._by_class = Counter(dict.fromkeys(self.CLASSES, 0))
-        self._by_method = Counter(dict.fromkeys(self.METHODS + ("OTHER",), 0))
-        self._by_endpoint = Counter(dict.fromkeys(self.ENDPOINTS + ("other",), 0))
-        self._by_route_group = Counter(dict.fromkeys(self.ROUTE_GROUPS, 0))
-        self._latency_buckets = Counter(dict.fromkeys([label for label, _ in self.LATENCY_BOUNDS] + [">1000"], 0))
-        self._latency_count = 0
-        self._latency_sum_ms = 0.0
+        self._by_class = dict.fromkeys(self.CLASSES, 0)
+        self._by_method = dict.fromkeys(self.METHODS + ("OTHER",), 0)
+        self._by_endpoint = dict.fromkeys(self.ENDPOINTS + ("other",), 0)
+        self._by_route_group = dict.fromkeys(self.ROUTE_GROUPS, 0)
+        self._route_errors = {g: dict.fromkeys(("4xx", "429", "5xx"), 0) for g in self.ROUTE_GROUPS}
+        # Never index by URLs, query parameters, IDs or handles. Derive global
+        # totals on scrape and preserve the original five disjoint buckets.
+        self._labels = tuple(label for label, _ in self.LATENCY_BOUNDS) + (">1000",)
+        self._buckets = {g: dict.fromkeys(self._labels, 0) for g in self.ROUTE_GROUPS}
+        self._elapsed = dict.fromkeys(self.ROUTE_GROUPS, 0.0)
+        self._slow = {g: dict(sum_ms=0.0, over_10s=0, over_60s=0, timed=0,
+                              headers_ms=0.0, body_ms=0.0, handler_ms=0.0)
+                      for g in self.ROUTE_GROUPS}
+
+    def begin_request(self, started):
+        # Never retain the handler, stream, headers, request ID or raw URL.
+        request = _ActiveRequest(started)
+        with self._lock:
+            self._active.add(request)
+        return request
+
+    def end_request(self, request):
+        with self._lock:
+            self._active.discard(request)
 
     def record_sqlite_error(self):
         with self._lock:
             self._sqlite_errors += 1
 
-    def record(self, method, path, code, latency_ms=None):
+    def record(self, method, path, code, latency_ms=None, *, headers_ms=None, body_ms=0):
         try:
             route = path.partition("?")[0] if isinstance(path, str) else ""
             # Only reads of the endpoint are excluded; a rejected method still counts as an error.
@@ -103,7 +194,7 @@ class Metrics:
             group = classify_route_group(route)
             bucket = None
             lat_val = None
-            if isinstance(latency_ms, (int, float)) and latency_ms >= 0:
+            if isinstance(latency_ms, (int, float)) and latency_ms >= 0 and isfinite(latency_ms):
                 lat_val = float(latency_ms)
                 bucket = ">1000"
                 for label, bound in self.LATENCY_BOUNDS:
@@ -117,10 +208,25 @@ class Metrics:
                 self._by_method[name] += 1
                 self._by_endpoint[endpoint] += 1
                 self._by_route_group[group] += 1
+                if klass in ("4xx", "5xx"):
+                    self._route_errors[group][klass] += 1
+                    if status == "429":
+                        self._route_errors[group]["429"] += 1
                 if bucket is not None:
-                    self._latency_buckets[bucket] += 1
-                    self._latency_count += 1
-                    self._latency_sum_ms += lat_val
+                    self._buckets[group][bucket] += 1
+                    self._elapsed[group] += lat_val
+                    if bucket == ">1000":
+                        slow = self._slow[group]
+                        slow["sum_ms"] += lat_val
+                        slow["over_10s"] += lat_val > 10_000
+                        slow["over_60s"] += lat_val > 60_000
+                        # An early parse error has no complete timing breakdown.
+                        if (isinstance(headers_ms, (int, float)) and 0 <= headers_ms <= lat_val
+                                and isinstance(body_ms, (int, float)) and 0 <= body_ms <= lat_val - headers_ms):
+                            slow["timed"] += 1
+                            slow["headers_ms"] += headers_ms
+                            slow["body_ms"] += body_ms
+                            slow["handler_ms"] += lat_val - headers_ms - body_ms
         except Exception:
             # Never let metrics break a response, but surface the loss instead of hiding it.
             try:
@@ -131,16 +237,28 @@ class Metrics:
 
     def snapshot(self, cache_stats=None):
         with self._lock:
+            active = [(request.started, request.state) for request in self._active]
+            now = time.monotonic()
             total, self_requests, failed = self._total, self._self, self._failed
             sqlite_errors = self._sqlite_errors
             by_status, by_class = dict(self._by_status), dict(self._by_class)
             by_method, by_endpoint = dict(self._by_method), dict(self._by_endpoint)
             by_route_group = dict(self._by_route_group)
-            lat_buckets = dict(self._latency_buckets)
-            lat_count, lat_sum = self._latency_count, round(self._latency_sum_ms, 2)
+            buckets = {g: row.copy() for g, row in self._buckets.items() if by_route_group[g]}
+            route_errors = {g: self._route_errors[g].copy() for g in buckets}
+            elapsed = self._elapsed.copy()
+            slow = {g: self._slow[g].copy() for g, row in buckets.items() if row[">1000"]}
+        total_buckets = {k: sum(row[k] for row in buckets.values()) for k in self._labels}
+        latency = _latency_summary(total_buckets, sum(elapsed.values()))
+        latency["by_route_group"] = {
+            group: _latency_summary(row, elapsed[group]) for group, row in buckets.items()
+        }
+        for group, values in slow.items():
+            latency["by_route_group"][group]["slow"] = {k: round(v, 2) for k, v in values.items()}
         payload = {
             "started_at": self._started_wall,
-            "uptime_seconds": time.monotonic() - self._started_mono,
+            "uptime_seconds": now - self._started_mono,
+            "inflight": _inflight_summary(active, now),
             "requests": {
                 "total": total,
                 "by_status": by_status,
@@ -148,13 +266,9 @@ class Metrics:
                 "by_method": by_method,
                 "by_endpoint": by_endpoint,
                 "by_route_group": by_route_group,
+                "errors_by_route_group": route_errors,
             },
-            "latency_ms": {
-                "count": lat_count,
-                "sum_ms": lat_sum,
-                "avg_ms": round(lat_sum / lat_count, 2) if lat_count else 0.0,
-                "buckets": lat_buckets,
-            },
+            "latency_ms": latency,
             "errors": {
                 "total": by_class["4xx"] + by_class["5xx"],
                 "client": by_class["4xx"],

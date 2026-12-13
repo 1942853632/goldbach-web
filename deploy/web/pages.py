@@ -5,10 +5,10 @@ import json
 import re
 from urllib.parse import parse_qs
 
-try:
-    from landau import BASELINE
-except ImportError:
+if __package__ and __package__.startswith("deploy."):
     from ..landau import BASELINE
+else:
+    from landau import BASELINE
 
 from .community import theme_toggle_button
 from .prompts import render_home_prompt, render_join_guide

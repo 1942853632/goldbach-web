@@ -362,8 +362,8 @@ def set_sync(db, key, value):
                (key, str(value)))
 
 
-def sync_state(path):
-    with closing(connect_service(path, timeout=30, read_only=True)) as db:
+def sync_state(path, *, pooled=False):
+    with closing(connect_service(path, timeout=30, read_only=True, pooled_read=pooled)) as db:
         db.row_factory = sqlite3.Row
         orders = db.execute("SELECT COUNT(*) AS orders, "
                             "COALESCE(SUM(CASE WHEN confirmed=1 AND status=2 THEN total_cents ELSE 0 END),0) AS cents, "
@@ -670,10 +670,10 @@ def _panel_html(data, T, *, tab, search=""):
 def _logo():
     """Afdian's mark, shared with the sponsor tip card; absent in standalone ops runs."""
     try:
-        try:
-            import sponsors
-        except ImportError:
+        if __package__:
             from . import sponsors
+        else:
+            import sponsors
         return sponsors.AFDIAN_LOGO.replace('class="tip-logo"', 'class="mark"')
     except Exception:
         return ""

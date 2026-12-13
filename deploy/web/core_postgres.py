@@ -1,4 +1,5 @@
 """PostgreSQL connections for a business core named in the signed workspace receipt."""
+from contextlib import suppress
 from decimal import Decimal
 from functools import lru_cache
 from hashlib import sha256
@@ -8,8 +9,9 @@ from pathlib import Path
 import re
 import sqlite3
 from threading import Lock
+from types import MappingProxyType
 
-from .core_pool import SessionPool
+from .core_pool import NoSpareSession, SessionPool
 
 
 def _version(path):
@@ -80,39 +82,82 @@ def close_pools(*, expected=None):
 
 
 class Record(tuple):
+    """Tuple values with shared column metadata, also addressable by name."""
+
+    __slots__ = ()
+
     def __new__(cls, values, names):
-        row = super().__new__(cls, values)
-        row.names = names
-        return row
+        return tuple.__new__(_record_type(tuple(names)), values)
 
     def keys(self):
         return self.names
 
     def __getitem__(self, key):
         if isinstance(key, str):
+            try:
+                return tuple.__getitem__(self, self._indices[key])
+            except (KeyError, TypeError):
+                pass
+            # Preserve tuple.index's ValueError and support unhashable str subclasses.
             key = self.names.index(key)
-        return super().__getitem__(key)
+        return tuple.__getitem__(self, key)
+
+
+@lru_cache(maxsize=128)
+def _record_type(columns):
+    # Share just the ordered column names and lookup map. Keeping these on
+    # the type avoids a per-row __dict__ on large catalogue reads.
+    indices = {}
+    for i, name in enumerate(columns):
+        indices.setdefault(name, i)  # As with tuple.index, the first duplicate wins.
+
+    class Row(Record):
+        __slots__ = ()
+        __new__ = tuple.__new__
+        names = columns
+        _indices = MappingProxyType(indices)
+
+    return Row
 
 
 def records(cursor):
-    names = tuple(c.name for c in cursor.description) if cursor.description else ()
+    # Only names and type OIDs are needed. cursor.description also builds
+    # Column objects and resolves type metadata for every field.
+    result = cursor.pgresult
+    if result is None or not result.nfields:
+        return _record_type(())
+    encoding = cursor.connection.info.encoding
+    fields = range(result.nfields)
+    names = tuple(name.decode(encoding) if (name := result.fname(i)) else f"column_{i + 1}" for i in fields)
+    row = _record_type(names)
+    numeric_oid = cursor.adapters.types.get_oid("numeric")
+    numeric = tuple(i for i in fields if result.ftype(i) == numeric_oid)
+    if not numeric:
+        return row
 
     def make_row(values):
-        return Record(tuple((int(v) if v == v.to_integral_value() else float(v))
-                            if isinstance(v, Decimal) else v for v in values), names)
+        values = list(values)
+        for i in numeric:
+            v = values[i]
+            if isinstance(v, Decimal):
+                values[i] = int(v) if v == v.to_integral_value() else float(v)
+        return row(values)
     return make_row
 
 
-def _validate(pg, target, read_only):
-    row = pg.execute("SELECT current_schema(), workspace_id FROM lifecycle_workspace WHERE protocol=%s",
+def _validate(pg, target, check_authority):
+    # Read the workspace and its authority in the same statement. Some service
+    # reads (site-admin checks) require the live writer even on a read-only socket.
+    active = ", (SELECT writable FROM core_authority WHERE singleton)" if check_authority else ""
+    row = pg.execute(f"SELECT current_schema(), workspace_id{active} FROM lifecycle_workspace WHERE protocol=%s",
                      ("desk.lifecycle.v1",)).fetchone()
-    if row != target:
+    if not row or row[:2] != target:
         raise ValueError("Core database and workspace receipt disagree")
-    if not read_only and not pg.execute("SELECT writable FROM core_authority WHERE singleton").fetchone()[0]:
+    if check_authority and not row[2]:
         raise ValueError("PostgreSQL core writer has been retired")
 
 
-def _open(dsn, target, read_only, platform, timeout):
+def _open(dsn, target, read_only, platform, timeout, *, check_authority):
     import psycopg
     schema, _ = target
     pg = psycopg.connect(dsn, autocommit=True, connect_timeout=timeout, prepare_threshold=None,
@@ -122,7 +167,7 @@ def _open(dsn, target, read_only, platform, timeout):
     from psycopg.types.json import set_json_loads
     set_json_loads(lambda data: bytes(data).decode("utf-8"), pg)
     try:
-        _validate(pg, target, read_only)
+        _validate(pg, target, check_authority)
         if platform:
             pg.execute("SET goldbach.platform_writer = 'on'")
         return pg
@@ -148,33 +193,48 @@ def raw_connection(path, target, *, read_only=False, platform=False, timeout=10)
     current = _receipt(path)
     if not current or current[0] != target:
         raise ValueError("Core database and workspace receipt disagree")
-    return _open(_dsn(), target, read_only or current[1], platform, timeout)
+    read_only = read_only or current[1]
+    return _open(_dsn(), target, read_only, platform, timeout, check_authority=not read_only)
 
 
-def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10, pooled=False):
+def connect(path, *, read_only=False, implicit=False, platform=False, timeout=10, pooled=False,
+            require_active=False, before_checkout=None, spare_for=None):
     receipt = _receipt(path)
+    if spare_for is not None and (not receipt or receipt[0] != spare_for):
+        raise ValueError("PostgreSQL reader and platform workspace disagree")
     if receipt is None:
         return None
+    if before_checkout is not None:
+        before_checkout()
+        if _receipt(path) != receipt:
+            raise ValueError("Workspace changed while waiting for PostgreSQL writer lock")
     target, preview = receipt
+    check_authority = not preview and (require_active or not read_only)
     read_only = read_only or preview
     # PlatformStore owns a persistent connection. Operator and implicit sessions
     # also retain their original ownership and never enter the transaction pool.
     pool = _session_pool() if pooled and not (platform or implicit or preview) else None
+    if spare_for is not None and pool is None:
+        raise NoSpareSession
     dsn = _dsn()
+
+    def create():
+        return _open(dsn, target, read_only, platform, timeout, check_authority=check_authority)
+
     if pool is None:
-        return Connection(_open(dsn, target, read_only, platform, timeout), path, target, implicit)
+        return Connection(create(), path, target, implicit)
 
     def check(pg):
         import psycopg
         try:
-            _validate(pg, target, read_only)
+            _validate(pg, target, check_authority)
             return True
         except (psycopg.OperationalError, psycopg.InterfaceError):
             return False  # Only reconnect before handing the session to any business SQL.
 
     key = (sha256(dsn.encode()).digest(), target, read_only, timeout)
     try:
-        session = pool.checkout(key, lambda: _open(dsn, target, read_only, False, timeout), check)
+        session = pool.checkout(key, create, check, spare_only=spare_for is not None)
     except ValueError:
         # A retired authority or mismatched workspace invalidates the entire generation.
         close_pools(expected=pool)
@@ -231,10 +291,11 @@ def translate(sql, schema):
     sql = sql.strip().removesuffix(";").replace("main.", schema + ".")
     sql = re.sub(r'\bsqlite_(?:master|schema)\b', "core_catalog", sql, flags=re.I)
     sql = re.sub(r"CAST\(([\w.]*body) AS TEXT\)", r"convert_from(\1,'UTF8')", sql, flags=re.I)
-    # The scoped verdict index materializes the decoded document before field extraction.
+    # The scoped verdict index extracts fields from one decoded document per row.
     sql = sql.replace("json(convert_from(body,'UTF8'))", "convert_from(body,'UTF8')::jsonb")
     sql = re.sub(r"CAST\((json_set\(.*?\)) AS BLOB\)", r"convert_to(\1,'UTF8')", sql, flags=re.I | re.S)
     sql = re.sub(r"\bjson_object\(", "json_build_object(", sql, flags=re.I)
+    sql = sql.replace("SELECT value FROM json_each(?)", "SELECT value FROM json_array_elements_text(?::json)")
     sql = re.sub(r"json_extract\((convert_from\([\w.]+,'UTF8'\)),\s*'\$\.check_id'\)",
                  r"(\1::jsonb->'check_id')",sql,flags=re.I)
     sql = re.sub(r"\bjson_extract\(\s*convert_from\(([\w.]*body),'UTF8'\)\s*,",
@@ -353,11 +414,21 @@ class Cursor:
     def fetchone(self):
         return self.cur.fetchone()
 
+    def fetchmany(self, size=0):
+        return self.cur.fetchmany(size)
+
     def fetchall(self):
         return self.cur.fetchall()
 
     def close(self):
         self.cur.close()
+
+
+def _begin_write_statement(schema):
+    from psycopg import sql
+    # Send both commands in one simple query. Keep business reads in a later
+    # statement so their snapshot includes the previous writer's commit.
+    return sql.SQL("BEGIN; SELECT pg_advisory_xact_lock(hashtextextended({},0))").format(sql.Literal(schema))
 
 
 class Connection:
@@ -373,9 +444,28 @@ class Connection:
         from psycopg.pq import TransactionStatus
         return self.pg.info.transaction_status != TransactionStatus.IDLE
 
+    def check_pooled_transaction(self, path, workspace):
+        """Recheck the binding before a nested read reuses this transaction."""
+        from psycopg.pq import TransactionStatus
+        if self.session is None or self.pg is None or self.pg.info.transaction_status != TransactionStatus.INTRANS:
+            raise ValueError("Expected an active pooled PostgreSQL transaction")
+        target = (self.schema, workspace)
+        if (self.path != path or self.workspace != workspace or _receipt(path) != (target, False)
+                or self.session.key[:2] != (sha256(_dsn().encode()).digest(), target)):
+            raise ValueError("Workspace or credentials changed during PostgreSQL transaction")
+
     def begin_write(self):
-        self.pg.execute("BEGIN")
-        self.pg.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(self.schema,))
+        owns_transaction = not self.in_transaction
+        try:
+            self.pg.execute(_begin_write_statement(self.schema), prepare=False)
+        except BaseException:
+            # A lock timeout aborts the transaction before the caller's rollback guard starts.
+            # Preserve the original failure and leave any outer transaction to its owner.
+            if owns_transaction:
+                with suppress(Exception):
+                    if self.in_transaction:
+                        self.rollback()
+            raise
 
     def __enter__(self):
         return self
