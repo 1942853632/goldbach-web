@@ -220,14 +220,22 @@ class ScoringMixin:
                 interrupted += 1
 
         target = self.refutation_targets.get(gap_id, gap_id)
+        # Find the original one-hop aliases in this desk, including retired
+        # tasks. The target itself participates only if it is not remapped.
+        # Group the null tests so SQLite seeks leases by gap even before ANALYZE.
         winner = conn.execute("""
             SELECT COALESCE(points, 1) AS points
-            FROM goldbach_leases LEFT JOIN goldbach_resolution_targets USING (gap)
-            WHERE reward_pool_id IS NULL AND kind != 'cut' AND verdict = 'ACCEPTED' AND run_id IS NOT NULL
-              AND finished_at <= ? AND COALESCE(target, goldbach_leases.gap) = ?
+            FROM goldbach_leases
+            WHERE kind != 'cut' AND verdict = 'ACCEPTED' AND finished_at <= ?
+              AND (reward_pool_id IS NULL AND run_id IS NOT NULL) = TRUE
+              AND gap IN (
+                  SELECT gap FROM goldbach_resolution_targets WHERE target = ?
+                  UNION ALL
+                  SELECT ? WHERE NOT EXISTS (SELECT 1 FROM goldbach_resolution_targets WHERE gap = ?)
+              )
             ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
             LIMIT 1
-        """, (now, target)).fetchone()
+        """, (now, target, target, target)).fetchone()
         settled_points = int(winner["points"]) if winner is not None else None
         if settled_points is None:
             adj = conn.execute("""
