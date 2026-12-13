@@ -1055,22 +1055,31 @@ def _sync_bound_archives(app, service, entries):
 
 def apply_bound_archives_locked(db, entries, desks):
     updated = 0
+    # Reuse a validated binding only across adjacent reads in this writer.
+    # Iterating a generator or writing a lease can change the underlying rows.
+    reuse = type(entries) in (list, tuple) and len(entries) > 1 and db.in_transaction
+    previous = None
     for item in entries:
         _require_binding(isinstance(item, dict))
         module, sha = item.get("module"), str(item.get("commit_sha", "")).lower()
         _require_binding(isinstance(module, str) and module and re.fullmatch("[0-9a-f]{40}", sha))
-        proof = db.execute("""SELECT * FROM verified_proofs WHERE module=? AND archived_commit_sha=?
-            AND archived_at IS NOT NULL""", (module, sha)).fetchone()
+        proof = db.execute("""SELECT desk,task_id,submission_id,entry_file,entry_sha256
+            FROM verified_proofs WHERE module=? AND archived_commit_sha=? AND archived_at IS NOT NULL""",
+            (module, sha)).fetchone()
         _require_binding(proof and proof["desk"] in desks, "三库归档缺少已确认的模块和提交")
-        jobs = db.execute("""SELECT id FROM jobs WHERE target_id=? AND desk=? AND kind='verify' LIMIT 2""",
-                          (proof["submission_id"], proof["desk"])).fetchall()
-        _require_binding(len(jobs) == 1)
-        job, lease, hashes = _bound_submission(db, jobs[0][0], proof["desk"], "accepted")
+        receipt = (proof["desk"], proof["submission_id"], sha)
+        if receipt != previous:
+            jobs = db.execute("""SELECT id FROM jobs WHERE target_id=? AND desk=? AND kind='verify' LIMIT 2""",
+                              (proof["submission_id"], proof["desk"])).fetchall()
+            _require_binding(len(jobs) == 1)
+            job, lease, hashes = _bound_submission(db, jobs[0][0], proof["desk"], "accepted")
         _require_binding(proof["task_id"] == job["task_id"] and job["sub_state"] == "accepted"
                          and hashes.get(proof["entry_file"]) == proof["entry_sha256"]
                          and policy.relpath_to_module(proof["entry_file"]) == module
                          and lease["verdict"] == "ACCEPTED" and lease["finished_at"] is not None
                          and lease["run_id"] is not None and _valid_bound_lease_release(lease))
+        if receipt == previous:
+            continue
         # A helper alone cannot publish the parent proof's receipt.
         canonical = db.execute("""SELECT 1 FROM verified_proofs WHERE submission_id=? AND module=?
             AND archived_commit_sha=? AND archived_at IS NOT NULL""", (job["sub_id"], job["module"], sha)).fetchone()
@@ -1084,6 +1093,9 @@ def apply_bound_archives_locked(db, entries, desks):
                 WHERE desk=? AND token_hash=? AND task_rev=?""", key).fetchone()
             _require_binding(cur.rowcount == 1 and check and check[0] == sha, "三库归档写入后核对失败")
             updated += 1
+            previous = None
+        elif reuse:
+            previous = receipt
     return updated
 
 
