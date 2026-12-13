@@ -7,7 +7,7 @@ only occur after the database transaction commits.
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import graphlib
 import json
 import os
@@ -4121,9 +4121,13 @@ class PlatformStore:
         return self._cached_counts("proofs", count)["verified_imports_count"]
 
     def _verified_imports_map_from_db_locked(self) -> dict[str, str]:
-        # The canonical encoder sorts the unique module keys. Consume the
-        # cursor directly so the vault never needs a second list of all rows.
-        return dict(self._conn.execute("SELECT module, entry_sha256 FROM verified_proofs"))
+        # Let the driver decode rows in batches without retaining a second
+        # copy of the catalogue. The canonical encoder sorts the module keys.
+        mapping = {}
+        with closing(self._conn.execute("SELECT module, entry_sha256 FROM verified_proofs")) as cursor:
+            while batch := cursor.fetchmany(256):
+                mapping.update(batch)
+        return mapping
 
     def _verified_modules(self, names: set[str], *, archived_only: bool = True) -> set[str]:
         """Resolve only referenced modules. CI v4 permits archived overlays only."""

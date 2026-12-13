@@ -413,6 +413,9 @@ class Cursor:
     def fetchone(self):
         return self.cur.fetchone()
 
+    def fetchmany(self, size=0):
+        return self.cur.fetchmany(size)
+
     def fetchall(self):
         return self.cur.fetchall()
 
