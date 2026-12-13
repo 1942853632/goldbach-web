@@ -56,8 +56,18 @@ def event_job(db, job_id: str, *, progress: bool, child: bool):
     if child:
         columns += ", ci_v4_subresults_json"
         if not progress:
-            size = ("json_array_length(payload_json::json->'statements')" if hasattr(db, "pg")
-                    else "json_array_length(payload_json, '$.statements')")
+            size = (
+                "CASE WHEN kind = 'check_statement' THEN"
+                " CASE WHEN payload_json IS JSON OBJECT THEN"
+                " CASE WHEN json_typeof(payload_json::json->'statements') = 'array'"
+                " THEN json_array_length(payload_json::json->'statements') ELSE 0 END"
+                " ELSE 0 END ELSE 0 END"
+                if hasattr(db, "pg")
+                else "CASE WHEN kind = 'check_statement' THEN"
+                " CASE WHEN json_valid(payload_json) AND json_type(payload_json, '$.statements') = 'array'"
+                " THEN json_array_length(payload_json, '$.statements') ELSE 0 END"
+                " ELSE 0 END"
+            )
             columns += f", {size} AS batch_size"
     elif not progress:
         columns = "*"

@@ -149,8 +149,9 @@ class PostRoutesMixin:
                 scope = app.gap_desk(body["parent"])
                 if not scope:
                     raise ValueError()
+                external_state = scope.prefetch_external_state() if hasattr(scope, "prefetch_external_state") else None
                 with scope.transaction(write=True) as conn:
-                    stored = reductions.complete(conn, scope, body)
+                    stored = reductions.complete(conn, scope, body, external_state=external_state)
                 if stored:
                     app.invalidate_desk_cache(scope, verdicts=True)
                 status, result = (200, {"status": "stored"}) if stored else (409, {"error": "stale_plan"})

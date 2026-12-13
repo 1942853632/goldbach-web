@@ -80,3 +80,17 @@ class RankingsRefreshTests(unittest.TestCase):
             self.assertEqual(self.read(), self.new)
         self.assertNotIn(self.desk, self.cache.rankings_refreshing)
         self.desk.public_status.assert_called_once_with()
+
+    def test_soft_invalidation_does_not_revive_already_expired_rankings(self):
+        self.cache.rankings_snapshots[self.desk] = (time.monotonic() - share.RANKINGS_STALE_MAX - 5, self.old)
+        self.cache.invalidate(self.desk, soft=True)
+        with patch.object(share, "Thread") as thread:
+            self.assertEqual(self.read(), self.new)
+        thread.assert_not_called()
+        self.desk.public_status.assert_called_once_with()
+
+    def test_non_runtime_exception_releases_refreshing_flag(self):
+        with patch.object(share, "Thread", side_effect=MemoryError("oom")):
+            with self.assertRaises(MemoryError):
+                self.read()
+        self.assertNotIn(self.desk, self.cache.rankings_refreshing)

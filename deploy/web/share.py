@@ -187,6 +187,10 @@ def _trigger_rankings_refresh(cache, desk, stale_data):
             refreshing.discard(desk)
             cached = cache.rankings_snapshots.get(desk)
             return _stale_rankings(cache, desk, cached, time.monotonic()) is stale_data
+    except BaseException:
+        with refresh_lock:
+            refreshing.discard(desk)
+        raise
     return True
 
 

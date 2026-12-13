@@ -134,6 +134,39 @@ class StatementReplayTests(unittest.TestCase):
         self.assertEqual((job["state"], job["stage"], job["worker_id"]), ("running", "checking 1/3", "test"))
         self.assertEqual(json.loads(job["ci_v4_subresults_json"])["2"]["verdict"], "accepted")
 
+    def test_child_callback_handles_non_statement_and_malformed_payloads_safely(self):
+        self.store._conn.executemany(
+            "INSERT INTO jobs(id,kind,desk,target_id,ci_backend,payload_json,created_at) VALUES(?,?, 'goldbach', 't', 'v4', ?, 1)",
+            [
+                ("verify-job", "verify", '{"statements": null}'),
+                ("null-stmts", "check_statement", '{"statements": null}'),
+                ("obj-stmts", "check_statement", '{"statements": {}}'),
+                ("scalar-payload", "check_statement", '"text"'),
+            ],
+        )
+        for job_id in ("verify-job", "null-stmts", "obj-stmts", "scalar-payload"):
+            for kind in ("completed", "cancelled"):
+                res = self.store.apply_ci_v4_event({
+                    "event_id": f"bad-{job_id}-{kind}",
+                    "job_id": f"{job_id}__s0",
+                    "event_type": kind,
+                    "verdict": "accepted",
+                })
+                self.assertEqual(res.get("reason"), "unknown_child")
+
+    def test_legacy_callback_without_attempt_cannot_regress_stage(self):
+        self.store._conn.execute("UPDATE jobs SET payload_json=? WHERE id='batch'",
+                                 (json.dumps(check_job(1)["payload"]),))
+        self.store.apply_ci_v4_event({
+            "event_id": "compiled", "job_id": "batch", "event_type": "phase", "phase": "compiled",
+        })
+        regressed = self.store.apply_ci_v4_event({
+            "event_id": "late-fetch", "job_id": "batch", "event_type": "phase", "phase": "fetching_bundle",
+        })
+        self.assertTrue(regressed["ignored"])
+        self.assertEqual(regressed["reason"], "stale_phase")
+        self.assertEqual(self.parent()["stage"], "compiled")
+
     def test_read_only_callbacks_preserve_counts_without_extending_expiry(self):
         self.enterContext(patch.object(ci, "get_ci_v4_token", return_value=""))
         clock = self.enterContext(patch("time.monotonic", return_value=100.0))

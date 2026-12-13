@@ -302,8 +302,9 @@ class Desk(
         if path == "/api/desk/publication-window":
             return self.publication_window(body, headers.get("X-Goldbach-Signature", ""), raw_body, now)
         if path == "/api/desk/prepare-task":
+            external_state = self._prefetch_external_for_gap(body.get("gap"))
             with self.transaction() as conn:
-                return self.direct_task(conn, body)
+                return self.direct_task(conn, body, now, external_state=external_state)
         if path == "/api/desk/submit-direct":
             return self.submit_direct(body, headers.get("Authorization", ""), headers.get("X-Goldbach-Auth"), client_ip, now)
         if path in {"/api/desk/display-register", "/api/desk/display-renew", "/api/desk/display-switch"}:

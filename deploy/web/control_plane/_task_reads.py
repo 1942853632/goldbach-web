@@ -97,7 +97,7 @@ def ranked_ids(store, clauses: list[str], params: list[Any], *, ready_only: bool
     ranked = []
     # Repeated prerequisites are common among sibling tasks. Keep this map
     # local to the single snapshot, including negative and refuted results.
-    readiness = {"[]": 0, "": 0}
+    readiness = {"[]": 0, "": 0, None: 0}
     for task_id, deps, points in candidates:
         rank = readiness.get(deps)
         if rank is None:

@@ -115,3 +115,61 @@ class BoardProofReadTests(unittest.TestCase):
     @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
     def test_postgres_history(self):
         self.exercise(postgres=True)
+
+    def test_prepare_task_prefetches_external_state_before_transaction(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        desk = Desk(
+            root / "legacy.sqlite3",
+            [{"id": "L1", "statement": "theorem L1 : True := trivial", "module": "Goldbach.L1", "role": "lemma"}],
+            b"test",
+        )
+        in_tx = False
+        nested_calls = []
+        orig_tx = desk.transaction
+
+        def tracked_tx(write=False):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _cm():
+                nonlocal in_tx
+                in_tx = True
+                try:
+                    with orig_tx(write=write) as conn:
+                        yield conn
+                finally:
+                    in_tx = False
+
+            return _cm()
+
+        desk.transaction = tracked_tx
+        desk.external_resolved_fn = lambda: (nested_calls.append(in_tx), set())[1]
+        desk.external_refuted_fn = lambda: (nested_calls.append(in_tx), set())[1]
+        status, body = desk.dispatch("/api/desk/prepare-task", {"gap": "L1", "kind": "prove"}, {}, "127.0.0.1", b"{}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["gap"]["id"], "L1")
+        self.assertEqual(nested_calls, [False, False])
+
+    def test_research_status_non_board_does_not_mutate_cached_rankings(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        desk = Desk(root / "legacy.sqlite3", [{"id": "g", "statement": "g"}], b"test")
+        raw_rankings = {"all_time": [{"handle": "alice", "points": 10}], "hour": [{"handle": "bob", "points": 5}]}
+        desk.public_status = lambda: {
+            "rankings": raw_rankings,
+            "agent_rankings": {"providers": [], "models": [], "harnesses": []},
+            "activities": [],
+            "assignments": {},
+        }
+        zhihu = SimpleNamespace(public_profiles=lambda handles: {"alice": {"name": "Alice"}})
+        app = SimpleNamespace(
+            DESK=None,
+            DESKS={"goldbach": desk},
+            TASK_ROUTE={},
+            RELEASE_SHA="local",
+            BOARD_CACHE=board.BoardCache(),
+            ZHIHU=zhihu,
+        )
+        data = board.research_status(app, desk, board=False, index=False, compact=False)
+        self.assertEqual(data["desk"]["rankings"]["all_time"][0]["zhihu"], {"name": "Alice"})
+        cached_rankings = app.BOARD_CACHE.rankings_snapshots[desk][1][0]
+        self.assertNotIn("zhihu", cached_rankings["all_time"][0])

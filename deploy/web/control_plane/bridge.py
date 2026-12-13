@@ -1200,6 +1200,11 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
         if _reductions is None:
             return False
         try:
+            external_state = (
+                desk_obj.prefetch_external_state()
+                if hasattr(desk_obj, "prefetch_external_state")
+                else None
+            )
             with desk_obj.transaction(write=True) as conn:
                 ok = _reductions.complete(
                     conn,
@@ -1214,6 +1219,7 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                             "defs": [],
                         },
                     },
+                    external_state=external_state,
                 )
             if service is not None:
                 _require_binding(ok, "三库组装计划已改变")

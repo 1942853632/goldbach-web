@@ -4430,7 +4430,7 @@ class PlatformStore:
                 attempt = previous
             elif attempt < previous:
                 return {"ok": True, "ignored": True, "reason": "stale_attempt", "job_id": parent_job_id}
-            elif attempt == previous and progress and ci_v4.progress_regresses(job["stage"], phase):
+            if not child and attempt == previous and progress and ci_v4.progress_regresses(job["stage"], phase):
                 return {"ok": True, "ignored": True, "reason": "stale_phase", "job_id": parent_job_id}
 
             # Terminal state monotonicity: never regress completed/failed/cancelled jobs,

@@ -1900,7 +1900,7 @@ def plan_hash(plan):
     return digest(json.dumps(plan, sort_keys=True, separators=(",", ":")))
 
 
-def complete(conn, desk, result):
+def complete(conn, desk, result, *, external_state=None):
     """Compare the worker's pinned plan again inside the transaction recording completion."""
     run, parent = result["run"], result["parent"]
     if type(run) is not int or run <= 0 or not isinstance(result["plan_hash"], str):
@@ -1920,5 +1920,5 @@ def complete(conn, desk, result):
     cert = {**result, "proof": plan["proof"], "module": module, "statement_sha256": digest(plan["statement"])}
     conn.execute("INSERT INTO assembled_proofs VALUES (?,?,?)", (parent, run, json.dumps(cert)))
     conn.execute("UPDATE reductions SET state='completed' WHERE run=?", (run,))
-    desk.settle(conn, parent, "prove", int(time.time()))
+    desk.settle(conn, parent, "prove", int(time.time()), external_state=external_state)
     return True

@@ -202,7 +202,10 @@ class BoardCache:
             rankings_entry = self.rankings_snapshots.pop(desk, None)
             if soft:
                 if rankings_entry is not None:
-                    self.rankings_snapshots_stale[desk] = (time.monotonic(), rankings_entry[1])
+                    self.rankings_snapshots_stale[desk] = (
+                        min(rankings_entry[0], time.monotonic()),
+                        rankings_entry[1],
+                    )
             else:
                 self.rankings_snapshots_stale.pop(desk, None)
             self._invalidate_claim_counts_locked(desk, soft)
@@ -822,12 +825,16 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
             },
         }
     else:
-        rows = rankings["all_time"] + rankings["hour"]
-        profiles = app.ZHIHU.public_profiles(sorted({row["handle"].lower() for row in rows}))
-        for row in rows:
-            profile = profiles.get(row["handle"].lower())
-            if profile:
-                row["zhihu"] = profile
+        leaders = rankings["all_time"]
+        rows = attach_zhihu_profiles(app.ZHIHU, leaders + rankings["hour"])
+        desk_status = {
+            **desk_status,
+            "rankings": {
+                **rankings,
+                "all_time": rows[:len(leaders)],
+                "hour": rows[len(leaders):],
+            },
+        }
     tracks_extra = {}
     if desk is app.DESK:
         merged_tracks, tracks_rev = goldbach_tracks(app)
@@ -1172,6 +1179,10 @@ def trigger_background_refresh(app, desk):
         # Prewarming is best effort. Leave the next reader free to retry.
         with cache.refresh_lock:
             cache.refreshing.discard(desk)
+    except BaseException:
+        with cache.refresh_lock:
+            cache.refreshing.discard(desk)
+        raise
 
 
 def _cached_snapshot(app, desk, now, *, queued=None):
