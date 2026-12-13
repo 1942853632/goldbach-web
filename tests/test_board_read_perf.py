@@ -263,6 +263,53 @@ class BoardResponseTests(unittest.TestCase):
         self.assertEqual([row["statement"] for row in page["tasks"]], ["statement B", "statement A"])
         self.assertEqual(page["tasks"][0]["reported_users"], 0)
 
+    def test_busy_listing_skips_only_a_bounded_prefix_and_keeps_exact_totals(self):
+        rows = [gap(f"{i:03d}", parallel=i == 1) for i in range(120)]
+        self.install(rows + [
+            gap("challenge", challenge_only=True), gap("settled", proved=True, resolved=True),
+            gap("waiting", readiness="deps_incomplete"),
+        ])
+        desk = self.desk
+        desk.claim_counts.return_value = {key: (1, 0) for key in (
+            "000", "001", "challenge", "settled", "waiting", "unknown",
+        )}
+
+        def read(offset):
+            data = board.available_tasks_cached(self.app, desk, 4, offset, ready_only=True)
+            self.assertEqual(data["available"], 119)
+            return [g["id"] for g in data["tasks"]]
+
+        digest = board.reductions.digest
+        desk.display_counts.return_value = {("002", digest("statement 002")): 2}
+        self.assertEqual(read(1), ["004", "005", "006", "007"])
+        desk.display_counts.return_value = {("003", digest("statement 003")): 2, ("002", "old"): 3}
+        with patch.object(board, "_awaiting_inputs", wraps=board._awaiting_inputs) as check:
+            self.assertEqual(read(0), ["002", "004", "005", "006"])
+            self.assertLessEqual(check.call_count, 1)
+        self.assertEqual(read(117), ["001", "003"])
+        self.assertEqual(read(99999), [])
+        # Neither the sorted order nor filtered membership holds live data.
+        desk.claim_counts.return_value = {}
+        desk.display_counts.return_value = {}
+        self.cache.invalidate_claim_counts(desk)
+        data = board.available_tasks_cached(self.app, desk, 2, ready_only=True)
+        self.assertEqual(data["available"], 120)
+        self.assertEqual([g["id"] for g in data["tasks"]], ["000", "001"])
+
+    def test_busy_tasks_stay_ahead_of_awaiting_inputs_across_reward_expiry(self):
+        self.install([
+            gap("busy", parallel=True), gap("free"),
+            gap("reward", proved=True, resolved=True, reward_pool={"points": 10, "closes_at": 100}),
+            gap("pending", readiness="awaiting_premises"), gap("blocked", readiness="blocked_refuted"),
+            gap("late", readiness="blocked_refuted"), gap("last", readiness="blocked_refuted"),
+        ])
+        self.desk.claim_counts.return_value = {"busy": (1, 1)}
+        for now, expected, total in ((99, ["reward", "free", "busy"], 7), (100, ["free", "busy", "pending"], 6)):
+            with patch.object(board.time, "time", return_value=now):
+                data = board.available_tasks_cached(self.app, self.desk, 3)
+            self.assertEqual([g["id"] for g in data["tasks"]], expected)
+            self.assertEqual(data["available"], total)
+
     def test_concurrent_task_lists_share_static_work_only(self):
         self.install([gap("a"), gap("b"), gap("c")])
         gate, reader = Barrier(12), local()

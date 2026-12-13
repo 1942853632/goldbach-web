@@ -1193,6 +1193,26 @@ def board_snapshot(app, desk):
     return board_snapshot_bundle(app, desk)[0]
 
 
+def _listing_page(available, blocked, load, offset, limit):
+    end = offset + limit
+    if not blocked and not load:
+        return available[offset:end]
+    if offset >= len(available) - len(blocked):
+        return []
+    # Unloaded tasks precede busy ones within each readiness group. Before
+    # the awaiting-inputs boundary, at most one row per blocked or busy ID
+    # can be skipped, so this prefix suffices for the complete requested page.
+    stop = end + len(blocked) + len(load)
+    if stop <= len(available) and not _awaiting_inputs(available[stop - 1]):
+        rows = [g for g in available[:stop] if g["id"] not in blocked and not load.get(g["id"])]
+    else:
+        rows = [g for g in available if g["id"] not in blocked] if blocked else available
+        if load:
+            # Preserve snapshot order for equal loads without mutating the shared list.
+            rows = sorted(rows, key=lambda g: (_awaiting_inputs(g), load.get(g["id"], 0)))
+    return rows[offset:end]
+
+
 def available_tasks_cached(
     app, desk, limit, offset=0, *, ready_only=False, include_challenges=False, full_statement=False
 ):
@@ -1206,11 +1226,11 @@ def available_tasks_cached(
         if (gap := meta["by_id"].get(gid)) and not claimable(gap, assignments)
     }
     available = candidates if include_challenges else regular
-    if blocked or ready_only:
-        available = [
-            gap for gap in available if gap["id"] not in blocked
-            and (not ready_only or gap.get("readiness", "ready") == "ready")
-        ]
+    if ready_only:
+        available = _snapshot_view(
+            meta, ("listing_ready", include_challenges),
+            lambda: [g for g in available if g.get("readiness", "ready") == "ready"],
+        )
     counts = desk.display_counts(int(time.time()))
     # Check the exact statement hash only for tasks with a current heartbeat.
     # A lease against a former statement must not influence this task's rank.
@@ -1221,10 +1241,12 @@ def available_tasks_cached(
         if gap and (n := reported_users(counts, gap)):
             reported[gid] = n
             load[gid] = load.get(gid, 0) + n
-    if load:
-        # Stable sorting retains the snapshot order for equal live loads.
-        # Never reorder the list shared by concurrent readers.
-        available = sorted(available, key=lambda gap: (_awaiting_inputs(gap), load.get(gap["id"], 0)))
+    if blocked:
+        # A lease for a solved or filtered task must not reduce this view's
+        # total. Only the static membership is shared between requests.
+        ids = _snapshot_view(meta, ("listing_ids", include_challenges, ready_only),
+                             lambda: {g["id"] for g in available})
+        blocked.intersection_update(ids)
     tasks = [
         _format_available_task(
             gap,
@@ -1234,9 +1256,9 @@ def available_tasks_cached(
             reported.get(gap["id"], 0),
             full_statement=full_statement,
         )
-        for gap in available[offset:offset + limit]
+        for gap in _listing_page(available, blocked, load, offset, limit)
     ]
-    return {"problem": desk.slug, "available": len(available), "tasks": tasks}
+    return {"problem": desk.slug, "available": len(available) - len(blocked), "tasks": tasks}
 
 
 def _dependency_nodes(app, target_ids, desk, by_id):
