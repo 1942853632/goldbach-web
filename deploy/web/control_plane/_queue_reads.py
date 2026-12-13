@@ -50,6 +50,20 @@ _LATEST_JOB = ("id", "state", "stage", "worker_id", "attempts")
 QUEUE_PHASES = ("v3_queued", "v3_running", "v4_ready", "v4_retry", "v4_dispatched", "v4_running")
 
 
+def event_job(db, job_id: str, *, progress: bool, child: bool):
+    """Avoid transferring the batch's entire list of Lean statements for every child."""
+    columns = "id, kind, target_id, state, stage, attempts"
+    if child:
+        columns += ", ci_v4_subresults_json"
+        if not progress:
+            size = ("json_array_length(payload_json::json->'statements')" if hasattr(db, "pg")
+                    else "json_array_length(payload_json, '$.statements')")
+            columns += f", {size} AS batch_size"
+    elif not progress:
+        columns = "*"
+    return db.execute(f"SELECT {columns} FROM jobs WHERE id = ?", (job_id,)).fetchone()
+
+
 def queue_summary(counts: dict[str, int]) -> dict[str, Any]:
     return {
         "ci_queue": counts,

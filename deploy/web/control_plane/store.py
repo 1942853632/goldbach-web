@@ -4402,10 +4402,9 @@ class PlatformStore:
             if dup:
                 return {"ok": True, "duplicate": True, "job_id": parent_job_id, "event_type": event_type}
 
-            # A progress event can arrive for every statement in a batch.
-            # Keep the full inputs and prior results out of the progress path.
-            columns = "id, kind, target_id, state, stage, attempts" if event_type in ("running", "phase") else "*"
-            job = self._conn.execute(f"SELECT {columns} FROM jobs WHERE id = ?", (parent_job_id,)).fetchone()
+            progress = event_type in ("running", "phase")
+            child = sub_idx is not None
+            job = _queue_reads.event_job(self._conn, parent_job_id, progress=progress, child=child)
             if not job:
                 return {"ok": True, "ignored": True, "reason": "unknown_job", "job_id": parent_job_id}
 
@@ -4416,7 +4415,13 @@ class PlatformStore:
             recorded = True
 
             phase = str(payload.get("phase") or event_type).strip()[:64]
-            child = job["kind"] == "check_statement" and sub_idx is not None
+            if child:
+                # Children have their own terminal states even while the parent is running.
+                if job["kind"] != "check_statement" or (not progress and sub_idx >= (job["batch_size"] or 0)):
+                    return {"ok": True, "ignored": True, "reason": "unknown_child", "job_id": parent_job_id}
+                subresults = json.loads(job["ci_v4_subresults_json"] or "{}")
+                if str(sub_idx) in subresults:
+                    return {"ok": True, "ignored": True, "reason": "already_terminal", "job_id": parent_job_id}
             # CI leases count executions, not Web dispatch retries (ci_v4_attempts).
             # Siblings have independent counters. Legacy events may omit attempt.
             previous = job["attempts"]
@@ -4425,8 +4430,7 @@ class PlatformStore:
                 attempt = previous
             elif attempt < previous:
                 return {"ok": True, "ignored": True, "reason": "stale_attempt", "job_id": parent_job_id}
-            elif (attempt == previous and event_type in ("running", "phase")
-                  and ci_v4.progress_regresses(job["stage"], phase)):
+            elif attempt == previous and progress and ci_v4.progress_regresses(job["stage"], phase):
                 return {"ok": True, "ignored": True, "reason": "stale_phase", "job_id": parent_job_id}
 
             # Terminal state monotonicity: never regress completed/failed/cancelled jobs,
@@ -4459,7 +4463,7 @@ class PlatformStore:
 
             worker_id = str(payload.get("worker_id") or "").strip() or None
 
-            if event_type in ("running", "phase"):
+            if progress:
                 # A single child is not an acknowledgement of the whole
                 # batch. Its stable ID can be replayed if a later send fails.
                 self._conn.execute(
@@ -4522,19 +4526,17 @@ class PlatformStore:
 
             # Multi-statement check_statement batch aggregation
             if child:
-                job_payload = json.loads(job["payload_json"] or "{}")
-                total_stmts = len(job_payload.get("statements") or [])
-                subresults: dict[str, Any] = json.loads(job["ci_v4_subresults_json"] or "{}")
+                total_stmts = job["batch_size"]
                 subresults[str(sub_idx)] = {"verdict": verdict, "diagnostic": diagnostic, "error_code": error_code}
+                partial = verdict == "accepted" and len(subresults) < total_stmts
+                stage = f"checking {len(subresults)}/{total_stmts}" if partial else job["stage"]
                 self._conn.execute(
-                    "UPDATE jobs SET ci_v4_subresults_json = ?, worker_id = COALESCE(?, worker_id) WHERE id = ?",
-                    (json.dumps(subresults, ensure_ascii=False), worker_id, parent_job_id),
+                    "UPDATE jobs SET ci_v4_subresults_json=?, worker_id=COALESCE(?, worker_id), "
+                    "state=?, stage=? WHERE id=?",
+                    (json.dumps(subresults, ensure_ascii=False), worker_id, "running" if partial else job["state"],
+                     stage, parent_job_id),
                 )
-                if verdict == "accepted" and len(subresults) < total_stmts:
-                    self._conn.execute(
-                        "UPDATE jobs SET state='running', stage=? WHERE id=?",
-                        (f"checking {len(subresults)}/{total_stmts}", parent_job_id),
-                    )
+                if partial:
                     return {
                         "ok": True,
                         "job_id": parent_job_id,
@@ -4543,6 +4545,8 @@ class PlatformStore:
                         "checked": len(subresults),
                         "total": total_stmts,
                     }
+                # Only the child closing the batch needs the complete publish inputs.
+                job = self._conn.execute("SELECT * FROM jobs WHERE id=?", (parent_job_id,)).fetchone()
                 if verdict != "accepted":
                     agg_verdict = verdict
                     agg_diag = f"statement[{sub_idx}]: {diagnostic}".strip()

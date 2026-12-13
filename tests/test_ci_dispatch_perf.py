@@ -107,6 +107,33 @@ class StatementReplayTests(unittest.TestCase):
         self.assertEqual(self.event("done", 0, "completed", attempt=3, verdict="accepted")["checked"], 2)
         self.assertEqual(self.event("end", 2, "completed", attempt=1, verdict="accepted")["verdict"], "accepted")
 
+    def test_only_distinct_children_in_this_batch_can_advance_the_parent(self):
+        self.assertEqual(self.event("first", 1, "completed", verdict="accepted")["checked"], 1)
+        expected = self.parent()
+        for name, index, kind in (
+            ("unknown", 3, "completed"), ("unknown-cancel", 3, "cancelled"),
+            ("late-start", 1, "running"), ("late-cancel", 1, "cancelled"),
+            ("late-failure", 1, "completed"),
+        ):
+            with self.subTest(event=name):
+                self.assertTrue(self.event(name, index, kind, verdict="error")["ignored"])
+                self.assertEqual(self.parent(), expected)
+                self.assertTrue(self.event(name, index, kind)["duplicate"])
+        self.assertEqual(self.event("second", 0, "completed", verdict="accepted")["checked"], 2)
+        self.assertEqual(self.event("third", 2, "completed", verdict="accepted")["verdict"], "accepted")
+
+    def test_partial_success_writes_the_result_and_progress_in_one_update(self):
+        statements = []
+        self.store._conn.set_trace_callback(statements.append)
+        try:
+            self.event("one", 2, "completed", worker_id="test", verdict="accepted")
+        finally:
+            self.store._conn.set_trace_callback(None)
+        self.assertEqual(len([sql for sql in statements if sql.lstrip().upper().startswith("UPDATE JOBS")]), 1)
+        job = self.parent()
+        self.assertEqual((job["state"], job["stage"], job["worker_id"]), ("running", "checking 1/3", "test"))
+        self.assertEqual(json.loads(job["ci_v4_subresults_json"])["2"]["verdict"], "accepted")
+
     def test_read_only_callbacks_preserve_counts_without_extending_expiry(self):
         self.enterContext(patch.object(ci, "get_ci_v4_token", return_value=""))
         clock = self.enterContext(patch("time.monotonic", return_value=100.0))
