@@ -6,10 +6,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from deploy.desk import Desk
 from deploy.web import board, core_postgres
 from deploy.web.desk.postgres_scope import PostgresDesk
+from deploy.web.desk.three_db import DeskConnection
+from deploy.web.handler_get import GetRoutesMixin
 
 if __package__:
     from . import test_postgres_core as pg
@@ -89,14 +92,56 @@ class LatestBoardTests(unittest.TestCase):
             self.assertEqual((result["run_id"], result["check_id"]), (run, check_id))
             self.assertEqual([result], ordered_summary())
 
-    def test_sqlite_keeps_ordered_query(self):
-        self.check_history()
-
-    @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
-    def test_postgres_reuses_newest_visible_index_row(self):
+    def configure_postgres(self):
         creds = self.parent / "creds"
         creds.mkdir()
         self.enterContext(patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(creds), GOLDBACH_PG_POOL_SIZE="1"))
         pg.PostgresFixture.configure_core(self, creds)
         self.addCleanup(core_postgres.close_pools)
+
+    def check_manifest(self, *, postgres=False):
+        with database(self.work / "goldbach.sqlite3") as db:
+            db.execute("UPDATE desks SET visibility='reserve' WHERE slug='erdos'")
+            db.execute("UPDATE tasks SET visibility='public' WHERE id='h'")
+            db.execute("""INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,visibility,
+                          opened_at,created_at,updated_at)
+                          VALUES('private','goldbach','p','p','p','sha-p','reserve',0,0,0)""")
+            for slug, attempt, lemma, value in (
+                ("goldbach", 1, "g", "current"), ("goldbach", 2, "private", "hidden"),
+                ("goldbach", 3, "h", "moved"), ("goldbach", 4, "retired", "old"),
+                ("goldbach", 5, "g", None), ("erdos", 1, "g", "other"),
+                ("erdos", 6, "g", "other"),
+            ):
+                body = dict(lemma_id=lemma, manifest={"note": value} if value else None)
+                db.execute("INSERT INTO verdicts VALUES(?,11,?,?)", (slug, attempt, json.dumps(body).encode()))
+        if postgres:
+            self.configure_postgres()
+        desk = Desk.from_three_db(self.work, [dict(id="g", statement="g")], b"test")
+        handler = SimpleNamespace(reply=lambda code, body: (code, json.loads(body)),
+                                  public_json=lambda obj, **kw: (200, obj))
+
+        def get(attempt):
+            url = urlsplit(f"/api/record-manifest?run=11&attempt={attempt}")
+            return GetRoutesMixin._get_api_record_manifest(handler, desk, url)
+
+        with patch.object(DeskConnection, "hidden_task_ids", side_effect=AssertionError("full task scan")):
+            self.assertEqual(get(1), (200, {"manifest": {"note": "current"}}))
+            self.assertEqual(get(4), (200, {"manifest": {"note": "old"}}))
+            for attempt in (2, 3, 5, 6, 7):
+                self.assertEqual(get(attempt), (404, {"error": "manifest not found"}))
+            self.assertEqual(get("1&run=12")[0], 400)
+
+    def test_sqlite_reads_one_public_manifest(self):
+        self.check_manifest()
+
+    @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
+    def test_postgres_reads_one_public_manifest(self):
+        self.check_manifest(postgres=True)
+
+    def test_sqlite_keeps_ordered_query(self):
+        self.check_history()
+
+    @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
+    def test_postgres_reuses_newest_visible_index_row(self):
+        self.configure_postgres()
         self.check_history(postgres=True)

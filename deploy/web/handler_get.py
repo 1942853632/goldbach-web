@@ -297,11 +297,14 @@ class GetRoutesMixin:
             return self.reply(400, b'{"error":"invalid record"}')
         try:
             with desk.transaction() as conn:
-                source, hidden = public_verdicts(conn)
-                row = conn.execute(
-                    f"SELECT json_extract(CAST(body AS TEXT), '$.manifest') FROM {source} WHERE run_id=? AND attempt=?",
-                    (*hidden, int(run[0]), int(attempt[0])),
-                ).fetchone()
+                key = int(run[0]), int(attempt[0])
+                if hasattr(conn, "public_verdict_manifest"):
+                    row = conn.public_verdict_manifest(*key)
+                else:
+                    row = conn.execute(
+                        "SELECT json_extract(CAST(body AS TEXT), '$.manifest') FROM verdicts WHERE run_id=? AND attempt=?",
+                        key,
+                    ).fetchone()
         except sqlite3.Error:
             return self.reply(503, b'{"error":"record unavailable"}')
         if row is None or row[0] is None:

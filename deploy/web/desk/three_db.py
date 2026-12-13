@@ -177,6 +177,19 @@ class DeskConnection:
             WHERE t.visibility IS NOT 'public' OR d.visibility IS NOT 'public'
         """))
 
+    def public_verdict_manifest(self, run_id, attempt):
+        """Check one scoped verdict against its task's current owner, including after a move."""
+        # Keep the desk-scoped verdicts view. Only the task and its owner are
+        # global lookups. A retired ID has no task row and remains visible.
+        return self._db.execute("""
+            SELECT json_extract(CAST(v.body AS TEXT), '$.manifest')
+            FROM verdicts v
+            LEFT JOIN main.tasks t ON t.id=json_extract(CAST(v.body AS TEXT), '$.lemma_id')
+            LEFT JOIN main.desks d ON d.slug=t.desk
+            WHERE v.run_id=? AND v.attempt=?
+              AND (t.id IS NULL OR (t.visibility='public' AND d.visibility='public'))
+        """, (run_id, attempt)).fetchone()
+
     def ordered_cut_tasks(self):
         """Preserve the original per-desk insertion order, independent of the PK index."""
         # A historical descriptor must never re-introduce a task hidden by
