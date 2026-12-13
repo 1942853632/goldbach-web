@@ -1,11 +1,12 @@
 """IPv4/IPv6 regional IP lookup helpers backed by APNIC delegation tables."""
 import bisect
+from functools import lru_cache
 import ipaddress
 from pathlib import Path
 
 
-def _china_delegations(apnic_path: Path):
-    for line in apnic_path.read_text(encoding="utf-8").splitlines():
+def _china_delegations(text):
+    for line in text.splitlines():
         fields = line.split("|")
         if len(fields) < 7 or fields[1] != "CN" or fields[6] not in {"allocated", "assigned"}:
             continue
@@ -22,7 +23,7 @@ def _ipv4_bounds(start, size):
 
 
 def china_networks(apnic_path: Path):
-    for kind, start, size in _china_delegations(apnic_path):
+    for kind, start, size in _china_delegations(apnic_path.read_text(encoding="utf-8")):
         if kind == "ipv4":
             yield from ipaddress.summarize_address_range(*_ipv4_bounds(start, size))
         else:
@@ -30,9 +31,16 @@ def china_networks(apnic_path: Path):
 
 
 def china_ip_ranges(apnic_path: Path):
+    # Re-read the release asset on promotion. Only identical content may reuse
+    # a standby parse. Values are immutable tuples, callers own the mapping.
+    return _parse_ranges(apnic_path.read_text(encoding="utf-8")).copy()
+
+
+@lru_cache(maxsize=1)
+def _parse_ranges(text):
     """Keep each IPv4 allocation as one interval, even across CIDR boundaries."""
     by_version = {4: [], 6: []}
-    for kind, start, size in _china_delegations(apnic_path):
+    for kind, start, size in _china_delegations(text):
         if kind == "ipv4":
             first, last = _ipv4_bounds(start, size)
         else:

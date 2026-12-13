@@ -2,6 +2,7 @@ import ipaddress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from deploy.web import geo
 
@@ -43,6 +44,24 @@ class ChinaIPRangesTests(unittest.TestCase):
         )
         self.assertEqual(geo.china_ip_ranges(self.path), {4: ((), ()), 6: ((), ())})
         self.assertEqual(list(geo.china_networks(self.path)), [])
+
+    def test_standby_parse_is_shared_only_for_identical_input(self):
+        geo._parse_ranges.cache_clear()
+        self.addCleanup(geo._parse_ranges.cache_clear)
+        self.write("apnic|CN|ipv4|192.0.2.1|1|20240101|allocated")
+        with patch.object(geo, "_china_delegations", wraps=geo._china_delegations) as parse:
+            preview = geo.china_ip_ranges(self.path)
+            preview.clear()
+            live = geo.china_ip_ranges(self.path)
+            self.assertEqual(parse.call_count, 1)
+            ip = ipaddress.ip_address("192.0.2.1")
+            self.assertTrue(geo.is_ip_in_ranges(ip, live))
+            self.write("apnic|CN|ipv4|192.0.2.2|1|20240101|allocated")
+            self.assertFalse(geo.is_ip_in_ranges(ip, geo.china_ip_ranges(self.path)))
+            self.assertEqual(parse.call_count, 2)
+            self.write("apnic|CN|ipv4|invalid|1|20240101|allocated")
+            with self.assertRaises(ipaddress.AddressValueError):
+                geo.china_ip_ranges(self.path)
 
     def test_network_iterator_stays_lazy_and_preserves_cidr_splits(self):
         self.write(
