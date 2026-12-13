@@ -37,6 +37,10 @@ from .protocol import (
 )
 
 
+def _allows_parallel_claims(gap):
+    return gap.get("parallel") is True
+
+
 class ClaimMixin:
     @staticmethod
     def lease_times(lease):
@@ -244,7 +248,7 @@ class ClaimMixin:
             candidates = (gap for gap in candidates if gap != owned[0]["gap"])
         available = (
             g for g in candidates
-            if g not in proved and (not load[g] or gaps[g].get("parallel") is True)
+            if g not in proved and (not load[g] or _allows_parallel_claims(gaps[g]))
         )
         if requested_gap is not None:
             selected = next(available, None)
@@ -282,7 +286,7 @@ class ClaimMixin:
                     reasons[g] = "already_resolved"
                 elif fleet is None and owned and g == owned[0]["gap"]:
                     reasons[g] = "already_claimed_by_handle"
-                elif load[g] and gaps[g].get("parallel") is not True:
+                elif load[g] and not _allows_parallel_claims(gaps[g]):
                     reasons[g] = "already_claimed"
                 else:
                     reasons[g] = "unavailable"
@@ -366,10 +370,18 @@ class ClaimMixin:
                 if (reason := unavailable(requested_gap)):
                     return error(409, reason)
 
-            active = conn.execute("""
+            active_sql = """
                 SELECT gap, handle, ip_key, submitted_at, github_uid FROM goldbach_leases
                 WHERE expires_at > ? AND released_at IS NULL AND finished_at IS NULL
-            """, (now,)).fetchall()
+            """
+            params = (now,)
+            if requested_gap is not None:
+                # Only ranking needs desk-wide loads. An explicit claim needs the
+                # caller's quotas and any competing leases on an exclusive task.
+                exclusive_gap = None if _allows_parallel_claims(gaps[requested_gap]) else requested_gap
+                active_sql += " AND (handle = ? OR ip_key = ? OR gap = ?)"
+                params += (handle, ip_key, exclusive_gap)
+            active = conn.execute(active_sql, params).fetchall()
             # Ownership is scoped to (handle, uid): a verified caller is blocked
             # only by its own uid's leases or by unbound leases from its own
             # network, so an unauthenticated self-reported handle cannot lock a
