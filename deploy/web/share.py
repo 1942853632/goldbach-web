@@ -137,7 +137,19 @@ def _store_rankings_snapshot(cache, desk, data, start_gen=None):
         stale_map[desk] = (now_done, data)
 
 
-def _trigger_rankings_refresh(cache, desk):
+def _stale_rankings(cache, desk, cached, now):
+    if cached and now - cached[0] <= RANKINGS_STALE_MAX:
+        return cached[1]
+    stale_map = getattr(cache, "rankings_snapshots_stale", None)
+    if isinstance(stale_map, dict):
+        stale_entry = stale_map.get(desk)
+        if stale_entry and now - stale_entry[0] <= RANKINGS_STALE_MAX:
+            return stale_entry[1]
+    return None
+
+
+def _trigger_rankings_refresh(cache, desk, stale_data):
+    """Return whether the caller can use its stale rankings without a query."""
     refresh_lock = getattr(cache, "refresh_lock", None)
     refreshing = getattr(cache, "rankings_refreshing", None)
     lock = cache.rankings_lock(desk) if hasattr(cache, "rankings_lock") else None
@@ -166,7 +178,15 @@ def _trigger_rankings_refresh(cache, desk):
                 refreshing.discard(desk)
 
     slug = getattr(desk, "slug", "desk")
-    Thread(target=_refresh, name=f"rankings-{slug}", daemon=True).start()
+    try:
+        Thread(target=_refresh, name=f"rankings-{slug}", daemon=True).start()
+    except RuntimeError:
+        # Let the next reader retry. A hard invalidation may have removed
+        # the stale entry while this reader was starting the thread.
+        with refresh_lock:
+            refreshing.discard(desk)
+            cached = cache.rankings_snapshots.get(desk)
+            return _stale_rankings(cache, desk, cached, time.monotonic()) is stale_data
     return True
 
 
@@ -175,16 +195,8 @@ def rankings_snapshot(cache, desk):
     cached = cache.rankings_snapshots.get(desk)
     if cached and cached[0] > now:
         return cached[1]
-    stale_data = None
-    if cached and now - cached[0] <= RANKINGS_STALE_MAX:
-        stale_data = cached[1]
-    else:
-        stale_map = getattr(cache, "rankings_snapshots_stale", None)
-        if isinstance(stale_map, dict):
-            stale_entry = stale_map.get(desk)
-            if stale_entry and now - stale_entry[0] <= RANKINGS_STALE_MAX:
-                stale_data = stale_entry[1]
-    if stale_data is not None and _trigger_rankings_refresh(cache, desk):
+    stale_data = _stale_rankings(cache, desk, cached, now)
+    if stale_data is not None and _trigger_rankings_refresh(cache, desk, stale_data):
         return stale_data
 
     lock = cache.rankings_lock(desk) if hasattr(cache, "rankings_lock") else None
