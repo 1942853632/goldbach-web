@@ -22,11 +22,16 @@ def read_body_chunk(handler, size):
     elapsed = getattr(handler, "_body_read_s", None)
     if not isinstance(elapsed, (int, float)):
         return handler.rfile.read(size)
+    active = getattr(handler, "_active_request", None)
+    if active is not None:
+        active.phase("body")
     start = time.monotonic()
     try:
         return handler.rfile.read(size)
     finally:
         handler._body_read_s = elapsed + (time.monotonic() - start)
+        if active is not None:
+            active.phase("handler")
 
 
 def classify_route_group(route):
@@ -73,6 +78,44 @@ def _latency_summary(buckets, elapsed_ms):
     }
 
 
+class _ActiveRequest:
+    """One writer per request. Publish route and phase as one immutable pair."""
+
+    __slots__ = ("started", "state")
+
+    def __init__(self, started):
+        self.started = started
+        self.state = ("unparsed", "headers")
+
+    def parsed(self, method, path):
+        route = path.partition("?")[0]
+        group = None if route == Metrics.SELF_PATH and method in ("GET", "HEAD") else classify_route_group(route)
+        self.state = (group, "handler")
+
+    def phase(self, name):
+        self.state = (self.state[0], name)
+
+
+def _inflight_summary(requests, now):
+    # Instantaneous gauges, independent of counters recorded at send_response.
+    rows = {}
+    for started, (group, phase) in requests:
+        if group is None:
+            continue
+        age = max(0, now - started)
+        if group not in rows:
+            rows[group] = dict(count=0, headers=0, body=0, handler=0, response=0,
+                               over_1s=0, over_10s=0, over_60s=0, oldest_ms=0)
+        row = rows[group]
+        row["count"] += 1
+        row[phase] += 1
+        row["over_1s"] += age > 1
+        row["over_10s"] += age > 10
+        row["over_60s"] += age > 60
+        row["oldest_ms"] = max(row["oldest_ms"], round(age * 1000, 2))
+    return rows
+
+
 class Metrics:
     """In-memory request counters exposed by GET /api/metrics. No I/O on the hot path."""
 
@@ -94,6 +137,7 @@ class Metrics:
 
     def __init__(self):
         self._lock = Lock()
+        self._active = set()
         self._started_wall = time.time()
         self._started_mono = time.monotonic()
         self._total = 0
@@ -114,6 +158,17 @@ class Metrics:
         self._slow = {g: dict(sum_ms=0.0, over_10s=0, over_60s=0, timed=0,
                               headers_ms=0.0, body_ms=0.0, handler_ms=0.0)
                       for g in self.ROUTE_GROUPS}
+
+    def begin_request(self, started):
+        # Never retain the handler, stream, headers, request ID or raw URL.
+        request = _ActiveRequest(started)
+        with self._lock:
+            self._active.add(request)
+        return request
+
+    def end_request(self, request):
+        with self._lock:
+            self._active.discard(request)
 
     def record_sqlite_error(self):
         with self._lock:
@@ -182,6 +237,8 @@ class Metrics:
 
     def snapshot(self, cache_stats=None):
         with self._lock:
+            active = [(request.started, request.state) for request in self._active]
+            now = time.monotonic()
             total, self_requests, failed = self._total, self._self, self._failed
             sqlite_errors = self._sqlite_errors
             by_status, by_class = dict(self._by_status), dict(self._by_class)
@@ -200,7 +257,8 @@ class Metrics:
             latency["by_route_group"][group]["slow"] = {k: round(v, 2) for k, v in values.items()}
         payload = {
             "started_at": self._started_wall,
-            "uptime_seconds": time.monotonic() - self._started_mono,
+            "uptime_seconds": now - self._started_mono,
+            "inflight": _inflight_summary(active, now),
             "requests": {
                 "total": total,
                 "by_status": by_status,

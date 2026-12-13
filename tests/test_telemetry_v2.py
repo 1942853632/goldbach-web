@@ -17,6 +17,55 @@ from web import logging_util, metrics as metrics_mod, storage
 
 
 class TelemetryAndLoggingV2Tests(unittest.TestCase):
+    def test_inflight_ages_count_once_per_phase_and_hide_raw_values(self):
+        m = metrics_mod.Metrics()
+        with patch.object(metrics_mod, "time") as clock:
+            clock.monotonic.return_value = 100
+            requests = [m.begin_request(100 - age) for age in (1, 10, 60, 61)]
+            for active in requests:
+                active.parsed("POST", "/api/v1/console/private-path?id=hidden")
+            requests[0].phase("response")
+            requests[2].phase("body")
+            reading = m.begin_request(90)
+            probes = [m.begin_request(0) for _ in range(2)]
+            for probe, method in zip(probes, ("GET", "HEAD")):
+                probe.parsed(method, "/api/metrics?token=private")
+            snapshot = m.snapshot()
+            self.assertNotIn("private", json.dumps(snapshot, allow_nan=False))
+            self.assertNotIn("hidden", json.dumps(snapshot))
+            self.assertEqual(snapshot["requests"]["total"], 0)
+            live = snapshot["inflight"]
+            self.assertEqual(set(live), {"console", "unparsed"})
+            self.assertEqual(live["unparsed"]["headers"], 1)
+            self.assertEqual(live["console"], {
+                "count": 4, "headers": 0, "handler": 2, "body": 1, "response": 1,
+                "over_1s": 3, "over_10s": 2, "over_60s": 1, "oldest_ms": 61000,
+            })
+            live["console"].clear()
+            reading.parsed("POST", "/api/metrics")
+            again = m.snapshot()["inflight"]
+            self.assertEqual(again["console"]["count"], 4)
+            self.assertEqual(again["other"]["handler"], 1)
+            for request in [reading, *requests, *probes]:
+                m.end_request(request)
+            self.assertEqual(m.snapshot()["inflight"], {})
+
+    def test_inflight_body_returns_to_handler_even_on_timeout(self):
+        m = metrics_mod.Metrics()
+        active = m.begin_request(time.monotonic())
+        active.parsed("POST", "/api/v1/ci-v4/events")
+        handler = SimpleNamespace(rfile=Mock(), _body_read_s=0, _active_request=active)
+
+        def read(size):
+            self.assertEqual(m.snapshot()["inflight"]["ci_callback"]["body"], 1)
+            raise TimeoutError()
+
+        handler.rfile.read.side_effect = read
+        with self.assertRaises(TimeoutError):
+            metrics_mod.read_body_chunk(handler, 10)
+        self.assertEqual(m.snapshot()["inflight"]["ci_callback"]["handler"], 1)
+        m.end_request(active)
+
     def test_slow_request_stages_and_thresholds_are_bounded_and_independent(self):
         m = metrics_mod.Metrics()
         for ms in (1_000, 10_000, 60_000, 60_001):

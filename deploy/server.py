@@ -565,12 +565,15 @@ class Handler(
         self._req_id = _logging_util.new_request_id()
         self._body_consumed = False
         token = _logging_util.set_request_id(self._req_id)
+        self._active_request = METRICS.begin_request(self._req_started)
         try:
             super().handle_one_request()
         finally:
+            METRICS.end_request(self._active_request)
             _logging_util.reset_request_id(token)
 
     def log_request(self, code="-", size="-"):
+        self._active_request.phase("response")
         started = getattr(self, "_req_started", None)
         latency_ms = round((time.monotonic() - started) * 1000.0, 2) if started is not None else None
         headers_ms = None
@@ -589,6 +592,7 @@ class Handler(
         if not super().parse_request():
             return False
         self._headers_done = time.monotonic()
+        self._active_request.parsed(self.command, self.path)
         limiter = getattr(self.APP, "RATE_LIMITER", None)
         hygiene = _rate_limit.validate_request_hygiene(self.command, self.path, self.headers)
         if hygiene is not None:
