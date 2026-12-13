@@ -322,11 +322,8 @@ def _publish_desks(desks, problems, routes):
     # A fresh cache also drops cross-desk graph edges, rankings and cached claims.
     cache = _board.BoardCache()
     for slug, desk in desks.items():
-        desk.external_resolved_fn = _board.external_resolved_for(cache, desks, desk)
-        desk.prefetch_resolved_fn = _board.external_resolved_for(cache, desks, desk, prefetch=True)
-        desk.external_refuted_fn = _board.external_refuted_for(cache, desks, desk)
+        _board.bind_dependencies(cache, desks, desk)
         desk.external_pending_fn = lambda s=slug: CONTROL_PLANE.store.pending_v3_only_counts(s)
-        desk.global_graph_fn = lambda: _board.global_graph_snapshot(cache, desks)
     globals().update(
         DESKS=desks, PROBLEMS=problems, TASK_ROUTE=routes,
         GAP_DESKS={gid: slug for slug, desk in desks.items() for gid in desk.gaps},

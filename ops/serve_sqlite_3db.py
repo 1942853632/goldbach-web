@@ -219,9 +219,7 @@ def build(work, directory, origin):
     app.version_assets = partial(storage.version_assets, app.ASSET_VERSIONS)
     for slug, desk in desks.items():
         desk.external_pending_fn = lambda s=slug: pending[s]
-        desk.external_resolved_fn = board.external_resolved_for(cache, desks, desk)
-        desk.external_refuted_fn = board.external_refuted_for(cache, desks, desk)
-        desk.global_graph_fn = lambda: board.global_graph_snapshot(cache, desks)
+        board.bind_dependencies(cache, desks, desk)
     by_id = {gid: d for d in desks.values() for gid in d.gaps}
     app.gap_desk = by_id.get
     opts = dict(desks=desks, gaps=app.GAPS, problems=app.PROBLEMS, goldbach_catalogue=app.GOLDBACH_CATALOGUE)

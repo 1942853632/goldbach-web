@@ -31,9 +31,7 @@ class PeerPrefetchTests(unittest.TestCase):
     def bind(self, desk, peer):
         self.desk, self.peer = desk, peer
         desks = {desk.slug: desk, peer.slug: peer}
-        desk.external_resolved_fn = board.external_resolved_for(self.cache, desks, desk)
-        desk.prefetch_resolved_fn = board.external_resolved_for(self.cache, desks, desk, prefetch=True)
-        desk.external_refuted_fn = board.external_refuted_for(self.cache, desks, desk)
+        board.bind_dependencies(self.cache, desks, desk)
 
     def sqlite_desks(self):
         self.bind(Desk(self.parent / "a.sqlite3", self.gaps, b"test"),

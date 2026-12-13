@@ -357,6 +357,14 @@ def desk_refuted_fast(cache, target_desk):
     return refuted
 
 
+def bind_dependencies(cache, desks, desk):
+    """Bind the desk to a single published catalogue and its cache."""
+    desk.external_resolved_fn = external_resolved_for(cache, desks, desk)
+    desk.prefetch_resolved_fn = external_resolved_for(cache, desks, desk, prefetch=True)
+    desk.external_refuted_fn = external_refuted_for(cache, desks, desk)
+    desk.global_graph_fn = lambda: global_graph_snapshot(cache, desks)
+
+
 def _prefetch_resolved(cache, target_desk):
     """Only callers that have not opened a local transaction may wait for a peer."""
     while True:

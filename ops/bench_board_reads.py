@@ -69,9 +69,7 @@ def benchmark(root, tasks, verdicts, desks, rounds):
 
     def cold():
         cache = app.BOARD_CACHE = board.BoardCache()
-        desk.global_graph_fn = lambda: board.global_graph_snapshot(cache, app.DESKS)
-        desk.external_resolved_fn = board.external_resolved_for(cache, app.DESKS, desk)
-        desk.external_refuted_fn = board.external_refuted_for(cache, app.DESKS, desk)
+        board.bind_dependencies(cache, app.DESKS, desk)
         return board.board_snapshot(app, desk)
 
     def measure(fn, prepare=None):
