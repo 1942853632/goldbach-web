@@ -41,7 +41,8 @@ CACHE = (
     "claim_counts_hits", "claim_counts_misses",
 )
 POOL = ("opened", "reused", "discarded", "timeouts", "wait_ms")
-GATEWAY_COUNTERS = ("started", "rejected", "cancelled", "wait_ms", "over_1s")
+GATEWAY_TIMES = ("uptime_seconds", "busy_ms", "pending_ms", "saturated_ms")
+GATEWAY_COUNTERS = ("started", "rejected", "cancelled", "wait_ms", "over_1s", *GATEWAY_TIMES)
 GATEWAY_GAUGES = ("workers", "max_queued", "pending", "busy", "max_wait_ms")
 ACTIVE_FIELDS = ("count", "headers", "body", "handler", "response", "over_1s", "over_10s", "over_60s", "oldest_ms")
 SLOW_FIELDS = ("sum_ms", "over_10s", "over_60s", "timed", "headers_ms", "body_ms", "handler_ms")
@@ -179,6 +180,34 @@ def _slow_groups(a, b):
     return rows
 
 
+def _gateway_span(a, b):
+    """Integrate unfinished connections over the socket's own observation interval."""
+    first, last = a.get("gateway", {}), b.get("gateway", {})
+    workers = a.get("activity", {}).get("gateway", {}).get("workers")
+    if workers != b.get("activity", {}).get("gateway", {}).get("workers"):
+        return {}
+    if any(last[k] < first[k] for k in GATEWAY_COUNTERS if k in first and k in last):
+        return {}
+    values = _delta(first, last, GATEWAY_COUNTERS)
+    if not all(k in values for k in GATEWAY_TIMES):
+        return values
+    elapsed = values["uptime_seconds"] * 1000
+    if elapsed <= 0 or not workers or workers < 1:
+        return {}
+    busy, saturated = values["busy_ms"], values["saturated_ms"]
+    # The two counter snapshots each round to the nearest .01 ms.
+    if (saturated > elapsed + .01 or busy > workers * elapsed + .01
+            or busy + .01 < workers * (saturated - .01)):
+        return {}
+    return {
+        **values,
+        "mean_busy": round(busy / elapsed, 3),
+        "mean_pending": round(values["pending_ms"] / elapsed, 3),
+        "utilization_pct": round(min(100, 100 * busy / (workers * elapsed)), 3),
+        "saturated_pct": round(min(100, 100 * saturated / elapsed), 3),
+    }
+
+
 def _span(start, end, seconds):
     a, b = start["metrics"], end["metrics"]
     n = b["requests"] - a["requests"]
@@ -198,7 +227,7 @@ def _span(start, end, seconds):
         "slow_by_route_group": _slow_groups(a, b),
         "buckets": buckets,
         "cache": _delta(a["cache"], b["cache"], CACHE),
-        "gateway": _delta(a.get("gateway", {}), b.get("gateway", {}), GATEWAY_COUNTERS),
+        "gateway": _gateway_span(a, b),
         **({"activity_at_end": b["activity"]} if "activity" in b else {}),
         "pool": _delta(a["pool"], b["pool"], POOL),
     }

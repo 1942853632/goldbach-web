@@ -42,6 +42,8 @@ class Gateway(socketserver.UnixStreamServer):
         self.connection = local()
         self._workers, self._max_queued = workers, queued
         self._gate = Lock()
+        self._opened_ns = self._accounted_ns = monotonic_ns()
+        self._busy_ns = self._pending_ns = self._saturated_ns = 0
         self._pending = self._busy = self._started = 0
         self._rejected = self._cancelled = 0
         self._wait_ns = self._longest_ns = self._over_1s = 0
@@ -57,10 +59,28 @@ class Gateway(socketserver.UnixStreamServer):
         finally:
             self.shutdown_request(request)
 
+    def _account_occupancy(self):
+        """Under _gate, account for the previous counts up to this transition or scrape."""
+        now = monotonic_ns()
+        elapsed = now - self._accounted_ns
+        self._accounted_ns = now
+        self._busy_ns += elapsed * self._busy
+        # Include route checks and unfinished or cancelled waits. wait_ms only
+        # counts a connection's full wait once a worker actually starts it.
+        self._pending_ns += elapsed * self._pending
+        if self._busy == self._workers:
+            self._saturated_ns += elapsed
+        return now
+
     def gateway_stats(self):
         """Connection counters live for the slot's socket lifetime, across writer changes."""
         with self._gate:
+            now = self._account_occupancy()
             return {
+                "uptime_seconds": (now - self._opened_ns) / 1_000_000_000,
+                "busy_ms": round(self._busy_ns / 1_000_000, 2),
+                "pending_ms": round(self._pending_ns / 1_000_000, 2),
+                "saturated_ms": round(self._saturated_ns / 1_000_000, 2),
                 "workers": self._workers, "max_queued": self._max_queued,
                 "pending": self._pending, "busy": self._busy, "started": self._started,
                 "rejected": self._rejected, "cancelled": self._cancelled,
@@ -76,16 +96,17 @@ class Gateway(socketserver.UnixStreamServer):
             if full:
                 self._rejected += 1
             else:
+                queued_at = self._account_occupancy()
                 self._pending += 1
         if full:
             self._reject_overloaded(request)
             return
         try:
-            queued_at = monotonic_ns()
             arrived_active = self.route_active is not None and self.route_active()
             future = self._pool.submit(self.process_request_thread, request, client_address, arrived_active, queued_at)
         except BaseException:
             with self._gate:
+                self._account_occupancy()
                 self._pending -= 1
             self.shutdown_request(request)
             raise
@@ -95,13 +116,14 @@ class Gateway(socketserver.UnixStreamServer):
         # shutdown(cancel_futures=True) skips the worker's finally block.
         if future.cancelled():
             with self._gate:
+                self._account_occupancy()
                 self._pending -= 1
                 self._cancelled += 1
             self.shutdown_request(request)
 
     def process_request_thread(self, request, client_address, arrived_active, queued_at):
-        wait = monotonic_ns() - queued_at
         with self._gate:
+            wait = self._account_occupancy() - queued_at
             self._pending -= 1
             self._busy += 1
             self._started += 1
@@ -115,6 +137,7 @@ class Gateway(socketserver.UnixStreamServer):
             self.handle_error(request, client_address)
         finally:
             with self._gate:
+                self._account_occupancy()
                 self._busy -= 1
             self.shutdown_request(request)
 

@@ -44,6 +44,34 @@ class PublicObservationTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["activity"], {"gateway": {"busy": 4}})
         self.assertEqual(result["health"]["jobs"]["queued"], 8)
 
+    def test_occupancy_uses_socket_time_and_counts_work_between_identical_gauges(self):
+        m = perf.Metrics()
+
+        def take(minute, seconds, busy, pending, full):
+            row = sample(minute, 0)
+            payload = m.snapshot()
+            payload["gateway"] = dict(workers=4, busy=1, pending=0, started=4, uptime_seconds=seconds,
+                                      busy_ms=busy, pending_ms=pending, saturated_ms=full)
+            row["metrics"] = perf.project("metrics", payload)
+            return row
+
+        # Both scrapes see the same load. The gateway actually spent 10 of
+        # the 50 seconds between snapshots with no free worker.
+        start = take(1, 100, 200000, 100, 3500)
+        end = take(2, 150, 325000, 75100, 13500)
+        window, = perf.report([start, end], include_windows=True)["web_windows"]
+        self.assertEqual(window["seconds"], 60)
+        self.assertEqual(window["gateway"], {
+            "started": 0, "uptime_seconds": 50, "busy_ms": 125000, "pending_ms": 75000,
+            "saturated_ms": 10000, "mean_busy": 2.5, "mean_pending": 1.5,
+            "utilization_pct": 62.5, "saturated_pct": 20,
+        })
+        for bad in (take(2, 99, 325000, 75100, 13500), take(2, 150, 325000, 0, 13500),
+                    take(2, 150, 325000, 75100, 63500), take(2, 100, 200000, 100, 3500)):
+            self.assertEqual(perf.report([start, bad])["web_spans"][0]["gateway"], {})
+        end["metrics"]["activity"]["gateway"]["workers"] = 8
+        self.assertEqual(perf.report([start, end])["web_spans"][0]["gateway"], {})
+
     def test_live_request_and_capacity_gauges_are_never_differenced(self):
         m = perf.Metrics()
 
