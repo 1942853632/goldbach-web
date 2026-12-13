@@ -446,6 +446,64 @@ class BoardResponseTests(unittest.TestCase):
         self.assertEqual(updated["one"]["problem"], "other")
         self.assertNotIn("route_id", updated["one"])
 
+    def test_route_readers_share_depths_but_recheck_heartbeats_and_expiry(self):
+        desk, cache = self.desk, self.cache
+        data = self.install([
+            gap("a", reward_pool={"closes_at": 100}), gap("b", depends_on=["a"]), gap("c", track="other"),
+        ])
+        gate, reader = Barrier(8), local()
+        desk.display_counts.side_effect = lambda now: reader.counts
+
+        def read(index):
+            key = "ab"[index % 2]
+            reader.counts = {(key, board.reductions.digest("statement " + key)): index + 1}
+            gate.wait(5)
+            query = {"route": "math", "state": "chain", "focus": key, "limit": "1"}
+            result = board.task_page(desk, desk, data, query, cache=cache)
+            self.assertEqual((result["total"], result["page"]), (2, 2 if key == "a" else 1))
+            self.assertEqual([(g["id"], g["reported_users"]) for g in result["gaps"]], [(key, index + 1)])
+
+        with patch.object(board, "_route_depths", wraps=board._route_depths) as depths:
+            with ThreadPoolExecutor(max_workers=8) as workers:
+                list(workers.map(read, range(8)))
+            cache.invalidate(desk, soft=True)
+            reader.counts = {("b", "old"): 5}
+            for now, expected in ((99, ["b", "a"]), (100, ["b"])):
+                with patch.object(board.time, "time", return_value=now):
+                    query = {"route": "math", "state": "available"}
+                    rows = board.task_page(desk, desk, data, query, cache=cache)["gaps"]
+                self.assertEqual([g["id"] for g in rows], expected)
+                self.assertEqual(rows[0]["reported_users"], 0)
+            depths.assert_called_once()
+
+    def test_route_depths_respect_filters_primary_desk_and_exact_snapshot(self):
+        desk, cache = self.desk, self.cache
+        old = self.install([
+            gap("a"), gap("b", route_id="geometry"), gap("z", depends_on=["b"]),
+            gap("outside", track="program-algebra", route_id="geometry"),
+        ])
+
+        def read(data, route="math", primary=desk, **filters):
+            result = board.task_page(primary, desk, data, {"route": route, **filters}, cache=cache)
+            return [g["id"] for g in result["gaps"]], result["has_edges"]
+
+        self.assertEqual(read(old), (["z", "a", "b"], True))
+        meta = cache.snapshots[desk][2]
+        keys = set(meta)
+        for i in range(30):
+            self.assertEqual(read(old, route=f"missing-{i}"), ([], False))
+        for filters in ({"panel": "algebra"}, {"program": "algebra"}):
+            self.assertEqual(read(old, **filters), (["a", "z"], False))
+        self.assertEqual(set(meta), keys)
+        self.assertEqual(set(meta[("route_groups", True)]), {"math", "program-algebra"})
+        self.assertEqual(read(old, route="program-algebra"), (["outside"], False))
+        self.assertEqual(read(old, primary=ReadDesk(), route="program-algebra"), (["a", "z"], False))
+        cache.invalidate(desk, verdicts=True)
+        new = self.install([gap("new")])
+        self.assertEqual(read(new), (["new"], False))
+        self.assertEqual(read(old), (["z", "a", "b"], True))
+        self.assertEqual(read(new), (["new"], False))
+
     def test_deep_route_and_cycles_preserve_focus_paging_and_boundary_parents(self):
         desk = self.desk
         data = snapshot([gap(str(n), depends_on=[str(n-1)]) for n in reversed(range(1600))])

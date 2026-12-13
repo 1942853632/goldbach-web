@@ -1536,7 +1536,23 @@ def _reachable(graph, focus):
     return seen
 
 
-def task_page(primary_desk, desk, data, query):
+def _page_routes(primary_desk, desk, gaps):
+    routes = defaultdict(list)
+    for gap in gaps:
+        routes[map_route(primary_desk, desk, gap)].append(gap)
+    return routes
+
+
+def _ranked_route(source):
+    graph = {gap["id"]: gap.get("depends_on", ()) for gap in source}
+    depths = _route_depths(graph)
+    rank = {"target": 2, "conditional": 1}
+    ordered = sorted(source, key=lambda g: (-rank.get(g.get("role"), 0), -depths[g["id"]], g["id"]))
+    has_edges = any(parent in graph for parents in graph.values() for parent in parents)
+    return ordered, graph, has_edges
+
+
+def task_page(primary_desk, desk, data, query, *, cache=None):
     source = data["gaps"]
     assignments = data["desk"]["assignments"]
     lang = query.get("lang", "en")
@@ -1549,17 +1565,22 @@ def task_page(primary_desk, desk, data, query):
     limit = int(query.get("limit", "24"))
     page = int(query.get("page", "1"))
     if route:
-        source = [gap for gap in source if map_route(primary_desk, desk, gap) == route]
+        meta = _matching_meta(cache, desk, data)
+        primary = desk is primary_desk
+        routes = _snapshot_view(meta, ("route_groups", primary), _page_routes, primary_desk, desk, source)
+        source = routes.get(route, ())
     if panel:
         source = [gap for gap in source if gap["route_id"] == panel]
     if program:
         source = [gap for gap in source if program_key(gap) == program]
-    # Order the full route before slicing, so graph depth does not change between pages.
-    graph = {gap["id"]: gap.get("depends_on", []) for gap in source} if route else {}
-    if graph:
-        depths = _route_depths(graph)
-        rank = {"target": 2, "conditional": 1}
-        source = sorted(source, key=lambda g: (-rank.get(g.get("role"), 0), -depths[g["id"]], g["id"]))
+    graph, has_edges = {}, False
+    if route and source:
+        # A panel or program changes the graph itself. Only share the ordering
+        # of complete, known routes, before applying live filters and paging.
+        if panel or program:
+            source, graph, has_edges = _ranked_route(source)
+        else:
+            source, graph, has_edges = _snapshot_view(meta, ("route_rank", primary, route), _ranked_route, source)
     if state == "chain":
         children = {}
         for key, parents in graph.items():
@@ -1610,7 +1631,7 @@ def task_page(primary_desk, desk, data, query):
     return {
         "page": page,
         "total": total,
-        "has_edges": any(parent in graph for parents in graph.values() for parent in parents),
+        "has_edges": has_edges,
         "gaps": [board_task(primary_desk, desk, data, gap, counts) for gap in source[(page - 1) * limit : page * limit]],
     }
 

@@ -520,7 +520,7 @@ board_overview = lambda desk, data, lang=None, known_tracks=None: _board.board_o
 )
 catalogue_status = lambda desk, data, query: _board.catalogue_status(desk, data, query, cache=BOARD_CACHE)
 board_task = lambda desk, data, gap, counts=None: _board.board_task(DESK, desk, data, gap, counts)
-task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query)
+task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query, cache=BOARD_CACHE)
 desk_routes = lambda slug, lang: _board.desk_routes(
     slug,
     lang,
