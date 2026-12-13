@@ -1728,9 +1728,38 @@ def _normalize_brief(raw: Any) -> dict[str, str]:
     return {"zh": "", "en": ""}
 
 
-def _upsert_gap_list(gap_list: Any, tid: str, gap: dict[str, Any]) -> None:
+def _gap_positions(gaps: list) -> dict[str, int]:
+    positions = {}
+    for idx, gap in enumerate(gaps):
+        tid = gap.get("id") if isinstance(gap, dict) else None
+        if not isinstance(tid, str) or tid in positions:
+            return {}  # Preserve the linear scan's first-match behavior.
+        positions[tid] = idx
+    return positions
+
+
+def _upsert_gap_list(
+    gap_list: Any, tid: str, gap: dict[str, Any], *, indexes: dict[int, dict[str, int]] | None = None,
+) -> None:
     if not isinstance(gap_list, list):
         return
+    if indexes is not None:
+        key = id(gap_list)
+        if key not in indexes:
+            indexes[key] = _gap_positions(gap_list)
+        positions = indexes[key]
+        idx = positions.get(tid)
+        if idx is not None:
+            # A move or visibility change can shift slots during a full sync.
+            # Only replace a confirmed match. Even a miss must scan before appending.
+            try:
+                current = gap_list[idx]
+                if len(positions) == len(gap_list) and isinstance(current, dict) and current.get("id") == tid:
+                    gap_list[idx] = gap
+                    return
+            except IndexError:
+                pass
+            del indexes[key]
     for idx, existing in enumerate(gap_list):
         if isinstance(existing, dict) and existing.get("id") == tid:
             gap_list[idx] = gap
@@ -2044,6 +2073,8 @@ def sync_dynamic_tasks_to_desks(
     goldbach_gaps = getattr(app, "GAPS", None)
     problems = getattr(app, "PROBLEMS", None)
 
+    # The merged catalogue already contains the dynamic tasks in presentation order.
+    gap_indexes = {} if task_ids is None and len(rows) > 1 else None
     projected = None
     restored = set()
     membership_changed = False
@@ -2208,9 +2239,9 @@ def sync_dynamic_tasks_to_desks(
             if isinstance(gap_desks, dict):
                 gap_desks[tid] = slug
             if slug == "goldbach":
-                _upsert_gap_list(goldbach_gaps, tid, gap)
+                _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
             elif isinstance(problems, dict) and slug in problems:
-                _upsert_gap_list(problems[slug].get("gaps"), tid, gap)
+                _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
             if status == "closed" and closed_reason != "seed_claims_closed":
                 _release_closed_task_leases(desk_obj, tid, closed_reason)
             touched_desks.add(slug)
@@ -2261,9 +2292,9 @@ def sync_dynamic_tasks_to_desks(
                 remove_task_from_desk(app, other_slug, tid, reason="moved", invalidate=False)
                 touched_desks.add(other_slug)
         if slug == "goldbach":
-            _upsert_gap_list(goldbach_gaps, tid, gap)
+            _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
         elif isinstance(problems, dict) and slug in problems:
-            _upsert_gap_list(problems[slug].get("gaps"), tid, gap)
+            _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
         if service is None:
             try:
                 with desk_obj.transaction(write=True) as dconn:
