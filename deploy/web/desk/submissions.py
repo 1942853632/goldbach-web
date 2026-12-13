@@ -636,10 +636,10 @@ class SubmissionsMixin:
                     or not hmac.compare_digest(fleet, fleet_pass(self.secret, handle, int(match[1])))
                 ):
                     return error(401, "invalid_fleet_pass")
-                if github_uid is None:
-                    github_uid = self.lookup_uid(handle)
-
-            ban = self.ban_status(github_uid, handle, now)
+            github_uid, ban = self._lease_moderation(
+                conn, github_uid, handle, now,
+                fleet_lookup=auth is None and fleet is not None and github_uid is None,
+            )
             if ban is not None:
                 return 403, {
                     "error": "account_banned",

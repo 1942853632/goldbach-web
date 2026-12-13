@@ -254,7 +254,8 @@ class VerdictsMixin:
                 or reductions.digest(reductions.catalogue(conn, self.gaps).get(gap, {}).get("statement", "")) != expected_hash
             ):
                 return error(409, "no_matching_submission")
-            if self.ban_status(lease["github_uid"], handle, now) is not None:
+            _, ban = self._lease_moderation(conn, lease["github_uid"], handle, now)
+            if ban is not None:
                 return error(409, "account_banned")
             if lease["run_id"] == run_id and lease["expires_at"] > now and lease["finished_at"] is None:
                 return 200, {"authorized": True}

@@ -7,6 +7,7 @@ from time import monotonic
 from weakref import finalize
 
 from .three_db import DeskConnection, _TABLES, _VIEWS, _physical
+from .three_db_lifecycle import KIND, LifecycleError, _paths
 
 
 class _ProjectionModel:
@@ -50,6 +51,7 @@ class PostgresDesk(DeskConnection):
         """, (f"{scope}, {db.schema}, pg_catalog", desk)).fetchone():
             raise ValueError("Unknown desk")
         self._db, self.desk_slug, self._literal, self._write = db, desk, "'" + desk + "'", write
+        self.pooled = db.session is not None
         self._versioned = True
         db.read_schema = scope
         # A checked-out session is exclusive and bound to a single schema.
@@ -75,6 +77,33 @@ class PostgresDesk(DeskConnection):
         if sql.lstrip().split(None,1)[0].upper() in ("SELECT","WITH"):
             validate_select(self._db.schema,self.model_fields,sql,len(args))
         return super()._execute(cursor,sql,args)
+
+    def lease_actor(self, desk, uid, handle):
+        """Read just this actor's moderation records without a second checkout."""
+        lifecycle = desk.three_db_lifecycle
+        if self.desk_slug != desk.slug or lifecycle is None:
+            raise LifecycleError("Wrong desk for lease authorization")
+        path, _ = _paths(lifecycle.core_path.parent)
+        self._db.check_pooled_transaction(path, lifecycle._workspace)
+        rows = self._db.execute("""
+            WITH subject AS (
+                SELECT COALESCE(?::bigint, (
+                    SELECT github_uid FROM main.actor_identities
+                    WHERE handle=? ORDER BY updated_at DESC LIMIT 1
+                )) AS uid
+                FROM main.lifecycle_workspace
+                WHERE protocol=? AND workspace_id=? AND current_schema()=?
+                  AND current_setting('goldbach.desk', true)=?
+                  AND (? OR (SELECT writable FROM main.core_authority WHERE singleton))
+            )
+            SELECT s.uid, b.actor_key, b.github_uid, b.handle, b.reason, b.created_at, b.expires_at
+            FROM subject s LEFT JOIN main.actor_bans b
+              ON b.github_uid=s.uid OR b.actor_key='uid:'||s.uid::text OR b.handle=? OR b.actor_key=?
+        """, (uid, handle or None, KIND, lifecycle._workspace, self._db.read_schema, self.desk_slug,
+              not self._write, handle or None, f"handle:{handle}" if handle else None)).fetchall()
+        if not rows:
+            raise LifecycleError("PostgreSQL lease authorization scope changed")
+        return rows[0][0], [row[1:] for row in rows if row[1] is not None]
 
     def resolution_ids(self):
         """Fetch both sets for one desk without loading full refutation records."""

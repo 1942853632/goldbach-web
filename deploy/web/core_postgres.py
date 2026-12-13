@@ -433,6 +433,16 @@ class Connection:
         from psycopg.pq import TransactionStatus
         return self.pg.info.transaction_status != TransactionStatus.IDLE
 
+    def check_pooled_transaction(self, path, workspace):
+        """Recheck the binding before a nested read reuses this transaction."""
+        from psycopg.pq import TransactionStatus
+        if self.session is None or self.pg is None or self.pg.info.transaction_status != TransactionStatus.INTRANS:
+            raise ValueError("Expected an active pooled PostgreSQL transaction")
+        target = (self.schema, workspace)
+        if (self.path != path or self.workspace != workspace or _receipt(path) != (target, False)
+                or self.session.key[:2] != (sha256(_dsn().encode()).digest(), target)):
+            raise ValueError("Workspace or credentials changed during PostgreSQL transaction")
+
     def begin_write(self):
         owns_transaction = not self.in_transaction
         try:
