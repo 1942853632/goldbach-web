@@ -420,6 +420,13 @@ class Cursor:
         self.cur.close()
 
 
+def _begin_write_statement(schema):
+    from psycopg import sql
+    # Send both commands in one simple query. Keep business reads in a later
+    # statement so their snapshot includes the previous writer's commit.
+    return sql.SQL("BEGIN; SELECT pg_advisory_xact_lock(hashtextextended({},0))").format(sql.Literal(schema))
+
+
 class Connection:
     def __init__(self, pg, path, target, implicit, pool=None, session=None):
         self.pg, self.path, self.implicit = pg, Path(path).resolve(), implicit
@@ -446,8 +453,7 @@ class Connection:
     def begin_write(self):
         owns_transaction = not self.in_transaction
         try:
-            self.pg.execute("BEGIN")
-            self.pg.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (self.schema,))
+            self.pg.execute(_begin_write_statement(self.schema), prepare=False)
         except BaseException:
             # A lock timeout aborts the transaction before the caller's rollback guard starts.
             # Preserve the original failure and leave any outer transaction to its owner.

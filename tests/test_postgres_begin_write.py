@@ -1,35 +1,44 @@
-"""Writer acquisition must not poison the reusable PostgreSQL connection."""
+"""PostgreSQL writer acquisition, transaction recovery and authorization order."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
 import os
+from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
+import time
 import unittest
-from unittest.mock import Mock, PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, call, patch
 import uuid
 
+from deploy.web import core_postgres
 from deploy.web.core_pool import SessionPool
 from deploy.web.core_postgres import Connection
 
 
+@patch.object(core_postgres, "_begin_write_statement")
 class BeginWriteTests(unittest.TestCase):
-    def test_cleanup_error_does_not_mask_the_lock_failure(self):
+    def test_cleanup_error_does_not_mask_the_lock_failure(self, statement):
         pg = Mock()
         error = RuntimeError("lock failed")
-        pg.execute.side_effect = [None, error, OSError("connection lost")]
+        pg.execute.side_effect = [error, OSError("connection lost")]
         conn = Connection(pg, "unused", ("test", "test"), False)
         with patch.object(Connection, "in_transaction", new_callable=PropertyMock, side_effect=[False, True]):
             with self.assertRaises(RuntimeError) as caught:
                 conn.begin_write()
         self.assertIs(caught.exception, error)
-        pg.execute.assert_called_with("ROLLBACK")
+        statement.assert_called_once_with("test")
+        self.assertEqual(pg.execute.call_args_list, [call(statement.return_value, prepare=False), call("ROLLBACK")])
 
-    def test_failed_begin_on_idle_session_does_not_issue_rollback(self):
+    def test_failed_begin_on_idle_session_does_not_issue_rollback(self, statement):
         pg = Mock()
         pg.execute.side_effect = OSError("BEGIN failed")
         conn = Connection(pg, "unused", ("test", "test"), False)
         with patch.object(Connection, "in_transaction", False):
             with self.assertRaises(OSError):
                 conn.begin_write()
-        pg.execute.assert_called_once_with("BEGIN")
+        statement.assert_called_once_with("test")
+        pg.execute.assert_called_once_with(statement.return_value, prepare=False)
 
 
 TEST_DSN = os.environ.get("GOLDBACH_TEST_POSTGRES")
@@ -46,6 +55,17 @@ class PostgresWriterTimeoutTests(unittest.TestCase):
     def open_pg():
         import psycopg
         return psycopg.connect(TEST_DSN, autocommit=True)
+
+    def test_repeated_writes_only_lock_their_own_schema(self):
+        other = ("core_" + uuid.uuid4().hex, "test")
+        probe = "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))"
+        with closing(Connection(self.open_pg(), "unused", other, False)) as conn:
+            conn.pg.execute("SET lock_timeout='100ms'")
+            for _ in range(8):  # Pass psycopg's default prepare threshold.
+                conn.execute("BEGIN IMMEDIATE")
+                self.assertFalse(self.blocker.pg.execute(probe, (other[0],)).fetchone()[0])
+                conn.commit()
+            self.assertTrue(self.blocker.pg.execute(probe, (other[0],)).fetchone()[0])
 
     def test_same_connection_can_read_write_and_return_to_pool(self):
         pool = SessionPool(1, 1, 60, 600)
@@ -99,3 +119,44 @@ class PostgresWriterTimeoutTests(unittest.TestCase):
             conn.execute("ROLLBACK TO SAVEPOINT caller")
             self.assertEqual(conn.execute("SELECT n FROM writer_test").fetchone()[0], 1)
             conn.rollback()
+
+
+@unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
+class PostgresAuthorizationTests(unittest.TestCase):
+    def test_waiting_authentication_sees_the_revocation_that_releases_the_lock(self):
+        from deploy.web.control_plane.store import PlatformStore, StoreError
+        if __package__:
+            from .test_postgres_core import PostgresFixture
+            from .test_sqlite_3db_lifecycle import bootstrap, raw_copy
+        else:
+            from test_postgres_core import PostgresFixture
+            from test_sqlite_3db_lifecycle import bootstrap, raw_copy
+
+        self.parent = Path(self.enterContext(TemporaryDirectory()))
+        self.work, creds = self.parent / "work", self.parent / "creds"
+        self.work.mkdir()
+        creds.mkdir()
+        raw_copy(self.work)
+        (self.work / "workspace.json").write_text(json.dumps(bootstrap(self.work)), encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(creds)))
+        PostgresFixture.configure_core(self, creds)
+        self.addCleanup(core_postgres.close_pools)
+        store = self.enterContext(closing(PlatformStore(self.parent / "vault", three_db_dir=self.work)))
+        token = store.issue_token("reader", ["submit"])
+        pid = store._conn.pg.info.backend_pid
+        waiting = "SELECT 1 FROM pg_locks WHERE pid=%s AND locktype='advisory' AND NOT granted"
+        with ThreadPoolExecutor(1) as worker:
+            with store.three_db_lifecycle._db(store.three_db_lifecycle.core_path, "revoke") as writer:
+                writer.execute("UPDATE api_tokens SET revoked_at=1 WHERE id=?", (token["token_id"],))
+                pending = worker.submit(store.authenticate_token, token["token"])
+                deadline = time.monotonic() + 5
+                while not writer.pg.execute(waiting, (pid,)).fetchone():
+                    self.assertFalse(pending.done())
+                    self.assertLess(time.monotonic(), deadline, "authentication never queued on the writer lock")
+                    time.sleep(0.01)
+            with self.assertRaises(StoreError) as caught:
+                pending.result(timeout=5)
+        self.assertEqual(caught.exception.code, "token_revoked")
+        self.assertFalse(store._conn.in_transaction)
+        row = store._conn.execute("SELECT last_used_at FROM api_tokens WHERE id=?", (token["token_id"],)).fetchone()
+        self.assertIsNone(row[0])
