@@ -195,6 +195,63 @@ class WorkerCountTests(GatewayTestCase):
 
 
 class ConcurrencyTests(GatewayTestCase):
+    def test_gateway_counts_queue_wait_once_per_started_connection(self):
+        recorder = Recorder(block=True)
+        server = self.start_server(recorder.serve, max_workers=1, max_queued=1)
+        self.addCleanup(recorder.release)
+        # No sleep or real timeout. Count only the wait up to worker start.
+        with patch.object(socket_server, "monotonic_ns", side_effect=[0, 1_000_000_000, 2_000_000_000, 3_250_000_000]):
+            self.connect(server)
+            server.handle_request()
+            self.assertEqual(recorder.wait_for(lambda r: r.started == 1)[2], 1)
+            self.connect(server)
+            server.handle_request()
+            current = server.gateway_stats()
+            self.assertEqual((current["busy"], current["pending"], current["started"]), (1, 1, 1))
+            recorder.release(0)
+            self.assertEqual(recorder.wait_for(lambda r: r.started == 2)[2], 2)
+            recorder.release()
+            self.assertTrue(wait_until(lambda: server.gateway_stats()["busy"] == 0))
+        result = server.gateway_stats()
+        self.assertEqual((result["over_1s"], result["wait_ms"], result["max_wait_ms"]), (1, 2250, 1250))
+        self.assertEqual((result["pending"], result["busy"], result["started"]), (0, 0, 2))
+        self.assertEqual((result["rejected"], result["cancelled"]), (0, 0))
+
+    def test_shutdown_releases_a_queued_socket_without_starting_its_handler(self):
+        recorder = Recorder(block=True)
+        server = self.start_server(recorder.serve, max_workers=1, max_queued=1)
+        self.addCleanup(recorder.release)
+        self.connect(server)
+        server.handle_request()
+        self.assertEqual(recorder.wait_for(lambda r: r.started == 1)[2], 1)
+        queued = self.connect(server)
+        server.handle_request()
+        self.assertEqual(server.gateway_stats()["pending"], 1)
+        server.server_close()
+        queued.settimeout(3)
+        self.assertEqual(queued.recv(1), b"")
+        stats = server.gateway_stats()
+        self.assertEqual((stats["cancelled"], stats["pending"], stats["busy"]), (1, 0, 1))
+        recorder.release()
+        self.assertTrue(wait_until(lambda: server.gateway_stats()["busy"] == 0))
+        self.assertEqual(server.gateway_stats()["started"], 1)
+
+    def test_failed_submission_frees_capacity_for_the_next_connection(self):
+        recorder = Recorder()
+        server = self.start_server(recorder.serve, max_workers=1, max_queued=0)
+        client = self.connect(server)
+        request, address = server.get_request()
+        with patch.object(server._pool, "submit", side_effect=RuntimeError("stopped")):
+            with self.assertRaises(RuntimeError):
+                server.process_request(request, address)
+        client.settimeout(3)
+        self.assertEqual(client.recv(1), b"")
+        self.assertEqual(server.gateway_stats()["pending"], 0)
+        self.connect(server)
+        server.handle_request()
+        self.assertEqual(recorder.wait_for(lambda r: r.finished == 1)[-1], 1)
+        self.assertEqual(server.gateway_stats()["rejected"], 0)
+
     def test_queued_request_uses_maintenance_handler_after_hold(self):
         active, maintenance = Recorder(block=True), Recorder()
         server = self.start_server(active.serve, max_workers=1, max_queued=1)
@@ -312,6 +369,9 @@ class ConcurrencyTests(GatewayTestCase):
         self.assertIn(b"HTTP/1.1 503 Service Unavailable", raw)
         self.assertIn(b"Retry-After: 2", raw)
         self.assertIn(b'{"error":"server_overloaded"}', raw)
+        stats = server.gateway_stats()
+        self.assertEqual((stats["workers"], stats["max_queued"]), (1, 1))
+        self.assertEqual((stats["busy"], stats["pending"], stats["rejected"]), (1, 1, 1))
 
         # Once c1 and c2 finish, slots recover and a new client is accepted cleanly.
         recorder.release()

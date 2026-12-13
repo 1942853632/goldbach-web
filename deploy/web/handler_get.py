@@ -589,6 +589,9 @@ class GetRoutesMixin:
             return self._get_workbench_online()
         if url.path == "/api/metrics":
             snapshot = app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())
+            gateway_stats = getattr(getattr(self, "server", None), "gateway_stats", None)
+            if gateway_stats is not None:
+                snapshot["gateway"] = gateway_stats()
             pool = core_postgres.pool_stats()
             if pool is not None:
                 snapshot["db"]["postgres_pool"] = pool

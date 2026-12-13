@@ -30,7 +30,8 @@ class PublicObservationTests(unittest.TestCase):
              "tiers": [{"tier": "grh", "jobs_queued": 2, "sensitive": 1}, {"tier": "sensitive"}]},
             {"started_at": 1, "requests": {"total": 2, "by_route_group": {"tasks": 2, "sensitive": 123}},
              "latency_ms": {"count": 2, "sum_ms": 8, "buckets": {"<=10": 2}},
-             "errors": {"client": 0, "server": 0}, "cache": {"sensitive": 5}},
+             "errors": {"client": 0, "server": 0}, "cache": {"sensitive": 5},
+             "gateway": {"started": 222, "rejected": 8, "busy": 4, "sensitive": 1}},
             {"site_revision": "a" * 40, "control_plane": {"jobs": {"queued": 8, "sensitive": 12}}},
         ]
         with patch.object(perf, "urlopen", side_effect=[BytesIO(json.dumps(p).encode()) for p in payloads]) as get:
@@ -39,6 +40,7 @@ class PublicObservationTests(unittest.TestCase):
         self.assertNotIn("sensitive", json.dumps(result))
         self.assertEqual(result["ci"]["tiers"], {"grh": {"jobs_queued": 2}})
         self.assertEqual(result["metrics"]["routes"], {"tasks": 2})
+        self.assertEqual(result["metrics"]["gateway"], {"started": 222, "rejected": 8})
         self.assertEqual(result["health"]["jobs"]["queued"], 8)
 
     def test_rate_limit_stops_collection_without_body_or_url(self):
@@ -104,9 +106,13 @@ class PublicObservationTests(unittest.TestCase):
         second = take(2)
         end = take(20)
         self.assertNotIn("web_windows", perf.report([start, first]))
+        first["metrics"]["gateway"] = {"started": 3, "rejected": 0, "busy": 3}
+        second["metrics"]["gateway"] = {"started": 5, "rejected": 1, "busy": 5}
         r = perf.report([start, first, second, end], include_windows=True)
         self.assertEqual(r["breaks"], {"gap": 1})
         one, two = r["web_windows"]
+        self.assertEqual(one["gateway"], {})
+        self.assertEqual(two["gateway"], {"started": 2, "rejected": 1})
         self.assertEqual(one["slow_by_route_group"]["tasks"]["handler_ms"], 1150)
         self.assertEqual(set(two["slow_by_route_group"]), {"ci_callback"})
         self.assertEqual(two["slow_by_route_group"]["ci_callback"]["handler_ms"], 61750)

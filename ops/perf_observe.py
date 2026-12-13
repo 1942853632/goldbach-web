@@ -41,6 +41,7 @@ CACHE = (
     "claim_counts_hits", "claim_counts_misses",
 )
 POOL = ("opened", "reused", "discarded", "timeouts", "wait_ms")
+GATEWAY_COUNTERS = ("started", "rejected", "cancelled", "wait_ms", "over_1s")
 SLOW_FIELDS = ("sum_ms", "over_10s", "over_60s", "timed", "headers_ms", "body_ms", "handler_ms")
 CI = (
     "jobs_24h_total", "jobs_24h_accepted", "jobs_24h_rejected", "jobs_24h_error",
@@ -93,6 +94,7 @@ def project(name, value):
             and type(row.get("buckets", {}).get(">1000")) is int
         },
         "cache": numbers(value.get("cache", {}), CACHE),
+        "gateway": numbers(value.get("gateway", {}), GATEWAY_COUNTERS),
         "pool": numbers(value.get("db", {}).get("postgres_pool", {}), POOL),
     }
 
@@ -184,6 +186,7 @@ def _span(start, end, seconds):
         "slow_by_route_group": _slow_groups(a, b),
         "buckets": buckets,
         "cache": _delta(a["cache"], b["cache"], CACHE),
+        "gateway": _delta(a.get("gateway", {}), b.get("gateway", {}), GATEWAY_COUNTERS),
         "pool": _delta(a["pool"], b["pool"], POOL),
     }
 

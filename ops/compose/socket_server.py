@@ -6,7 +6,8 @@ from pathlib import Path
 import socket
 import socketserver
 import sys
-from threading import BoundedSemaphore, Thread, local
+from threading import Lock, Thread, local
+from time import monotonic_ns
 from uuid import uuid4
 sys.path.insert(0, "/app/ops")
 from runtime import request_handler
@@ -39,8 +40,11 @@ class Gateway(socketserver.UnixStreamServer):
             raise ValueError("max_queued must be >= 0")
         self.route_active = None
         self.connection = local()
-        self._max_queued = queued
-        self._pending_slots = BoundedSemaphore(workers + queued)
+        self._workers, self._max_queued = workers, queued
+        self._gate = Lock()
+        self._pending = self._busy = self._started = 0
+        self._rejected = self._cancelled = 0
+        self._wait_ns = self._longest_ns = self._over_1s = 0
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="http-worker")
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
 
@@ -53,26 +57,65 @@ class Gateway(socketserver.UnixStreamServer):
         finally:
             self.shutdown_request(request)
 
+    def gateway_stats(self):
+        """Connection counters live for the slot's socket lifetime, across writer changes."""
+        with self._gate:
+            return {
+                "workers": self._workers, "max_queued": self._max_queued,
+                "pending": self._pending, "busy": self._busy, "started": self._started,
+                "rejected": self._rejected, "cancelled": self._cancelled,
+                "wait_ms": round(self._wait_ns / 1_000_000, 2),
+                "max_wait_ms": round(self._longest_ns / 1_000_000, 2), "over_1s": self._over_1s,
+            }
+
     def process_request(self, request, client_address):
-        if not self._pending_slots.acquire(blocking=False):
+        # Reserve capacity and update counters together. Keep filesystem and
+        # socket I/O and executor calls outside this lock.
+        with self._gate:
+            full = self._pending + self._busy >= self._workers + self._max_queued
+            if full:
+                self._rejected += 1
+            else:
+                self._pending += 1
+        if full:
             self._reject_overloaded(request)
             return
         try:
+            queued_at = monotonic_ns()
             arrived_active = self.route_active is not None and self.route_active()
-            self._pool.submit(self.process_request_thread, request, client_address, arrived_active)
+            future = self._pool.submit(self.process_request_thread, request, client_address, arrived_active, queued_at)
         except BaseException:
-            self._pending_slots.release()
+            with self._gate:
+                self._pending -= 1
             self.shutdown_request(request)
             raise
+        future.add_done_callback(lambda done: self._close_cancelled(done, request))
 
-    def process_request_thread(self, request, client_address, arrived_active):
-        self.connection.arrived_active = arrived_active
+    def _close_cancelled(self, future, request):
+        # shutdown(cancel_futures=True) skips the worker's finally block.
+        if future.cancelled():
+            with self._gate:
+                self._pending -= 1
+                self._cancelled += 1
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address, arrived_active, queued_at):
+        wait = monotonic_ns() - queued_at
+        with self._gate:
+            self._pending -= 1
+            self._busy += 1
+            self._started += 1
+            self._wait_ns += wait
+            self._longest_ns = max(self._longest_ns, wait)
+            self._over_1s += wait > 1_000_000_000
         try:
+            self.connection.arrived_active = arrived_active
             self.finish_request(request, client_address)
         except Exception:
             self.handle_error(request, client_address)
         finally:
-            self._pending_slots.release()
+            with self._gate:
+                self._busy -= 1
             self.shutdown_request(request)
 
     def server_close(self):

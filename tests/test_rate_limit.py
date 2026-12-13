@@ -404,6 +404,10 @@ class HttpSecurityIntegrationTests(unittest.TestCase):
         snap = json.loads(m_body)
         self.assertEqual(snap["rate_limit"]["mode"], "enforce")
         self.assertIn("limited_total", snap["rate_limit"])
+        self.assertNotIn("gateway", snap)
+        self.httpd.gateway_stats = lambda: {"started": 120, "rejected": 2}
+        _, _, body = self.request("GET", "/api/metrics")
+        self.assertEqual(json.loads(body)["gateway"], {"started": 120, "rejected": 2})
 
     def test_slow_track_separates_header_body_and_handler_time(self):
         # Patch only the handler and metric clocks. Socket, rate-limit and
