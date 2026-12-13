@@ -177,39 +177,48 @@ def _progress(db) -> dict[str, Any]:
     }
 
 
-def _dashboard_activity(db, public_only: bool) -> dict[str, Any]:
-    # Share a single visibility scan across counts and recent IDs. Applying
-    # LIMIT before checking visibility would miss older public submissions.
-    # Admins can read the table directly without materializing its history.
-    visible, source, job_scope = "", "submissions", ""
-    if public_only:
-        visible = f"""visible AS MATERIALIZED (
+def _activity_rows(db, public_only: bool, start: int, step: int, now: int, *, dashboard: bool):
+    # The dashboard shares one visibility scan across counts, recent IDs and
+    # trend buckets. A standalone trend can filter by time before checking scope.
+    source = "submissions"
+    visible_cte = job_scope = trend_scope = ""
+    if public_only and dashboard:
+        visible_cte = f"""visible AS MATERIALIZED (
             SELECT id, state, created_at FROM submissions WHERE {_PUBLIC_SUBMISSIONS_SCAN}
         ),"""
         source = "visible"
         job_scope = "AND " + _public_jobs_scan("SELECT id FROM visible")
-    rows = db.execute(f"""
-        WITH {visible} active AS (
+    elif public_only:
+        trend_scope = "AND " + _PUBLIC_SUBMISSIONS_SCAN
+    window = (start, step, start, now)
+    trend = f"""
+        SELECT (created_at - ?) / ? AS bucket, COUNT(*) AS total,
+               COUNT(*) FILTER (WHERE state='accepted') AS accepted
+        FROM {source} WHERE created_at BETWEEN ? AND ? {trend_scope} GROUP BY 1
+    """
+    if not dashboard:
+        return db.execute(trend, window).fetchall()
+
+    # Each section contributes its own rows, avoiding a product of recent
+    # items and buckets. The queue counts survive even if both are empty.
+    return db.execute(f"""
+        WITH {visible_cte} active AS (
             SELECT COUNT(*) FILTER (WHERE state='queued') AS queued,
                    COUNT(*) FILTER (WHERE state='running') AS running,
                    (SELECT COUNT(*) FROM {source} WHERE state='running') AS verifying
             FROM jobs WHERE state IN ('queued','running') {job_scope}
-        )
-        SELECT active.queued, active.running, active.verifying,
-               item.id, item.task_id, item.handle, item.state, item.created_at
-        FROM active LEFT JOIN (
-            SELECT id FROM {source} ORDER BY created_at DESC, id DESC LIMIT 5
-        ) page ON TRUE
-        LEFT JOIN submissions item ON item.id=page.id
-        ORDER BY item.created_at DESC, item.id DESC
-    """).fetchall()
-    counts = rows[0]  # The aggregate survives even when there are no submissions.
-    fields = ("id", "task_id", "handle", "state", "created_at")
-    return {
-        "jobs": {"queued": counts["queued"], "running": counts["running"]},
-        "submissions": {"running": counts["verifying"]},
-        "recent": [{k: row[k] for k in fields} for row in rows if row["id"] is not None],
-    }
+        ), recent AS (
+            SELECT item.id, item.task_id, item.handle, item.state, item.created_at
+            FROM (
+                SELECT id FROM {source} ORDER BY created_at DESC, id DESC LIMIT 5
+            ) page JOIN submissions item ON item.id=page.id
+        ), trend AS ({trend}), sections(kind) AS (VALUES ('recent'), ('trend'))
+        SELECT active.*, recent.*, trend.*
+        FROM active CROSS JOIN sections
+        LEFT JOIN recent ON sections.kind='recent'
+        LEFT JOIN trend ON sections.kind='trend'
+        ORDER BY recent.created_at DESC, recent.id DESC
+    """, window).fetchall()
 
 
 def overview(store: PlatformStore, actor: dict[str, Any], period: str, *, view: str = "") -> dict[str, Any]:
@@ -225,20 +234,23 @@ def overview(store: PlatformStore, actor: dict[str, Any], period: str, *, view: 
         result.update(_progress(db))
         if view == "progress":
             return {**result, "generated_at": int(time.time())}
-        if view == "dashboard":
-            result.update(_dashboard_activity(db, public_only))
         # Hourly or calendar-day buckets, including the current one, in Asia/Shanghai.
         count, step = _RANGES[period]
-        visibility = f"AND {_PUBLIC_SUBMISSIONS_SCAN}" if public_only else ""
         now = int(time.time())
         start = now - (now + 8 * 3600) % step - (count - 1) * step
-        rows = db.execute(f"""
-            SELECT (created_at - ?) / ?, COUNT(*), SUM(CASE WHEN state='accepted' THEN 1 ELSE 0 END)
-            FROM submissions WHERE created_at BETWEEN ? AND ? {visibility} GROUP BY 1
-        """, (start, step, start, now)).fetchall()
+        rows = _activity_rows(db, public_only, start, step, now, dashboard=view == "dashboard")
+    if view == "dashboard":
+        counts = rows[0]
+        fields = ("id", "task_id", "handle", "state", "created_at")
+        result.update(
+            jobs={"queued": counts["queued"], "running": counts["running"]},
+            submissions={"running": counts["verifying"]},
+            recent=[{k: row[k] for k in fields} for row in rows if row["id"] is not None],
+        )
     trend = [{"ts": start + i * step, "total": 0, "accepted": 0} for i in range(count)]
-    for index, total, accepted in rows:
-        trend[index].update(total=total, accepted=accepted)
+    for row in rows:
+        if row["bucket"] is not None:
+            trend[row["bucket"]].update(total=row["total"], accepted=row["accepted"])
     return {**result, "generated_at": now, "range": period, "trend": trend}
 
 
