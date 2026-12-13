@@ -4317,7 +4317,10 @@ class PlatformStore:
         post_commit_writes: list[tuple[Path, bytes]] = []
         rebuild_index = False
 
-        with self._tx():
+        # Duplicates and unknown jobs are read-only. A fresh receipt still
+        # counts as a write, even when the job is already terminal.
+        recorded = False
+        with self._tx(changed=lambda: recorded):
             dup = self._conn.execute("SELECT 1 FROM ci_v4_events WHERE event_id = ?", (event_id,)).fetchone()
             if dup:
                 return {"ok": True, "duplicate": True, "job_id": parent_job_id, "event_type": event_type}
@@ -4330,6 +4333,7 @@ class PlatformStore:
                 "INSERT INTO ci_v4_events(event_id, job_id, event_type, received_at) VALUES(?,?,?,?)",
                 (event_id, raw_job_id, event_type, now),
             )
+            recorded = True
 
             # Terminal state monotonicity: never regress completed/failed/cancelled jobs,
             # EXCEPT when an operator re-queues a job previously cancelled by the legacy
@@ -4515,7 +4519,8 @@ class PlatformStore:
             raise StoreError("invalid_webhook", "missing or invalid archive webhook fields")
 
         now = int(time.time())
-        with self._tx():
+        recorded = False
+        with self._tx(changed=lambda: recorded):
             dup = self._conn.execute("SELECT 1 FROM ci_v4_events WHERE event_id = ?", (event_id,)).fetchone()
             if dup:
                 return {"ok": True, "duplicate": True, "module": module, "entries": []}
@@ -4523,6 +4528,7 @@ class PlatformStore:
                 "INSERT INTO ci_v4_events(event_id, job_id, event_type, received_at) VALUES(?,?,?,?)",
                 (event_id, job_id, f"archive:{archive_status}", now),
             )
+            recorded = True
 
             if self.three_db_lifecycle is not None:
                 if archive_status == "conflict":

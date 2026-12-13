@@ -50,6 +50,52 @@ class StatementReplayTests(unittest.TestCase):
     def parent(self):
         return dict(self.store._conn.execute("SELECT * FROM jobs WHERE id='batch'").fetchone())
 
+    def test_read_only_callbacks_preserve_counts_without_extending_expiry(self):
+        self.enterContext(patch.object(ci, "get_ci_v4_token", return_value=""))
+        clock = self.enterContext(patch("time.monotonic", return_value=100.0))
+        archive = dict(job_id="batch", event_id="archive", module="Demo", archive_status="conflict")
+        self.store.apply_ci_v4_archived(archive)
+        self.event("start", 0, "running")
+        self.store.pending_v3_only_counts("goldbach")
+        pending = self.store._pending_counts_cache
+        epoch = self.store._write_epoch
+        with patch.object(self.store, "_overview_snapshot", wraps=self.store._overview_snapshot) as snapshots:
+            self.store.overview()
+            self.store.overview(public_only=True)
+            clock.return_value += 1
+            self.assertTrue(self.event("start", 0, "running")["duplicate"])
+            self.assertTrue(self.store.apply_ci_v4_archived(archive)["duplicate"])
+            missing = dict(job_id="missing", event_id="late", event_type="running")
+            self.assertEqual(self.store.apply_ci_v4_event(missing)["reason"], "unknown_job")
+            self.assertEqual(self.store._write_epoch, epoch)
+            self.store.overview()
+            self.store.overview(public_only=True)
+            self.assertEqual(snapshots.call_count, 2)
+            clock.return_value += 1
+            self.store.overview()
+            self.assertEqual(snapshots.call_count, 3)
+        self.assertIs(self.store._pending_counts_cache, pending)
+        clock.return_value += 3
+        self.store.pending_v3_only_counts("goldbach")
+        self.assertIsNot(self.store._pending_counts_cache, pending)
+        audits = self.store._conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='proof.archive_conflict'")
+        self.assertEqual(audits.fetchone()[0], 1)
+
+    def test_rollback_allows_retry_and_fresh_terminal_receipts_still_invalidate(self):
+        epoch = self.store._write_epoch
+        with self.assertRaises(ValueError):
+            self.event("retry", 0, "completed", metrics={"total_ms": "invalid"})
+        self.assertEqual(self.store._write_epoch, epoch)
+        self.assertTrue(self.event("retry", 0, "completed", verdict="accepted")["partial"])
+        self.assertEqual(self.store._write_epoch, epoch + 1)
+        self.event("cancel", 1, "cancelled")
+        self.store.pending_v3_only_counts("goldbach")
+        self.assertTrue(self.event("stale", 2, "running")["ignored"])
+        self.assertIsNone(self.store._pending_counts_cache)
+        self.assertEqual(self.store._write_epoch, epoch + 3)
+        self.assertTrue(self.event("stale", 2, "running")["duplicate"])
+        self.assertEqual(self.store._write_epoch, epoch + 3)
+
     def test_progress_before_stop_can_resume_but_a_fully_submitted_batch_cannot(self):
         def interrupt(*_):
             self.event("running", 0, "running")
