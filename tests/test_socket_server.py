@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import os
 import socket
 import socketserver
@@ -173,6 +174,21 @@ class GatewayTestCase(unittest.TestCase):
             client.connect(self.socket_path)
         self.addCleanup(client.close)
         return client
+
+
+class GatewayErrorTests(unittest.TestCase):
+    def test_gateway_handle_error_suppresses_disconnect_tracebacks(self):
+        gateway = socket_server.Gateway.__new__(socket_server.Gateway)
+        for exc_cls in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, RuntimeError):
+            with self.subTest(exc_cls=exc_cls), patch("sys.stderr", new_callable=io.StringIO) as buf:
+                try:
+                    raise exc_cls("test failure")
+                except exc_cls:
+                    gateway.handle_error(None, ("127.0.0.1", 12345))
+                if exc_cls is RuntimeError:
+                    self.assertIn("RuntimeError: test failure", buf.getvalue())
+                else:
+                    self.assertEqual(buf.getvalue(), "")
 
 
 class WorkerCountTests(GatewayTestCase):
