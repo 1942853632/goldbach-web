@@ -7,7 +7,7 @@ only occur after the database transaction commits.
 
 from __future__ import annotations
 
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import graphlib
 import json
 import os
@@ -444,7 +444,8 @@ class PlatformStore:
         self.stage_desk_upsert = None
         self._vault_lock = threading.Lock()
         self._verified_index_cache: tuple[_FileVersion, bytes, str] | None = None
-        self._pending_counts_cache: tuple[float, dict[str, dict[str, int]]] | None = None
+        self._pending_counts_lock = threading.Lock()
+        self._pending_counts_cache: tuple[float, int, dict[str, dict[str, int]]] | None = None
         self._overview_cache: dict[str, tuple[float, tuple, dict[str, Any]]] = {}
         self._write_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
@@ -3152,27 +3153,42 @@ class PlatformStore:
     def pending_v3_only_counts(self, desk: str) -> dict[str, int]:
         """Count direct submissions once across desks, excluding Desk-linked receipts."""
         in_tx = getattr(self, "_tx_thread", None) == threading.get_ident()
-        cached = self._pending_counts_cache
-        if not in_tx and cached is not None and cached[0] > time.monotonic():
-            return dict(cached[1].get(desk, {}))
-        with self._lock:
+
+        def lookup():
             cached = self._pending_counts_cache
-            if in_tx or cached is None or cached[0] <= time.monotonic():
-                counts: dict[str, dict[str, int]] = {}
-                for slug, task_id, count in self._conn.execute("""
+            if (not in_tx and cached is not None and cached[0] > time.monotonic()
+                    and cached[1] == getattr(self, "_write_epoch", 0)):
+                return dict(cached[2].get(desk, {}))
+            return None
+
+        if (result := lookup()) is not None:
+            return result
+        # PostgreSQL cold reads share one checkout, independent of the platform
+        # writer. Transactions, SQLite and CallbackReader keep their own connection.
+        separate = not in_tx and getattr(self, "three_db_lifecycle", None) is not None and hasattr(self._conn, "pg")
+        with self._pending_counts_lock if separate else self._lock:
+            if (result := lookup()) is not None:
+                return result
+            epoch = getattr(self, "_write_epoch", 0)
+            counts: dict[str, dict[str, int]] = {}
+            with self._read_core() if separate else nullcontext(self._conn) as db:
+                # OFFSET 0 keeps PostgreSQL on a per-submission lookup through
+                # idx_jobs_target. A hash anti-join can decode every historical payload.
+                for slug, task_id, count in db.execute("""
                     SELECT s.desk, s.task_id, COUNT(*)
                     FROM submissions s
                     WHERE s.state IN ('queued','running') AND NOT EXISTS (
                         SELECT 1 FROM jobs j WHERE j.target_id=s.id AND j.kind='verify'
                           AND COALESCE(json_extract(j.payload_json, '$.desk_submission_id'), '') != ''
+                        LIMIT 1 OFFSET 0
                     )
                     GROUP BY s.desk, s.task_id
                 """):
                     counts.setdefault(slug, {})[task_id] = count
-                cached = (time.monotonic() + 5.0, counts)
-                if not in_tx:
-                    self._pending_counts_cache = cached
-        return dict(cached[1].get(desk, {}))
+            # Check again on lookup in case a commit races this assignment.
+            if not in_tx and epoch == getattr(self, "_write_epoch", 0):
+                self._pending_counts_cache = (time.monotonic() + 5.0, epoch, counts)
+            return dict(counts.get(desk, {}))
 
     def get_submission(self, submission_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
