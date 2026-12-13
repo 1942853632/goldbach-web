@@ -381,6 +381,21 @@ def has_super_admin_scope(scopes: Any) -> bool:
     return "super_admin" in set(scopes or ())
 
 
+def has_active_super_admin_token(db, now: int, *, exclude_ids: set[str] | None = None) -> bool:
+    # Filter candidates in SQL, then check exact scope names including legacy whitespace.
+    rows = db.execute("""
+        SELECT id, scopes FROM api_tokens
+        WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)
+          AND instr(scopes, 'super_admin') > 0
+    """, (now,))
+    for row in rows:
+        if exclude_ids and row["id"] in exclude_ids:
+            continue
+        if any(scope.strip() == "super_admin" for scope in str(row["scopes"]).split(",")):
+            return True
+    return False
+
+
 def has_priority_queue_scope(scopes: Any) -> bool:
     return bool(set(scopes or ()) & {"priority_queue", "super_admin"})
 
@@ -816,15 +831,6 @@ class PlatformStore:
             "expires_at": expires_at,
         }
 
-    def _count_other_active_super_admins_locked(self, exclude_token_id: str, now: int) -> int:
-        rows = self._conn.execute(
-            "SELECT id, scopes FROM api_tokens WHERE id != ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)",
-            (exclude_token_id, now),
-        ).fetchall()
-        return sum(
-            1 for r in rows if "super_admin" in {s.strip() for s in str(r["scopes"] or "").split(",")}
-        )
-
     def update_token_scopes(
         self,
         token_id: str,
@@ -858,7 +864,7 @@ class PlatformStore:
                 is_active
                 and "super_admin" in old_scopes
                 and "super_admin" not in norm_scopes
-                and self._count_other_active_super_admins_locked(token_id, now) == 0
+                and not has_active_super_admin_token(self._conn, now, exclude_ids={token_id})
             ):
                 raise StoreError(
                     "last_super_admin",
@@ -877,11 +883,7 @@ class PlatformStore:
     def has_active_super_admin(self) -> bool:
         now = int(time.time())
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT scopes FROM api_tokens WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)",
-                (now,),
-            ).fetchall()
-            return any("super_admin" in {s.strip() for s in str(r["scopes"] or "").split(",")} for r in rows)
+            return has_active_super_admin_token(self._conn, now)
 
     def revoke_token(self, token_id: str, *, revoked_by: str = "admin") -> bool:
         now = int(time.time())
@@ -897,7 +899,7 @@ class PlatformStore:
             if (
                 is_active
                 and "super_admin" in cur_scopes
-                and self._count_other_active_super_admins_locked(token_id, now) == 0
+                and not has_active_super_admin_token(self._conn, now, exclude_ids={token_id})
             ):
                 raise StoreError(
                     "last_super_admin",

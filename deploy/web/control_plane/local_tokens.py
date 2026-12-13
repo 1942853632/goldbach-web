@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from . import policy
-from .store import StoreError, VALID_TOKEN_SCOPES
+from .store import StoreError, VALID_TOKEN_SCOPES, has_active_super_admin_token
 
 ENVIRONMENTS = ("production", "staging", "local")
 
@@ -141,20 +141,6 @@ class TokenOps:
         created = self._conn.execute("SELECT * FROM actors WHERE id = ?", (cur.lastrowid,)).fetchone()
         return dict(created)
 
-    def _count_other_active_super_admins_locked(self, exclude_ids: set[str], now: int) -> int:
-        rows = self._conn.execute(
-            "SELECT id, scopes FROM api_tokens WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)",
-            (now,),
-        ).fetchall()
-        count = 0
-        for r in rows:
-            if r["id"] in exclude_ids:
-                continue
-            scopes = {s.strip() for s in str(r["scopes"] or "").split(",") if s.strip()}
-            if "super_admin" in scopes:
-                count += 1
-        return count
-
     def issue_token(
         self,
         handle: str,
@@ -260,7 +246,7 @@ class TokenOps:
                 not force
                 and is_active
                 and "super_admin" in cur_scopes
-                and self._count_other_active_super_admins_locked({token_id}, now) == 0
+                and not has_active_super_admin_token(self._conn, now, exclude_ids={token_id})
             ):
                 raise StoreError(
                     "last_super_admin",
@@ -301,7 +287,9 @@ class TokenOps:
                 and "super_admin" in {s.strip() for s in str(r["scopes"] or "").split(",") if s.strip()}
                 for r in rows
             )
-            if not force and removes_active_super and self._count_other_active_super_admins_locked(target_ids, now) == 0:
+            if not force and removes_active_super and not has_active_super_admin_token(
+                self._conn, now, exclude_ids=target_ids
+            ):
                 raise StoreError(
                     "last_super_admin",
                     "cannot revoke all tokens for the last active super_admin (pass --force to override)",
@@ -357,7 +345,7 @@ class TokenOps:
                 and is_active
                 and "super_admin" in old_scopes
                 and "super_admin" not in norm_scopes
-                and self._count_other_active_super_admins_locked({token_id}, now) == 0
+                and not has_active_super_admin_token(self._conn, now, exclude_ids={token_id})
             ):
                 raise StoreError(
                     "last_super_admin",
