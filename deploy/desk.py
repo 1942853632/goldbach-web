@@ -188,6 +188,7 @@ class Desk(
                     self.refutation_targets[gap_id] = targets[0]
         self.secret = secret
         self.external_resolved_fn = None
+        self.prefetch_resolved_fn = None
         self.external_refuted_fn = None
         self.external_pending_fn = None
         self.global_graph_fn = None
@@ -206,8 +207,11 @@ class Desk(
         _schema.init_desk_db(self, openings)
 
     def prefetch_external_state(self):
-        """Read cross-desk snapshots outside write transactions to avoid holding BEGIN IMMEDIATE."""
-        ext_resolved = self.external_resolved_fn() if self.external_resolved_fn is not None else set()
+        """Coalesce cross-desk reads before taking a database connection or writer lock."""
+        return self._external_state(self.prefetch_resolved_fn or self.external_resolved_fn)
+
+    def _external_state(self, resolved_fn):
+        ext_resolved = resolved_fn() if resolved_fn is not None else set()
         ext_refuted = self.external_refuted_fn() if self.external_refuted_fn is not None else set()
         return ext_resolved, ext_refuted, self.global_graph()
 

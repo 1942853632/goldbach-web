@@ -9,7 +9,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from threading import BoundedSemaphore, Lock, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 import time
 
 try:
@@ -91,6 +91,7 @@ class BoardCache:
         self.rankings_refreshing = set()
         self.resolved_cache = {}
         self.refuted_cache = {}
+        self.resolution_reads = {}
         self.global_graph = None
         self.graph_lock = Lock()
         self.snapshot_hits = 0
@@ -356,12 +357,36 @@ def desk_refuted_fast(cache, target_desk):
     return refuted
 
 
-def external_resolved_for(cache, desks, current_desk):
+def _prefetch_resolved(cache, target_desk):
+    """Only callers that have not opened a local transaction may wait for a peer."""
+    while True:
+        with cache.refresh_lock:
+            cached = cache.resolved_cache.get(target_desk)
+            if cached and cached[0] > time.monotonic():
+                return cached[1]
+            key = (target_desk, cache.gen.get(target_desk, 0))
+            pending = cache.resolution_reads.get(key)
+            if pending is None:
+                pending = cache.resolution_reads[key] = Event()
+                break
+        # Recheck the cache after a failure, invalidation or expiry during the wait.
+        pending.wait()
+    try:
+        return desk_resolved_fast(cache, target_desk)
+    finally:
+        with cache.refresh_lock:
+            del cache.resolution_reads[key]
+        pending.set()
+
+
+def external_resolved_for(cache, desks, current_desk, *, prefetch=False):
+    resolve = _prefetch_resolved if prefetch else desk_resolved_fast
+
     def _fetch():
         acc = set()
         for other in desks.values():
             if other is not current_desk:
-                acc |= desk_resolved_fast(cache, other)
+                acc |= resolve(cache, other)
         return acc
     return _fetch
 

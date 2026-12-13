@@ -323,6 +323,7 @@ def _publish_desks(desks, problems, routes):
     cache = _board.BoardCache()
     for slug, desk in desks.items():
         desk.external_resolved_fn = _board.external_resolved_for(cache, desks, desk)
+        desk.prefetch_resolved_fn = _board.external_resolved_for(cache, desks, desk, prefetch=True)
         desk.external_refuted_fn = _board.external_refuted_for(cache, desks, desk)
         desk.external_pending_fn = lambda s=slug: CONTROL_PLANE.store.pending_v3_only_counts(s)
         desk.global_graph_fn = lambda: _board.global_graph_snapshot(cache, desks)

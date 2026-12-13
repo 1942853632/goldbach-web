@@ -153,7 +153,8 @@ class ClaimMixin:
         if protected or selected not in self.gaps or selected in resolved:
             return resolved, False
         if external_state is None:
-            external_state = self.prefetch_external_state()
+            # This fallback already holds a transaction and cannot join another reader.
+            external_state = self._external_state(self.external_resolved_fn)
         ext_resolved, ext_refuted, (gaps, dependents) = external_state
         retired = reductions.is_static_task_superseded(
             selected, self.gaps,
