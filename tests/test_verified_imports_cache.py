@@ -94,6 +94,20 @@ class VerifiedImportsTests(unittest.TestCase):
             self.assertEqual(store.get_verified_imports_bytes(), new)
             self.assertEqual(store.verified_imports_sha256(), hashlib.sha256(new).hexdigest())
 
+    def test_rebuilt_bytes_and_digest_are_independent_of_database_order(self):
+        mapping = {"LS.Z": "a" * 64, "LS.a": "b" * 64, "LS.Ω": "c" * 64, "LS.A": "d" * 64}
+        expected = (json.dumps(mapping, indent=2, sort_keys=True) + "\n").encode()
+        with TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as store:
+            with store._tx():
+                store._conn.executemany("""INSERT INTO verified_proofs(module,desk,task_id,submission_id,
+                    entry_file,entry_sha256,files_json,verified_at) VALUES(?,'goldbach','g','s','a.lean',?,'[]',1)""",
+                    mapping.items())
+            for order in ("ON", "OFF"):
+                store._conn.execute("PRAGMA reverse_unordered_selects=" + order)
+                store._rebuild_verified_index()
+                self.assertEqual(store.get_verified_imports_bytes(), expected)
+                self.assertEqual(store.verified_imports_sha256(), hashlib.sha256(expected).hexdigest())
+
     def test_missing_index_in_rolled_back_writer_never_publishes(self):
         with TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as store:
             store.verified_index_path.unlink()

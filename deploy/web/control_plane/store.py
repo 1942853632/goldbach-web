@@ -4065,10 +4065,9 @@ class PlatformStore:
         return self._cached_counts("proofs", count)["verified_imports_count"]
 
     def _verified_imports_map_from_db_locked(self) -> dict[str, str]:
-        rows = self._conn.execute(
-            "SELECT module, entry_sha256 FROM verified_proofs ORDER BY module ASC"
-        ).fetchall()
-        return {r["module"]: r["entry_sha256"] for r in rows}
+        # The canonical encoder sorts the unique module keys. Consume the
+        # cursor directly so the vault never needs a second list of all rows.
+        return dict(self._conn.execute("SELECT module, entry_sha256 FROM verified_proofs"))
 
     def _verified_modules(self, names: set[str], *, archived_only: bool = True) -> set[str]:
         """Resolve only referenced modules. CI v4 permits archived overlays only."""
