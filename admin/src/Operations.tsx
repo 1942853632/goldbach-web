@@ -11,6 +11,10 @@ type SlowTiming = {
   headers_ms: number; body_ms: number; handler_ms: number
 }
 type Latency = {count: number; sum_ms: number; avg_ms: number; buckets: Counts; slow?: SlowTiming}
+type Active = {
+  count:number; oldest_ms:number; over_1s:number; over_10s:number; over_60s:number
+  headers:number; body:number; handler:number; response:number
+}
 export type Health = {
   status: string; environment?: string; active_slot?: string; site_revision?: string
   catalogue_revision?: string; proof_base_revision?: string; mode?: string; core_database?: string
@@ -24,6 +28,7 @@ type Metrics = {
   db: {sqlite_errors: number; postgres_pool?: Counts}
   cache?: Counts
   gateway?: Counts
+  inflight?: Record<string, Active>
   analytics_v2?: {enabled: boolean; queued_now: number; committed: number; overflow: number; sink_dropped: number}
   rate_limit?: {mode: string; auth_failures: number; limited_total: number}
 }
@@ -51,7 +56,7 @@ const labels:Record<string,string> = {
 const routeLabels:Record<string,string> = {
   overview:'研究概览', tasks:'任务列表与搜索', task_detail:'任务详情', desk_write:'研究桌操作',
   console:'管理控制台', control_plane:'控制平面', ci_callback:'CI 回调', html:'网页', static:'静态文件',
-  platform:'站点服务', graph:'依赖图', verdict:'裁决', ops:'运维', internal:'内部请求', other:'其他',
+  platform:'站点服务', graph:'依赖图', verdict:'裁决', ops:'运维', internal:'内部请求', other:'其他', unparsed:'解析中',
 }
 const stages = [['headers_ms','请求头'], ['body_ms','正文读取'], ['handler_ms','应用处理']] as const
 function meanTime(ms:number, n:number) {
@@ -81,24 +86,47 @@ function SlowRoutes({rows}: {rows:[string, Latency][]}) {
         </tr>
       })}</tbody>
     </table></div>
-    <p className="op-stage-note muted">各阶段为分段样本的平均值。请求头包括等待请求行的时间，应用处理截至发送响应头前，含排队与数据库等待。</p>
+    <p className="op-stage-note muted">各阶段为分段样本的平均值。请求头包括等待请求行的时间，应用处理含锁和数据库等待。网关排队与响应传输另计。</p>
   </>
 }
-function RouteTimes({groups,errors}: {groups: Record<string, Latency>; errors?: Record<string, Counts>}) {
-  const [showSlow,setShowSlow] = useState(false)
-  const rows = Object.entries(groups).filter(([key,v])=>v.count || errors?.[key]?.['4xx'] || errors?.[key]?.['5xx'])
+function ActiveRoutes({rows,at}: {rows:[string,Active][]; at:number}) {
+  return <>
+    {rows.length ? <div className="table-wrap"><table className="op-stages" aria-label="处理中的请求">
+      <thead><tr><th>请求类型</th><th>最长持续</th><th>总数</th><th>超过 1 秒</th><th>超过 10 秒</th>
+        <th>超过 60 秒</th><th>读取请求头</th><th>读取正文</th><th>应用处理</th><th>返回响应</th></tr></thead>
+      <tbody>{rows.map(([group,r])=><tr key={group}>
+        <td>{routeLabels[group] || group}</td>
+        <td><Badge tone={r.over_60s ? 'red' : r.over_10s ? 'amber' : 'blue'}>{meanTime(r.oldest_ms,1)}</Badge></td>
+        <td><b>{num(r.count)}</b></td><td>{num(r.over_1s)}</td><td>{num(r.over_10s)}</td><td>{num(r.over_60s)}</td>
+        <td>{num(r.headers)}</td><td>{num(r.body)}</td><td>{num(r.handler)}</td><td>{num(r.response)}</td>
+      </tr>)}</tbody>
+    </table></div> : <div className="padded muted">采样时没有正在处理的请求。</div>}
+    <p className="op-stage-note muted">采样于 {time(at)}，按北京时间显示。持续时间从读取请求行开始，包含返回响应的时间。刷新数据可查看最新状态。</p>
+  </>
+}
+function RouteTimes({metrics:m}: {metrics:Metrics}) {
+  const [view,setView] = useState<'all'|'slow'|'active'>('all')
+  const errors = m.requests.errors_by_route_group
+  const rows = Object.entries(m.latency_ms.by_route_group || {}).filter(([key,v])=>v.count || errors?.[key]?.['4xx'] || errors?.[key]?.['5xx'])
     .sort(([,a],[,b])=>b.sum_ms-a.sum_ms)
-  if (!rows.length) return null
+  const active = Object.entries(m.inflight || {}).sort(([,a],[,b])=>b.oldest_ms-a.oldest_ms)
+  const activeCount = active.reduce((sum,[,v])=>sum+v.count,0)
+  if (!rows.length && !activeCount) return null
   const slowCount = rows.reduce((sum,[,v])=>sum+(v.slow ? v.buckets['>1000'] || 0 : 0),0)
+  const showActive = !!m.inflight && (view==='active' || !rows.length)
+  const showSlow = view==='slow' && slowCount>0
   return <section className="panel">
     <div className="panel-head">
-      <div className="op-tags"><h2>各类请求耗时</h2><small className="muted">进程启动以来，按累计耗时排序</small></div>
-      {slowCount>0 && <div className="segmented" role="group" aria-label="耗时范围">
-        <button aria-pressed={!showSlow} onClick={()=>setShowSlow(false)}>全部请求</button>
-        <button aria-pressed={showSlow} onClick={()=>setShowSlow(true)}>慢请求 · {num(slowCount)}</button>
+      <div className="op-tags"><h2>各类请求耗时</h2><small className="muted">{showActive
+        ? '本次采样，按最长持续时间排序' : '进程启动以来，按累计耗时排序'}</small></div>
+      {!!rows.length && (slowCount>0 || m.inflight) && <div className="segmented" role="group" aria-label="耗时范围">
+        <button aria-pressed={!showSlow && !showActive} onClick={()=>setView('all')}>全部请求</button>
+        {slowCount>0 && <button aria-pressed={showSlow} onClick={()=>setView('slow')}>慢请求 · {num(slowCount)}</button>}
+        {m.inflight && <button aria-pressed={showActive} onClick={()=>setView('active')}>处理中 · {num(activeCount)}</button>}
       </div>}
     </div>
-    {showSlow && slowCount>0 ? <SlowRoutes rows={rows}/> : <div className="table-wrap"><table aria-label="各类请求耗时">
+    {showActive ? <ActiveRoutes rows={active} at={m.started_at+m.uptime_seconds}/> :
+      showSlow ? <SlowRoutes rows={rows}/> : <div className="table-wrap"><table aria-label="各类请求耗时">
       <thead><tr><th>请求类型</th><th>采样数</th><th>平均耗时</th><th>超过 200 ms</th><th>超过 1 秒</th><th>累计耗时</th>
         {errors && <><th>4xx</th><th>其中 429</th><th>5xx</th></>}
       </tr></thead>
@@ -210,7 +238,7 @@ export function Runtime({health}: {health: ReturnType<typeof useQuery<Health>>})
       {m && <><Bars title="HTTP 响应状态" data={m.requests.by_class} total={m.requests.total}/>
         <Bars title="响应时间分布" data={m.latency_ms.buckets} total={m.latency_ms.count}/></>}
     </div>
-    {m?.latency_ms.by_route_group && <RouteTimes groups={m.latency_ms.by_route_group} errors={m.requests.errors_by_route_group}/>}
+    {m && <RouteTimes metrics={m}/>}
     {m?.gateway && <GatewayStats gateway={m.gateway}/>}
     {cache && <SnapshotTimes cache={cache}/>}
     {m && <section className="panel padded"><Details title="完整进程指标" value={m}/></section>}

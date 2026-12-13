@@ -151,6 +151,14 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       await callback.getByText('500 ms',{exact:true}).waitFor()
       await slow.getByRole('columnheader',{name:'超过 60 秒'}).waitFor()
       await snap('runtime-slow',true)
+      await button(/^处理中 · /).click()
+      const active = page.getByRole('table',{name:'处理中的请求'})
+      await active.getByRole('columnheader',{name:'最长持续'}).waitFor()
+      const inFlight = await active.locator('tbody tr').first().getByRole('cell').allTextContents()
+      assert.equal(inFlight[0],'CI 回调')
+      assert.equal(inFlight[2],'2')
+      assert.deepEqual(inFlight.slice(-4),['0','1','1','0'])
+      await snap('runtime-active',true)
       await button('全部请求').click()
       await times.waitFor()
       const gateway = page.getByRole('table',{name:'网关连接'})
@@ -168,6 +176,23 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       ])
       await page.waitForFunction(()=>!document.querySelector('.page .spin'))
       assert.equal(requests.slice(refresh).filter(p=>p==='/health').length,1)
+      await button(/^处理中 · /).click()
+      for (const compatible of ['idle','legacy']) {
+        await page.route(fixture.url+'/api/metrics', async route=>{
+          const metrics = await (await route.fetch()).json()
+          if (compatible==='idle') metrics.inflight = {}
+          else delete metrics.inflight
+          await route.fulfill({json:metrics})
+        }, {times:1})
+        await button('刷新数据').click()
+        if (compatible==='idle') {
+          await page.getByText('采样时没有正在处理的请求。').waitFor()
+        } else {
+          await times.waitFor()
+          assert.equal(await button(/^处理中 · /).count(),0)
+          await button('全部请求').click()
+        }
+      }
     }
     if(['progress','desks','tasks','runtime','submissions','workers','policy'].includes(id)) await snap(id,id==='runtime'||id==='workers')
   }
@@ -287,6 +312,10 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       await page.getByRole('table',{name:'慢请求分段耗时'}).waitFor()
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
       await snap('mobile-slow',true)
+      await button(/^处理中 · /).click()
+      await page.getByRole('table',{name:'处理中的请求'}).waitFor()
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
+      await snap('mobile-active',true)
     }
   }
   await page.reload()

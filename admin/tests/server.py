@@ -142,6 +142,14 @@ def main(preview=False):
             app.METRICS.record("POST", "/api/v1/ci-v4/events", 200, 62500, headers_ms=250, body_ms=500)
             app.METRICS.record("POST", "/api/desk/claim", 200, 1600, headers_ms=450, body_ms=150)
             app.METRICS.record("GET", "/api/tasks", 408, 1250)
+            for age, method, path, phase in [
+                (125, "POST", "/api/v1/ci-v4/events", "handler"),
+                (26, "POST", "/api/v1/ci-v4/events", "body"),
+                (1, "GET", "/api/tasks", "response"),
+            ]:
+                active = app.METRICS.begin_request(time.monotonic() - age)
+                active.parsed(method, path)
+                active.phase(phase)
             class FixtureHandler(app.Handler):
                 # Avoid cluttering the preview terminal with requests.
                 def log_message(self, fmt, *args):
