@@ -40,6 +40,8 @@ DEFAULT_CI_DISPATCH_MODE: Literal["v4"] = "v4"
 DEFAULT_CI_V4_URL = "http://127.0.0.1:8780"
 WEBHOOK_MAX_SKEW_S = 300
 DEFAULT_LOG_TAIL_BYTES = 32768
+_LOG_TIMEOUT_S = 2.5
+_LOG_CONCURRENCY = 4
 _URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>]+")
 
 
@@ -180,6 +182,22 @@ def _is_loopback_url(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+def _read_response_body(response, log_limit: int | None, deadline: float) -> bytes:
+    if log_limit is None:
+        return response.read()
+    # A socket timeout can restart for every read. Check the budget between
+    # log fragments and allow for JSON escaping plus the response metadata.
+    body = bytearray()
+    while time.monotonic() < deadline:
+        chunk = response.read1(65536)
+        if not chunk:
+            return bytes(body)
+        body.extend(chunk)
+        if len(body) > 6 * log_limit + 4096:
+            raise ValueError("Oversized CI log response")
+    raise TimeoutError("CI log read budget exhausted")
+
+
 class CiV4HttpError(Exception):
     def __init__(self, status: int, body: dict[str, Any] | str):
         self.status = status
@@ -200,6 +218,7 @@ class CiV4Client:
         self._base_url_override = base_url
         self._token_override = token
         self.timeout_s = timeout_s
+        self._log_slots = threading.BoundedSemaphore(_LOG_CONCURRENCY)
 
     @property
     def base_url(self) -> str:
@@ -209,22 +228,26 @@ class CiV4Client:
     def token(self) -> str:
         return self._token_override if self._token_override is not None else get_ci_v4_token()
 
-    def _open(self, req: urllib.request.Request, *, timeout_s: float | None = None) -> tuple[int, dict[str, Any]]:
+    def _open(
+        self, req: urllib.request.Request, *, timeout_s: float | None = None, log_limit: int | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        eff_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+        deadline = time.monotonic() + eff_timeout if log_limit is not None else 0
         opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
             if _is_loopback_url(req.full_url)
             else urllib.request.build_opener()
         )
-        eff_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
         try:
             with opener.open(req, timeout=eff_timeout) as resp:
-                raw = resp.read()
+                raw = _read_response_body(resp, log_limit, deadline)
                 data = json.loads(raw.decode("utf-8")) if raw else {}
                 return int(resp.status), data if isinstance(data, dict) else {"raw": data}
         except urllib.error.HTTPError as exc:
             raw = b""
             try:
-                raw = exc.read()
+                with exc:
+                    raw = _read_response_body(exc, log_limit, deadline)
             except Exception:
                 pass
             parsed: dict[str, Any] | str
@@ -282,12 +305,13 @@ class CiV4Client:
         *,
         offset: int = 0,
         limit: int = DEFAULT_LOG_TAIL_BYTES,
-        timeout_s: float = 2.5,
+        timeout_s: float = _LOG_TIMEOUT_S,
     ) -> tuple[int, dict[str, Any]]:
         tok = self.token
         if not tok:
             raise RuntimeError("GOLDBACH_CI_V4_TOKEN is not configured")
-        qs = urllib.parse.urlencode({"offset": max(0, int(offset)), "limit": max(1, min(524_288, int(limit)))})
+        limit = max(1, min(524_288, int(limit)))
+        qs = urllib.parse.urlencode({"offset": max(0, int(offset)), "limit": limit})
         req = urllib.request.Request(
             f"{self.base_url}/ci/v4/jobs/{urllib.parse.quote(job_id, safe='')}/log?{qs}",
             method="GET",
@@ -297,41 +321,53 @@ class CiV4Client:
                 "User-Agent": "goldbach-web-ci-v4-bridge/1.0",
             },
         )
-        return self._open(req, timeout_s=timeout_s)
+        return self._open(req, timeout_s=timeout_s, log_limit=limit)
+
+    def _log_part(self, job_id: str, offset: int, limit: int, deadline: float) -> tuple[int, str] | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            status, data = self.get_job_log(job_id, offset=offset, limit=limit, timeout_s=remaining)
+            if status != 200 or data.get("job_id", job_id) != job_id:
+                return None
+            total = data.get("total_bytes", 0)
+            content = data.get("content")
+            if type(total) is not int or total < 0 or not isinstance(content, str) or len(content) > limit:
+                return None
+            content.encode("utf-8")  # Reject invalid Unicode before serializing the status response.
+            return total, content
+        except Exception as exc:
+            LOG.debug("CI v4 log fetch skipped for %s: %s", job_id, type(exc).__name__)
+            return None
 
     def fetch_job_log_tail(
         self,
         job_id: str,
         *,
         max_bytes: int = DEFAULT_LOG_TAIL_BYTES,
-        timeout_s: float = 2.5,
+        timeout_s: float = _LOG_TIMEOUT_S,
     ) -> dict[str, Any] | None:
         """Best-effort fetch of the last `max_bytes` of a CI v4 job log for status responses."""
-        if not job_id or not self.token:
+        if not job_id or not self._log_slots.acquire(blocking=False):
             return None
-        cap = max(1024, min(131_072, int(max_bytes)))
         try:
-            _, first = self.get_job_log(job_id, offset=0, limit=cap, timeout_s=timeout_s)
-        except Exception as exc:
-            LOG.debug("CI v4 log fetch skipped for %s: %s", job_id, exc)
-            return None
-        total_bytes = int(first.get("total_bytes") or 0)
-        content = str(first.get("content") or "")
-        if total_bytes <= 0 and not content:
-            return None
-        truncated = False
-        if total_bytes > cap:
-            tail_offset = max(0, total_bytes - cap)
-            try:
-                _, tail = self.get_job_log(job_id, offset=tail_offset, limit=cap, timeout_s=timeout_s)
-                content = str(tail.get("content") or content)
-                total_bytes = max(total_bytes, int(tail.get("total_bytes") or total_bytes))
-                if tail_offset > 0 and "\n" in content:
-                    content = content.split("\n", 1)[1]
-                truncated = True
-            except Exception as exc:
-                LOG.debug("CI v4 tail log fetch fell back to head for %s: %s", job_id, exc)
-                truncated = True
+            deadline = time.monotonic() + min(timeout_s, _LOG_TIMEOUT_S)
+            if not self.token:
+                return None
+            cap = max(1024, min(131_072, int(max_bytes)))
+            first = self._log_part(job_id, 0, cap, deadline)
+            if first is None:
+                return None
+            total_bytes, content = first
+            truncated = total_bytes > cap
+            if truncated:
+                tail = self._log_part(job_id, total_bytes - cap, cap, deadline)
+                if tail and tail[1]:
+                    total_bytes = max(total_bytes, tail[0])
+                    content = tail[1].split("\n", 1)[-1]
+        finally:
+            self._log_slots.release()
         cleaned = sanitize_ci_log(content)
         if not cleaned and total_bytes <= 0:
             return None
