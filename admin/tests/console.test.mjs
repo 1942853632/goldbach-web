@@ -48,6 +48,28 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   }
   const button = name=>page.getByRole('button',{name,exact:true})
   const modal = page.getByRole('dialog')
+  const metrics = modal.getByRole('region',{name:'CI 作业指标'})
+  async function queryJob(id) {
+    await page.getByLabel('作业 ID',{exact:true}).fill(id)
+    const start = requests.length
+    await button('查询作业').click()
+    await modal.getByText(id,{exact:true}).waitFor()
+    assert.deepEqual(requests.slice(start).filter(p=>p.startsWith('/api/')),['/api/v1/jobs/'+id])
+  }
+  async function checkJobMetrics(name) {
+    await queryJob('job_0005')
+    await metrics.getByText(/失败阶段 · 回放/).waitFor()
+    assert.equal(await metrics.getByRole('progressbar',{name:'编译 Compile'}).getAttribute('value'),'1')
+    assert.equal(await metrics.getByRole('progressbar',{name:'回放 Replay'}).getAttribute('value'),'0.375')
+    for (const value of ['37.5%','模块 3 / 4','字节 3,072 / 8,192','降档 0 次','1j1t','3,456.5 MB','0 MB','18,420 ms']) {
+      assert.ok(await metrics.getByText(value,{exact:true}).count(),value)
+    }
+    assert.ok(await modal.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await snap(name)
+    await modal.getByText('作业结果',{exact:true}).click()
+    assert.equal(JSON.parse(await modal.locator('pre').innerText()).error_code,'oom_killed')
+    await page.keyboard.press('Escape')
+  }
   const nav = id=>page.locator('nav a[href="#'+id+'"]')
   async function visit(id) {
     if (page.viewportSize().width<=950) await button('展开导航').click()
@@ -82,6 +104,11 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await page.getByRole('heading',{name:'公开作业调度'}).waitFor()
   await page.getByRole('table',{name:'未完成作业时长'}).waitFor()
   assert.equal(await page.getByText('全部作业调度').count(),0)
+  await visit('submissions')
+  await queryJob('job_0005')
+  assert.equal(await metrics.count(),0)
+  assert.equal(await modal.getByText('作业结果').count(),0)
+  await page.keyboard.press('Escape')
   for(const id of ['tokens','audit','permissions','records']) assert.equal(await nav(id).count(),0)
   await page.evaluate(()=>{location.hash='tokens'})
   await page.getByText(/该页面不存在/).waitFor()
@@ -260,6 +287,19 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await page.getByLabel('作业状态').selectOption('active')
   await page.locator('tbody tr').first().getByText('job_0002').click()
   await modal.getByText('验证证明').waitFor()
+  assert.equal(await metrics.count(),0)
+  await page.keyboard.press('Escape')
+  await checkJobMetrics('ci-job')
+  await queryJob('job_0004')
+  assert.deepEqual(await metrics.locator('.ci-progress b').allTextContents(),['0%','—'])
+  assert.equal(await metrics.getByRole('progressbar').count(),1)
+  assert.deepEqual(await metrics.locator('dd').allTextContents(),['0 MB','—','0 ms'])
+  await metrics.getByText('模块 — / 4').waitFor()
+  await page.keyboard.press('Escape')
+  await queryJob('job_batch')
+  await metrics.getByText(/仅显示触发作业结束的子项/).waitFor()
+  await metrics.getByText(/失败阶段 · 检查命题/).waitFor()
+  await snap('ci-job-batch')
   await page.keyboard.press('Escape')
   await visit('flags')
   await button('审核').click()
@@ -328,6 +368,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await snap('mobile',true)
   for (const id of ['overview',...pages]) {
     await visit(id)
+    if(id==='submissions') await checkJobMetrics('mobile-ci-job')
     if(id==='runtime') {
       await button(/^慢请求/).click()
       await page.getByRole('table',{name:'慢请求分段耗时'}).waitFor()

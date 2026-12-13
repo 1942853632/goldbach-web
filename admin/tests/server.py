@@ -131,6 +131,32 @@ def seed(store):
                 VALUES(?,'verify',?,?,?,'{}',?,?,'v4',?,1,?,?,?)
             """, (f"job_{i:04d}", sid, desk, actor["id"], job_state, job_state,
                   "lean-node-01" if started else None, created, started, finished))
+        db.execute("UPDATE jobs SET result_json=? WHERE id='job_0005'", (json.dumps({
+            "verdict": "error", "error_code": "oom_killed",
+            "ci_v4_metrics": {
+                "failure_phase": "replaying", "peak_mem_mb": 3456.5, "peak_ram_mb": 3456.5,
+                "peak_swap_mb": 0, "observed_sandbox_cpu_usec": 18420000,
+                "compile_completion_ratio": 1, "compile_modules_done": 4, "compile_modules_total": 4,
+                "compile_bytes_done": 8192, "compile_bytes_total": 8192,
+                "compile_backoff_steps": 0, "compile_final_profile": "2j1t",
+                "replay_completion_ratio": 0.375, "replay_modules_done": 3, "replay_modules_total": 4,
+                "replay_bytes_done": 3072, "replay_bytes_total": 8192,
+                "replay_backoff_steps": 1, "replay_final_profile": "1j1t",
+            },
+        }),))
+        db.execute("UPDATE jobs SET result_json=? WHERE id='job_0004'", (json.dumps({
+            "verdict": "rejected", "ci_v4_metrics": {
+                "compile_completion_ratio": 0, "compile_modules_done": 0, "compile_modules_total": 4,
+                "replay_completion_ratio": None, "replay_modules_done": None, "replay_modules_total": 4,
+                "peak_ram_mb": 0, "peak_swap_mb": None, "observed_sandbox_cpu_usec": 0,
+            },
+        }),))
+        db.execute("""
+            INSERT INTO jobs(id,kind,target_id,desk,payload_json,state,stage,ci_backend,result_json,created_at,finished_at)
+            VALUES('job_batch','check_statement','job_batch','goldbach',?,'failed','failed','v4',?,?,?)
+        """, (json.dumps({"statements": ["a", "b"]}), json.dumps({
+            "verdict": "error", "ci_v4_metrics": {"failure_phase": "checking_statement", "peak_mem_mb": 135.25},
+        }), now - 120, now - 110))
     return tokens
 
 

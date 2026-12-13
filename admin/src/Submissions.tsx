@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { ChevronRight, Search, RefreshCw, Ban, ArrowUpRight } from 'lucide-react'
 import { useConsole, useQuery } from './api'
+import { JobMetrics } from './JobMetrics'
 import { Badge, CopyButton, Details, Fields, Modal, num, Pager, State, time } from './ui'
 
 const states = {
@@ -30,13 +31,15 @@ function Job({id}: {id:string}) {
   const job = useQuery('/api/v1/jobs/'+encodeURIComponent(id))
   const j = job.data
   if (!j) return <State {...job} retry={job.reload}/>
-  return <div className="stack">
+  return <div className="stack job-details">
     <div className="toolbar"><h2>CI 作业</h2><Status state={j.state}/><button className="ghost icon" onClick={job.reload} aria-label="刷新作业"><RefreshCw/></button></div>
     <Fields items={[
       ['作业 ID',<>{j.id}<CopyButton value={j.id}/></>],['任务类型',kinds[j.kind]||j.kind],
       ['调度后端',j.ci_backend], ['当前阶段',j.stage], ['执行节点',j.worker_id], ['尝试次数',j.attempts],
       ['开始时间',time(j.started_at)], ['结束时间',time(j.finished_at)],
     ]}/>
+    <JobMetrics value={j.result?.ci_v4_metrics}
+      batch={j.kind==='check_statement' && Array.isArray(j.payload?.statements) && j.payload.statements.length>1}/>
     {j.result && <Details title="作业结果" value={j.result}/>}
   </div>
 }
