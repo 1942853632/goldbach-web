@@ -76,6 +76,26 @@ class PostgresDesk(DeskConnection):
             validate_select(self._db.schema,self.model_fields,sql,len(args))
         return super()._execute(cursor,sql,args)
 
+    def resolution_ids(self):
+        """Fetch both sets for one desk without loading full refutation records."""
+        proved, refuted = set(), set()
+        for gap, is_refutation in self.execute("""
+            WITH proofs AS (
+                SELECT gap FROM assembled_proofs
+                UNION ALL
+                SELECT DISTINCT json_extract(CAST(body AS TEXT), '$.lemma_id')
+                FROM verdicts
+                WHERE json_extract(CAST(body AS TEXT), '$.verdict') = 'ACCEPTED'
+                  AND COALESCE(json_extract(CAST(body AS TEXT), '$.kind'), 'prove') = 'prove'
+            )
+            SELECT gap, 0 FROM proofs
+            WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdicts')
+            UNION ALL
+            SELECT gap, 1 FROM goldbach_leases WHERE kind='refute' AND verdict='ACCEPTED'
+        """):
+            (refuted if is_refutation else proved).add(gap)
+        return proved, refuted
+
     def indexed_verdicts(self, hidden):
         """Parse each scoped verdict once. Keep the SELECT valid for projection checks."""
         where = ""

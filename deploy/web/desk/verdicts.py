@@ -123,8 +123,11 @@ class VerdictsMixin:
 
     def resolution_sets(self, conn, refs=None):
         """Read both dependency sets in one transaction, reusing any scoped refutation query."""
-        proved = self.proved_gaps(conn)
-        refuted = set(reductions.refutations(conn) if refs is None else refs)
+        if refs is None and hasattr(conn, "resolution_ids"):
+            proved, refuted = conn.resolution_ids()
+        else:
+            proved = self.proved_gaps(conn)
+            refuted = set(reductions.refutations(conn) if refs is None else refs)
         return self.resolution_group(proved | refuted), refuted
 
     def resolved_gaps(self, conn):
