@@ -42,6 +42,8 @@ CACHE = (
 )
 POOL = ("opened", "reused", "discarded", "timeouts", "wait_ms")
 GATEWAY_COUNTERS = ("started", "rejected", "cancelled", "wait_ms", "over_1s")
+GATEWAY_GAUGES = ("workers", "max_queued", "pending", "busy", "max_wait_ms")
+ACTIVE_FIELDS = ("count", "headers", "body", "handler", "response", "over_1s", "over_10s", "over_60s", "oldest_ms")
 SLOW_FIELDS = ("sum_ms", "over_10s", "over_60s", "timed", "headers_ms", "body_ms", "handler_ms")
 CI = (
     "jobs_24h_total", "jobs_24h_accepted", "jobs_24h_rejected", "jobs_24h_error",
@@ -80,6 +82,15 @@ def project(name, value):
         }
     requests, latency = value["requests"], value["latency_ms"]
     groups = latency.get("by_route_group", {})
+    # Active requests and queue depth can shrink. Never difference them as counters.
+    activity = {}
+    if "inflight" in value:
+        activity["inflight"] = {
+            group: numbers(row, ACTIVE_FIELDS) for group, row in value["inflight"].items()
+            if group in (*Metrics.ROUTE_GROUPS, "unparsed")
+        }
+    if gateway := numbers(value.get("gateway", {}), GATEWAY_GAUGES):
+        activity["gateway"] = gateway
     return {
         "started_at": numbers(value, ("started_at",))["started_at"],
         "requests": numbers(requests, ("total",))["total"],
@@ -95,6 +106,7 @@ def project(name, value):
         },
         "cache": numbers(value.get("cache", {}), CACHE),
         "gateway": numbers(value.get("gateway", {}), GATEWAY_COUNTERS),
+        **({"activity": activity} if activity else {}),
         "pool": numbers(value.get("db", {}).get("postgres_pool", {}), POOL),
     }
 
@@ -187,6 +199,7 @@ def _span(start, end, seconds):
         "buckets": buckets,
         "cache": _delta(a["cache"], b["cache"], CACHE),
         "gateway": _delta(a.get("gateway", {}), b.get("gateway", {}), GATEWAY_COUNTERS),
+        **({"activity_at_end": b["activity"]} if "activity" in b else {}),
         "pool": _delta(a["pool"], b["pool"], POOL),
     }
 
@@ -195,7 +208,7 @@ def report(samples, *, max_gap=600, include_windows=False):
     """Only subtract contiguous web counters within the same process and revision."""
     spans, breaks, versions, observed = [], Counter(), Counter(), Counter()
     windows = []
-    start = prev = last_ci = last_web = None
+    start = prev = last_ci = last_web = last_metrics = None
     first_time = prev_time = None
     total = 0
     for row in samples:
@@ -211,6 +224,8 @@ def report(samples, *, max_gap=600, include_windows=False):
             versions[row["ci"]["service_version"]] += 1
         if "health" in row:
             last_web = row
+        if "metrics" in row:
+            last_metrics = row
         reason = None
         if not {"metrics", "health"} <= row.keys():
             reason = "incomplete"
@@ -240,6 +255,8 @@ def report(samples, *, max_gap=600, include_windows=False):
         "ci_versions": dict(versions),
         "latest_ci": {"at": last_ci["at"], **last_ci["ci"]} if last_ci else None,
         "latest_health": {"at": last_web["at"], **last_web["health"]} if last_web else None,
+        "latest_activity": {"at": last_metrics["at"], **last_metrics["metrics"]["activity"]}
+        if last_metrics and "activity" in last_metrics["metrics"] else None,
     }
 
 

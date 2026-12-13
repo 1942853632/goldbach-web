@@ -41,7 +41,36 @@ class PublicObservationTests(unittest.TestCase):
         self.assertEqual(result["ci"]["tiers"], {"grh": {"jobs_queued": 2}})
         self.assertEqual(result["metrics"]["routes"], {"tasks": 2})
         self.assertEqual(result["metrics"]["gateway"], {"started": 222, "rejected": 8})
+        self.assertEqual(result["metrics"]["activity"], {"gateway": {"busy": 4}})
         self.assertEqual(result["health"]["jobs"]["queued"], 8)
+
+    def test_live_request_and_capacity_gauges_are_never_differenced(self):
+        m = perf.Metrics()
+
+        def take(minute, busy):
+            payload = m.snapshot()
+            payload["inflight"] = {
+                "tasks": {"handler": busy, "sensitive": 1}, "unparsed": {"headers": busy},
+                "sensitive": {"count": busy},
+            }
+            payload["gateway"] = {"busy": busy, "workers": 64, "started": minute * 3}
+            row = sample(minute, 0)
+            row["metrics"] = perf.project("metrics", payload)
+            return row
+
+        first, second, last = take(0, 7), take(1, 2), take(2, 5)
+        del last["health"]
+        report = perf.report([first, second, last], include_windows=True)
+        self.assertNotIn("sensitive", json.dumps(report))
+        self.assertEqual(report["web_windows"][0]["gateway"], {"started": 3})
+        self.assertEqual(report["web_windows"][0]["activity_at_end"], {
+            "gateway": {"busy": 2, "workers": 64},
+            "inflight": {"tasks": {"handler": 2}, "unparsed": {"headers": 2}},
+        })
+        self.assertEqual(report["latest_activity"]["at"], last["at"])
+        self.assertEqual(report["latest_activity"]["gateway"]["busy"], 5)
+        self.assertIsNone(perf.report([last, sample(3, 0)])["latest_activity"])
+        self.assertEqual(perf.project("metrics", m.snapshot())["activity"], {"inflight": {}})
 
     def test_rate_limit_stops_collection_without_body_or_url(self):
         err = HTTPError("https://invalid.example/sensitive", 429, "sensitive", {}, BytesIO(b"sensitive"))
