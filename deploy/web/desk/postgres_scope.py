@@ -106,14 +106,16 @@ class PostgresDesk(DeskConnection):
             raise LifecycleError("PostgreSQL lease authorization scope changed")
         return rows[0][0], [row[1:] for row in rows if row[1] is not None]
 
-    def resolution_ids(self):
-        """Fetch both sets for one desk without loading full refutation records."""
-        proved, refuted = set(), set()
+    def resolution_ids(self, refs=None):
+        """Fetch current proof IDs and reuse refutations already read by this desk."""
+        proved, refuted = set(), set() if refs is None else set(refs)
+        # Keep the partial index predicates intact. A direct JSON key lookup
+        # avoids running the path helper for each accepted proof.
         for gap, is_refutation in self.execute("""
             WITH proofs AS (
                 SELECT gap FROM assembled_proofs
                 UNION ALL
-                SELECT DISTINCT json_extract(CAST(body AS TEXT), '$.lemma_id')
+                SELECT DISTINCT json(CAST(body AS TEXT)) ->> 'lemma_id'
                 FROM verdicts
                 WHERE json_extract(CAST(body AS TEXT), '$.verdict') = 'ACCEPTED'
                   AND COALESCE(json_extract(CAST(body AS TEXT), '$.kind'), 'prove') = 'prove'
@@ -121,8 +123,8 @@ class PostgresDesk(DeskConnection):
             SELECT gap, 0 FROM proofs
             WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdicts')
             UNION ALL
-            SELECT gap, 1 FROM goldbach_leases WHERE kind='refute' AND verdict='ACCEPTED'
-        """):
+            SELECT gap, 1 FROM goldbach_leases WHERE ? AND kind='refute' AND verdict='ACCEPTED'
+        """, (refs is None,)):
             (refuted if is_refutation else proved).add(gap)
         return proved, refuted
 
