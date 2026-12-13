@@ -43,6 +43,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   const snap = async (name, fullPage=false)=>{
     if (!screenshots) return
     await mkdir(screenshots,{recursive:true})
+    if (fullPage) await page.evaluate(()=>window.scrollTo(0,0))
     await page.screenshot({path:resolve(screenshots,name+'.png'), fullPage,animations:'disabled'})
   }
   const button = name=>page.getByRole('button',{name,exact:true})
@@ -142,6 +143,16 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       await times.getByRole('cell',{name:'控制平面'}).waitFor()
       await times.getByRole('columnheader',{name:'其中 429'}).waitFor()
       await times.getByRole('columnheader',{name:'5xx'}).waitFor()
+      await button(/^慢请求/).click()
+      const slow = page.getByRole('table',{name:'慢请求分段耗时'})
+      const callback = slow.getByRole('row').filter({hasText:'CI 回调'})
+      await callback.getByText('61.75 s',{exact:true}).waitFor()
+      await callback.getByText('250 ms',{exact:true}).waitFor()
+      await callback.getByText('500 ms',{exact:true}).waitFor()
+      await slow.getByRole('columnheader',{name:'超过 60 秒'}).waitFor()
+      await snap('runtime-slow',true)
+      await button('全部请求').click()
+      await times.waitFor()
       const snapshots = page.getByRole('table',{name:'研究桌快照'})
       await snapshots.getByRole('cell',{name:'前台请求'}).waitFor()
       await snapshots.getByRole('cell',{name:'后台预热'}).waitFor()
@@ -265,7 +276,15 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   }
   await page.keyboard.press('Escape')
   await snap('mobile',true)
-  for (const id of ['overview',...pages]) await visit(id)
+  for (const id of ['overview',...pages]) {
+    await visit(id)
+    if(id==='runtime') {
+      await button(/^慢请求/).click()
+      await page.getByRole('table',{name:'慢请求分段耗时'}).waitFor()
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
+      await snap('mobile-slow',true)
+    }
+  }
   await page.reload()
   await button('进入控制台').waitFor()
   assert.equal(await page.locator('#access').inputValue(),'')

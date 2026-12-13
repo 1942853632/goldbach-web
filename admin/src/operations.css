@@ -27,6 +27,14 @@
 .op-bar .op-kv4_retry {background:#f4a33d}
 .op-bar .op-kv4_dispatched {background:#5093e8}
 .op-bar .op-kv4_running {background:#11ac90}
+.op-stage-bar {display:flex; min-width:90px; height:8px; border-radius:4px; overflow:hidden}
+.op-dot {display:inline-block; width:8px; height:8px; margin-right:6px; border-radius:50%}
+.op .headers_ms {background:#68a6ee}
+.op .body_ms {background:#11ac90}
+.op .handler_ms {background:var(--accent)}
+.op-stages :is(th,td):first-child {position:sticky; left:0; box-shadow:1px 0 var(--line)}
+.op-stages td:first-child {background:white}
+.op-stage-note {margin:0; border-top:1px solid var(--line); padding:13px 18px; font-size:12px; line-height:1.6}
 @media(max-width:1060px) {
   .op-grid {grid-template-columns:minmax(0,1fr)}
 }

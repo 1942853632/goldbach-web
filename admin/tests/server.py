@@ -139,6 +139,9 @@ def main(preview=False):
         app = load_site(Path(directory))
         try:
             tokens = seed(app.CONTROL_PLANE.store)
+            app.METRICS.record("POST", "/api/v1/ci-v4/events", 200, 62500, headers_ms=250, body_ms=500)
+            app.METRICS.record("POST", "/api/desk/claim", 200, 1600, headers_ms=450, body_ms=150)
+            app.METRICS.record("GET", "/api/tasks", 408, 1250)
             class FixtureHandler(app.Handler):
                 # Avoid cluttering the preview terminal with requests.
                 def log_message(self, fmt, *args):

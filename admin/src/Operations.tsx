@@ -6,7 +6,11 @@ import { Stat } from './Overview'
 import './operations.css'
 
 type Counts = Record<string, number>
-type Latency = {count: number; sum_ms: number; avg_ms: number; buckets: Counts}
+type SlowTiming = {
+  sum_ms: number; over_10s: number; over_60s: number; timed: number
+  headers_ms: number; body_ms: number; handler_ms: number
+}
+type Latency = {count: number; sum_ms: number; avg_ms: number; buckets: Counts; slow?: SlowTiming}
 export type Health = {
   status: string; environment?: string; active_slot?: string; site_revision?: string
   catalogue_revision?: string; proof_base_revision?: string; mode?: string; core_database?: string
@@ -48,13 +52,52 @@ const routeLabels:Record<string,string> = {
   console:'管理控制台', control_plane:'控制平面', ci_callback:'CI 回调', html:'网页', static:'静态文件',
   platform:'站点服务', graph:'依赖图', verdict:'裁决', ops:'运维', internal:'内部请求', other:'其他',
 }
+const stages = [['headers_ms','请求头'], ['body_ms','正文读取'], ['handler_ms','应用处理']] as const
+function meanTime(ms:number, n:number) {
+  if (!n) return '—'
+  const value = ms/n
+  return value < 1000 ? num(Math.round(value))+' ms' : num(Number((value/1000).toFixed(2)))+' s'
+}
+function SlowRoutes({rows}: {rows:[string, Latency][]}) {
+  const slowRows = rows.flatMap(([group,row])=>row.slow && row.buckets['>1000']
+    ? [{group,n:row.buckets['>1000'],slow:row.slow}] : []).sort((a,b)=>b.slow.sum_ms-a.slow.sum_ms)
+  return <>
+    <div className="table-wrap"><table className="op-stages" aria-label="慢请求分段耗时">
+      <thead><tr><th>请求类型</th><th>超过 1 秒</th><th>超过 10 秒</th><th>超过 60 秒</th><th>平均耗时</th>
+        <th>分段样本</th><th>耗时分布</th>
+        {stages.map(([key,label])=><th key={key}><i className={'op-dot '+key}/>{label}</th>)}
+      </tr></thead>
+      <tbody>{slowRows.map(({group,n,slow})=>{
+        const total = slow.headers_ms+slow.body_ms+slow.handler_ms
+        return <tr key={group}>
+          <td>{routeLabels[group] || group}</td><td>{num(n)}</td><td>{num(slow.over_10s)}</td>
+          <td>{slow.over_60s ? <Badge tone="red">{num(slow.over_60s)}</Badge> : '0'}</td>
+          <td><b>{meanTime(slow.sum_ms,n)}</b></td><td>{num(slow.timed)} / {num(n)}</td>
+          <td>{slow.timed && total ? <div className="op-stage-bar" aria-hidden="true">
+            {stages.map(([key])=><i key={key} className={key} style={{flex:slow[key]}}/>)}
+          </div> : '—'}</td>
+          {stages.map(([key])=><td key={key}>{meanTime(slow[key],slow.timed)}</td>)}
+        </tr>
+      })}</tbody>
+    </table></div>
+    <p className="op-stage-note muted">各阶段为分段样本的平均值。请求头包括等待请求行的时间，应用处理截至发送响应头前，含排队与数据库等待。</p>
+  </>
+}
 function RouteTimes({groups,errors}: {groups: Record<string, Latency>; errors?: Record<string, Counts>}) {
+  const [showSlow,setShowSlow] = useState(false)
   const rows = Object.entries(groups).filter(([key,v])=>v.count || errors?.[key]?.['4xx'] || errors?.[key]?.['5xx'])
     .sort(([,a],[,b])=>b.sum_ms-a.sum_ms)
   if (!rows.length) return null
+  const slowCount = rows.reduce((sum,[,v])=>sum+(v.slow ? v.buckets['>1000'] || 0 : 0),0)
   return <section className="panel">
-    <div className="panel-head"><h2>各类请求耗时</h2><small className="muted">进程启动以来，按累计耗时排序</small></div>
-    <div className="table-wrap"><table aria-label="各类请求耗时">
+    <div className="panel-head">
+      <div className="op-tags"><h2>各类请求耗时</h2><small className="muted">进程启动以来，按累计耗时排序</small></div>
+      {slowCount>0 && <div className="segmented" role="group" aria-label="耗时范围">
+        <button aria-pressed={!showSlow} onClick={()=>setShowSlow(false)}>全部请求</button>
+        <button aria-pressed={showSlow} onClick={()=>setShowSlow(true)}>慢请求 · {num(slowCount)}</button>
+      </div>}
+    </div>
+    {showSlow && slowCount>0 ? <SlowRoutes rows={rows}/> : <div className="table-wrap"><table aria-label="各类请求耗时">
       <thead><tr><th>请求类型</th><th>采样数</th><th>平均耗时</th><th>超过 200 ms</th><th>超过 1 秒</th><th>累计耗时</th>
         {errors && <><th>4xx</th><th>其中 429</th><th>5xx</th></>}
       </tr></thead>
@@ -71,7 +114,7 @@ function RouteTimes({groups,errors}: {groups: Record<string, Latency>; errors?: 
           </>}
         </tr>
       })}</tbody>
-    </table></div>
+    </table></div>}
   </section>
 }
 function Bars({title, data, total, unit='次'}: {title:string; data:Counts; total:number; unit?:string}) {
