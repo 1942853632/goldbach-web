@@ -1,4 +1,5 @@
 """PostgreSQL connections for a business core named in the signed workspace receipt."""
+from contextlib import suppress
 from decimal import Decimal
 from functools import lru_cache
 from hashlib import sha256
@@ -425,8 +426,18 @@ class Connection:
         return self.pg.info.transaction_status != TransactionStatus.IDLE
 
     def begin_write(self):
-        self.pg.execute("BEGIN")
-        self.pg.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(self.schema,))
+        owns_transaction = not self.in_transaction
+        try:
+            self.pg.execute("BEGIN")
+            self.pg.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (self.schema,))
+        except BaseException:
+            # A lock timeout aborts the transaction before the caller's rollback guard starts.
+            # Preserve the original failure and leave any outer transaction to its owner.
+            if owns_transaction:
+                with suppress(Exception):
+                    if self.in_transaction:
+                        self.rollback()
+            raise
 
     def __enter__(self):
         return self
