@@ -3626,6 +3626,29 @@ class PlatformStore:
             )
         return cancelled_v4_job_ids
 
+    def _check_proof_modules_locked(self, files: list[dict[str, Any]]) -> int:
+        """Check immutability before reading blobs and return a safe insert batch size."""
+        existing = None
+        if len(files) > 1:
+            try:
+                names = {policy.relpath_to_module(f["path"]) for f in files}
+            except (KeyError, TypeError, ValueError):
+                names = set()
+            if names and not any("\0" in name for name in names):
+                existing = self._verified_modules(names, archived_only=False)
+                if not existing:
+                    # Duplicate modules must fail at their original INSERT, before later blobs.
+                    return 64 if len(names) == len(files) else 1
+
+        # Report conflicts and malformed metadata in the original file order.
+        for f in files:
+            mod = policy.relpath_to_module(f["path"])
+            conflict = (mod in existing if existing is not None else
+                        self._conn.execute("SELECT 1 FROM verified_proofs WHERE module = ?", (mod,)).fetchone())
+            if conflict:
+                raise StoreError("module_already_verified", f"verified proof for {mod!r} already exists", status=409)
+        return 1
+
     def _prepare_and_record_proof_locked(
         self, sub: sqlite3.Row, manifest: dict[str, Any], now: int, *, ci_backend: str = "v3"
     ) -> tuple[str, str, list[tuple[Path, bytes]]]:
@@ -3636,39 +3659,52 @@ class PlatformStore:
         entry_sha = ""
         entry_decl = sub["module"]
 
-        # Ensure none of the target modules already exist in verified_proofs (immutability guard)
-        for f in files:
-            mod = policy.relpath_to_module(f["path"])
-            if self._conn.execute("SELECT 1 FROM verified_proofs WHERE module = ?", (mod,)).fetchone():
-                raise StoreError("module_already_verified", f"verified proof for {mod!r} already exists", status=409)
+        batch_size = self._check_proof_modules_locked(files)
+        rows = []
 
-        for f in files:
-            src_path = policy.safe_join(sub_dir, f["path"])
-            data = src_path.read_bytes()
-            sha = policy.sha256_bytes(data)
-            if sha != f["sha256"]:
-                raise StoreError("submission_blob_corrupt", f"stored blob digest mismatch for {f['path']}", status=500)
-            dest = policy.safe_join(self.proofs_dir, f["path"])
-            mod = policy.relpath_to_module(f["path"])
-            decl = policy.extract_theorem_name(data.decode("utf-8"), mod) if f["path"] == sub["entry_file"] else ""
-            if f["path"] == sub["entry_file"]:
-                entry_sha = sha
-                entry_decl = decl
-            self._conn.execute(
-                """
+        def flush() -> None:
+            if not rows:
+                return
+            # Bind the shared manifest only once per statement. Even an extended
+            # bundle uses at most 64 * 5 + 6 parameters, within SQLite's limit.
+            marks = ",".join(["(?,?,?,?,?)"] * len(rows))
+            params = [value for row in rows for value in row]
+            params.extend((sub["desk"], sub["task_id"], sub["id"], json.dumps(manifest, ensure_ascii=False),
+                           now, ci_backend))
+            self._conn.execute(f"""
+                WITH proof_files(module, entry_file, entry_sha256, decl_name, files_json) AS (VALUES {marks})
                 INSERT INTO verified_proofs(
                     module, desk, task_id, submission_id, entry_file, entry_sha256,
                     decl_name, files_json, manifest_json, verified_at, ci_backend
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    mod, sub["desk"], sub["task_id"], sub["id"], f["path"], sha,
-                    decl,
-                    json.dumps(files if f["path"] == sub["entry_file"] else [f]),
-                    json.dumps(manifest, ensure_ascii=False), now, ci_backend,
-                ),
-            )
+                )
+                SELECT module, ?, ?, ?, entry_file, entry_sha256, decl_name, files_json, ?, ?, ?
+                FROM proof_files
+            """, params)
+            rows.clear()
+
+        for f in files:
+            try:
+                src_path = policy.safe_join(sub_dir, f["path"])
+                data = src_path.read_bytes()
+                sha = policy.sha256_bytes(data)
+                if sha != f["sha256"]:
+                    raise StoreError("submission_blob_corrupt", f"stored blob digest mismatch for {f['path']}", status=500)
+                dest = policy.safe_join(self.proofs_dir, f["path"])
+                mod = policy.relpath_to_module(f["path"])
+                entry = f["path"] == sub["entry_file"]
+                decl = policy.extract_theorem_name(data.decode("utf-8"), mod) if entry else ""
+                if entry:
+                    entry_sha, entry_decl = sha, decl
+                rows.append((mod, f["path"], sha, decl, json.dumps(files if entry else [f])))
+            except Exception:
+                # A database rejection of an earlier file still takes precedence.
+                # The enclosing transaction rolls back the entire bundle either way.
+                flush()
+                raise
+            if len(rows) == batch_size:
+                flush()
             writes.append((dest, data))
+        flush()
         return entry_sha, entry_decl, writes
 
     def _register_cut_locked(
