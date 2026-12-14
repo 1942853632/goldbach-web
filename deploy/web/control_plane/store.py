@@ -941,7 +941,7 @@ class PlatformStore:
             finally:
                 self._lock.release()
         else:
-            with self._read_core(short=True) as db:
+            with PlatformStore._read_core(self, short=True) as db:
                 yield db
 
     def hidden_desk_slugs(self) -> set[str]:
@@ -1739,7 +1739,9 @@ class PlatformStore:
             params.append(status)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         # A desk's approved routes are a short read. Decode feeds after releasing the reader.
-        with self._directory_reader() if desk and not include_all else self._read_core() as db:
+        # Offline catalogue validation calls this method with a CallbackReader.
+        reader = PlatformStore._directory_reader(self) if desk and not include_all else PlatformStore._read_core(self)
+        with reader as db:
             rows = db.execute(
                 f"""
                 SELECT r.* FROM routes r
