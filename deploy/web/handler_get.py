@@ -699,6 +699,15 @@ class GetRoutesMixin:
         if path in {"/api/overview", "/api/task-page", "/api/catalogue-status"}:
             return self._get_api_board(desk, path, url)
         if path == "/favicon.ico":
+            ico_path = app.ROOT / "favicon.ico"
+            if ico_path.is_file():
+                key = (str(ico_path), ico_path.stat().st_mtime_ns)
+                ico = _FAVICON_CACHE.get(key)
+                if ico is None:
+                    ico = ico_path.read_bytes()
+                    _FAVICON_CACHE.clear()
+                    _FAVICON_CACHE[key] = ico
+                return self.public_conditional(ico, "image/x-icon", cache="public, max-age=86400")
             png_path = app.ROOT / "goldbach-icon.png"
             if png_path.is_file():
                 key = (str(png_path), png_path.stat().st_mtime_ns)

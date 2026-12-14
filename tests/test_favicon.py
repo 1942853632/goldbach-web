@@ -45,6 +45,8 @@ class FaviconTests(unittest.TestCase):
         self.assertEqual(body[:6], b"\x00\x00\x01\x00\x01\x00")
         # Embedded PNG magic starts right after the 22-byte ICO header
         self.assertEqual(body[22:30], b"\x89PNG\r\n\x1a\n")
+        # Compact 48x48 favicon must stay lightweight (well under 16 KiB)
+        self.assertLessEqual(len(body), 16384)
 
     def test_favicon_ico_falls_back_cleanly_when_png_missing(self):
         import tempfile
