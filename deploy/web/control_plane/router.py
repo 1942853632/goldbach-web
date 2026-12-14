@@ -1396,7 +1396,13 @@ class ControlPlane:
         )
         client = self.ci_v4_dispatcher.client
         for feature in sorted(purchases):
+            if feature == "verification_priority" and eff_priority:
+                continue
             if not getattr(client, f"supports_{feature}")(actor["handle"]):
+                replay = self.store.paid_verification_job(desk_slug, desk_sub_id, paid_owner[1], frozenset(purchases))
+                if replay:
+                    self._send_json(handler, 200, replay)
+                    return
                 raise StoreError(f"{feature}_unavailable", "CI v4 does not confirm paid verification support", status=503)
         sub = self.store.create_submission(
             task_id=task_id,

@@ -94,10 +94,30 @@ class _FakeHandler:
         return json.loads(self.resp_body.decode("utf-8"))
 
 
+class TestCiV4HttpError(unittest.TestCase):
+    def test_open_preserves_top_level_paid_error_attributes(self):
+        from urllib.error import HTTPError
+
+        client = ci_v4.CiV4Client(base_url='http://127.0.0.1', token='test')
+        for status, body in [
+            (422, {'code': 'invalid_job', 'job_id': 'test', 'paid_dispatch_rejected': True}),
+            (409, {'code': 'verification_priority_conflict', 'job_id': 'test',
+                   'verification_extension_seconds': 1800, 'verification_priority': False}),
+            (422, ['invalid response']),
+        ]:
+            with self.subTest(status=status, body=body), patch('urllib.request.build_opener') as opener:
+                raw = json.dumps(body)
+                opener.return_value.open.side_effect = HTTPError(client.base_url, status, '', {}, io.BytesIO(raw.encode()))
+                with self.assertRaises(ci_v4.CiV4HttpError) as raised:
+                    client.submit_job({'job_id': 'test', 'verification_priority': True})
+                self.assertEqual(raised.exception.status, status)
+                self.assertEqual(raised.exception.body, body if isinstance(body, dict) else raw)
+
+
 class TestCiV4ExtensionCapability(unittest.TestCase):
     def test_capability_requires_exact_authenticated_response(self):
         client = ci_v4.CiV4Client(base_url='https://ci.example', token='test')
-        with patch.object(client, '_open', return_value=(200, {'verification_extension_seconds': 1800})) as opened:
+        with patch.object(client, '_open', return_value=(200, {'paid_verification_protocol': 1, 'verification_extension_seconds': 1800})) as opened:
             self.assertTrue(client.supports_verification_extension('alice'))
             request = opened.call_args.args[0]
             self.assertEqual(request.get_method(), 'GET')
@@ -115,7 +135,7 @@ class TestCiV4ExtensionCapability(unittest.TestCase):
 class TestCiV4PriorityCapability(unittest.TestCase):
     def test_capability_requires_exact_authenticated_boolean(self):
         client = ci_v4.CiV4Client(base_url='https://ci.example', token='test')
-        with patch.object(client, '_open', return_value=(200, {'verification_priority': True})) as opened:
+        with patch.object(client, '_open', return_value=(200, {'paid_verification_protocol': 1, 'verification_priority': True})) as opened:
             self.assertTrue(client.supports_verification_priority('alice'))
             request = opened.call_args.args[0]
             self.assertEqual(request.get_method(), 'GET')
