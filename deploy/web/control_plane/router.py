@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -80,6 +81,11 @@ class ControlPlane:
         self.app_view = app_view
         self.started_at = int(time.time())
         self._asm_lock_cache: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {}
+        # Short-lived cache for status-poll CI log reads. Keyed by (job_id, max_bytes).
+        # Successful logs are reused briefly to collapse duplicate polls; failed reads
+        # use a longer negative TTL so a slow log endpoint is not retried on every poll.
+        self._ci_log_cache: dict[tuple[str, int], tuple[float, dict[str, Any] | None, float]] = {}
+        self._ci_log_cache_lock = threading.Lock()
         self.ci_v4_dispatcher = ci_v4.CiV4Dispatcher(
             self.store,
             public_origin=self.public_origin,
@@ -150,6 +156,35 @@ class ControlPlane:
             self.ci_v4_dispatcher.cancel_remote_async(v4_id, reason=reason)
         return list(res.get("cancelled_job_ids") or ())
 
+    _CI_LOG_SUCCESS_CACHE_S = 3.0
+    _CI_LOG_FAILURE_CACHE_S = 12.0
+    _CI_LOG_CACHE_MAX_ENTRIES = 512
+
+    def _fetch_log_tail_cached(self, job_id: str, max_bytes: int) -> dict[str, Any] | None:
+        client = self.ci_v4_dispatcher.client
+        key = (job_id, int(max_bytes))
+        now = time.monotonic()
+        with self._ci_log_cache_lock:
+            entry = self._ci_log_cache.get(key)
+            if entry is not None and now - entry[0] < entry[2]:
+                return dict(entry[1]) if entry[1] else None
+        log_data = client.fetch_job_log_tail(job_id, max_bytes=max_bytes)
+        if log_data:
+            ttl = self._CI_LOG_SUCCESS_CACHE_S
+        elif client.token:
+            ttl = self._CI_LOG_FAILURE_CACHE_S
+        else:
+            ttl = 0.0
+        if ttl > 0:
+            with self._ci_log_cache_lock:
+                self._ci_log_cache[key] = (time.monotonic(), dict(log_data) if log_data else None, ttl)
+                if len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
+                    self._ci_log_cache = {
+                        k: v for k, v in self._ci_log_cache.items()
+                        if now - v[0] < max(v[2], self._CI_LOG_FAILURE_CACHE_S) * 5
+                    }
+        return log_data
+
     def fetch_ci_v4_log_fields(
         self,
         *,
@@ -157,6 +192,7 @@ class ControlPlane:
         desk_submission_id: str = "",
         include_stage: bool = False,
         max_bytes: int = ci_v4.DEFAULT_LOG_TAIL_BYTES,
+        use_cache: bool = False,
     ) -> dict[str, Any]:
         """Best-effort fetch of live/final CI v4 log tail for an authenticated submission owner."""
         job_info = (
@@ -171,7 +207,10 @@ class ControlPlane:
             out["ci_stage"] = str(job_info["stage"])
         if job_info.get("ci_v4_dispatched_at") is None:
             return out
-        log_data = self.ci_v4_dispatcher.client.fetch_job_log_tail(str(job_info["id"]), max_bytes=max_bytes)
+        if use_cache:
+            log_data = self._fetch_log_tail_cached(str(job_info["id"]), max_bytes)
+        else:
+            log_data = self.ci_v4_dispatcher.client.fetch_job_log_tail(str(job_info["id"]), max_bytes=max_bytes)
         if log_data:
             out.update(log_data)
         return out

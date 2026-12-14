@@ -291,6 +291,7 @@ class PostRoutesMixin:
                                 cp.fetch_ci_v4_log_fields(
                                     desk_submission_id=str(result["submission_id"]),
                                     include_stage=True,
+                                    use_cache=True,
                                 )
                             )
                         except Exception:

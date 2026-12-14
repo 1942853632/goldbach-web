@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from . import policy
+from .. import http_pool
 
 LOG = logging.getLogger("goldbach.control_plane.ci_v4")
 
@@ -293,10 +294,11 @@ class CiV4Client:
     ) -> tuple[int, dict[str, Any]]:
         eff_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
         deadline = time.monotonic() + eff_timeout if log_limit is not None else 0
+        handlers = (http_pool.PooledHTTPHandler(), http_pool.PooledHTTPSHandler())
         opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            urllib.request.build_opener(urllib.request.ProxyHandler({}), *handlers)
             if _is_loopback_url(req.full_url)
-            else urllib.request.build_opener()
+            else urllib.request.build_opener(*handlers)
         )
         try:
             with opener.open(req, timeout=eff_timeout) as resp:
