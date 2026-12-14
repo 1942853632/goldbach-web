@@ -1,11 +1,15 @@
 """Offline tests for the keep-alive urllib handlers in deploy.web.http_pool."""
 
+import http.client
 import http.server
 import io
 import json
+import socket
+import ssl
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from unittest.mock import MagicMock, patch
 
@@ -79,6 +83,9 @@ class FakeConnection:
             {"method": method, "selector": selector, "data": data, "headers": dict(headers or {})}
         )
         behavior = self.handler.behaviors.pop(0) if self.handler.behaviors else FakeRawResponse()
+        if isinstance(behavior, tuple) and len(behavior) == 2 and behavior[0] == "getresponse_error":
+            self._pending = behavior[1]
+            return
         if isinstance(behavior, BaseException):
             raise behavior
         self._pending = behavior
@@ -93,8 +100,8 @@ class FakeConnection:
 
 
 class FakeHTTPSHandler(http_pool.PooledHTTPSHandler):
-    def __init__(self, pool):
-        super().__init__(pool=pool)
+    def __init__(self, pool, *, context=None):
+        super().__init__(context=context, pool=pool)
         self.created = []
         self.behaviors = []
 
@@ -208,10 +215,137 @@ class ConnectionPoolTests(unittest.TestCase):
         self.assertTrue(any(isinstance(h, http_pool.PooledHTTPHandler) for h in handlers))
         self.assertTrue(any(isinstance(h, http_pool.PooledHTTPSHandler) for h in handlers))
 
+    def test_timeout_on_reused_connection_is_not_retried(self):
+        self.make()
+        self.handler.behaviors = [FakeRawResponse(b"ok")]
+        self.assertEqual(self.open()[1], b"ok")
+        self.handler.behaviors = [("getresponse_error", TimeoutError("slow upstream")), FakeRawResponse(b"unused")]
+        with self.assertRaises(TimeoutError):
+            self.open()
+        self.assertEqual(len(self.handler.created), 1)
+        self.assertTrue(self.handler.created[0].closed)
+        self.assertEqual(self.pool.idle_count(), 0)
+
+    def test_non_stale_errors_are_not_retried_and_discard_connection(self):
+        for exc in (http.client.LineTooLong("header"), ValueError("bad request")):
+            with self.subTest(exc=type(exc).__name__):
+                self.make()
+                self.handler.behaviors = [FakeRawResponse(b"ok")]
+                self.open()
+                self.handler.behaviors = [("getresponse_error", exc), FakeRawResponse(b"unused")]
+                with self.assertRaises(type(exc)):
+                    self.open()
+                self.assertEqual(len(self.handler.created), 1)
+                self.assertTrue(self.handler.created[0].closed)
+
+    def test_non_replayable_stream_body_is_not_retried(self):
+        self.make()
+        self.handler.behaviors = [FakeRawResponse(b"ok")]
+        self.open()
+        self.handler.behaviors = [ConnectionResetError("peer closed"), FakeRawResponse(b"unused")]
+        req = urllib.request.Request(
+            "https://api.example.test/upload",
+            data=iter([b"chunk"]),
+            headers={"Content-Length": "5"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.URLError):
+            self.opener.open(req, timeout=5)
+        self.assertEqual(len(self.handler.created), 1)
+        self.assertTrue(self.handler.created[0].closed)
+
+    def test_request_oserror_wrapped_as_urlerror_like_stdlib(self):
+        self.make()
+        self.handler.behaviors = [ConnectionRefusedError("refused")]
+        with self.assertRaises(urllib.error.URLError) as caught:
+            self.open()
+        self.assertIsInstance(caught.exception.reason, ConnectionRefusedError)
+        self.assertTrue(self.handler.created[0].closed)
+
+    def test_lifo_evicts_expired_bottom_connections_on_acquire_and_release(self):
+        now = [0.0]
+        pool = http_pool.ConnectionPool(idle_ttl=25.0, max_idle=3, clock=lambda: now[0])
+
+        class DummyConn:
+            def __init__(self, idx):
+                self.idx = idx
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        key = ("http", "example.test", "", "", None)
+        conns = [DummyConn(i) for i in range(3)]
+        for conn in conns:
+            pool.release(key, conn)
+        now[0] = 10.0
+        top, reused = pool.acquire(key, lambda: DummyConn(99))
+        self.assertTrue(reused)
+        self.assertIs(top, conns[2])
+        pool.release(key, top)
+        now[0] = 30.0
+        # conns[0] and conns[1] expired at t=25; reusing top must evict them.
+        top2, reused2 = pool.acquire(key, lambda: DummyConn(99))
+        self.assertTrue(reused2)
+        self.assertIs(top2, conns[2])
+        self.assertTrue(conns[0].closed)
+        self.assertTrue(conns[1].closed)
+        self.assertEqual(pool.idle_count(key), 0)
+        pool.release(key, top2)
+        # Releasing when max_idle is full of expired connections should evict stale ones first.
+        pool.release(key, DummyConn(10))
+        pool.release(key, DummyConn(11))
+        now[0] = 60.0
+        fresh = DummyConn(12)
+        pool.release(key, fresh)
+        self.assertFalse(fresh.closed)
+        self.assertTrue(top2.closed)
+        self.assertEqual(pool.idle_count(key), 1)
+
+    def test_distinct_ssl_contexts_do_not_share_pooled_connections(self):
+        pool = http_pool.ConnectionPool()
+        ctx_a = ssl.create_default_context()
+        ctx_b = ssl.create_default_context()
+        h_a = FakeHTTPSHandler(pool, context=ctx_a)
+        h_b = FakeHTTPSHandler(pool, context=ctx_b)
+        h_a.behaviors = [FakeRawResponse(b"a")]
+        h_b.behaviors = [FakeRawResponse(b"b")]
+        op_a = urllib.request.build_opener(urllib.request.ProxyHandler({}), h_a)
+        op_b = urllib.request.build_opener(urllib.request.ProxyHandler({}), h_b)
+        with op_a.open("https://api.example.test/x", timeout=5) as resp:
+            self.assertEqual(resp.read(), b"a")
+        with op_b.open("https://api.example.test/x", timeout=5) as resp:
+            self.assertEqual(resp.read(), b"b")
+        self.assertEqual(len(h_a.created), 1)
+        self.assertEqual(len(h_b.created), 1)
+        self.assertEqual(pool.idle_count(), 2)
+
+    def test_https_proxy_credentials_are_isolated_and_hashed_in_pool_key(self):
+        self.make()
+        self.handler.behaviors = [FakeRawResponse(b"one"), FakeRawResponse(b"two")]
+        op1 = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"https": "http://alice:secret1@127.0.0.1:7890"}), self.handler
+        )
+        op2 = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"https": "http://bob:secret2@127.0.0.1:7890"}), self.handler
+        )
+        with op1.open("https://api.example.test/u", timeout=5) as resp:
+            self.assertEqual(resp.read(), b"one")
+        with op2.open("https://api.example.test/u", timeout=5) as resp:
+            self.assertEqual(resp.read(), b"two")
+        self.assertEqual(len(self.handler.created), 2)
+        self.assertNotIn("Proxy-Authorization", self.handler.created[0].requests[0]["headers"])
+        self.assertIn("Proxy-Authorization", self.handler.created[0].tunnel[1])
+        keys_repr = repr(list(self.pool._idle.keys()))
+        self.assertNotIn("secret1", keys_repr)
+        self.assertNotIn("secret2", keys_repr)
+        self.assertNotIn("Basic ", keys_repr)
+
 
 class _KeepAliveServerHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     connections = 0
+    post_count = 0
     lock = threading.Lock()
 
     def handle(self):
@@ -220,6 +354,8 @@ class _KeepAliveServerHandler(http.server.BaseHTTPRequestHandler):
         super().handle()
 
     def do_GET(self):
+        if self.path == "/slow":
+            time.sleep(0.15)
         body = json.dumps({"path": self.path}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -227,14 +363,38 @@ class _KeepAliveServerHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length:
+            self.rfile.read(length)
+        with _KeepAliveServerHandler.lock:
+            _KeepAliveServerHandler.post_count += 1
+            count = _KeepAliveServerHandler.post_count
+        if count >= 2:
+            time.sleep(0.35)
+        body = json.dumps({"count": count}).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+
     def log_message(self, *args):
+        pass
+
+
+class _QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
         pass
 
 
 class LoopbackHTTPTests(unittest.TestCase):
     def test_plain_http_reuses_connection_against_real_server(self):
         _KeepAliveServerHandler.connections = 0
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveServerHandler)
+        server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveServerHandler)
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -245,7 +405,91 @@ class LoopbackHTTPTests(unittest.TestCase):
             for path in ("/a", "/b"):
                 with opener.open(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
                     self.assertEqual(json.loads(resp.read()), {"path": path})
+                self.assertTrue(resp.closed)
             self.assertEqual(_KeepAliveServerHandler.connections, 1)
+        finally:
+            pool.close_all()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_truncated_read1_does_not_pool_dead_connection(self):
+        srv_sock = socket.socket()
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(5)
+        port = srv_sock.getsockname()[1]
+
+        def serve_once():
+            conn, _ = srv_sock.accept()
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=serve_once, daemon=True)
+        thread.start()
+        pool = http_pool.ConnectionPool()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), http_pool.PooledHTTPHandler(pool=pool))
+        try:
+            with opener.open(f"http://127.0.0.1:{port}/trunc", timeout=2) as resp:
+                chunks = []
+                while True:
+                    chunk = resp.read1(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            self.assertEqual(b"".join(chunks), b"hello")
+            self.assertEqual(pool.idle_count(), 0)
+            self.assertTrue(resp.closed)
+        finally:
+            pool.close_all()
+            srv_sock.close()
+            thread.join(timeout=5)
+
+    def test_unset_timeout_resets_previous_short_timeout_on_reused_connection(self):
+        _KeepAliveServerHandler.connections = 0
+        server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveServerHandler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        pool = http_pool.ConnectionPool()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), http_pool.PooledHTTPHandler(pool=pool))
+        try:
+            port = server.server_address[1]
+            with opener.open(f"http://127.0.0.1:{port}/fast", timeout=0.05) as resp:
+                self.assertEqual(json.loads(resp.read()), {"path": "/fast"})
+            # No explicit timeout: must reset socket timeout back to default instead of inheriting 0.05s.
+            with opener.open(f"http://127.0.0.1:{port}/slow") as resp:
+                self.assertEqual(json.loads(resp.read()), {"path": "/slow"})
+            self.assertEqual(_KeepAliveServerHandler.connections, 1)
+        finally:
+            pool.close_all()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_slow_response_timeout_does_not_duplicate_post_on_reused_connection(self):
+        _KeepAliveServerHandler.connections = 0
+        _KeepAliveServerHandler.post_count = 0
+        server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveServerHandler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        pool = http_pool.ConnectionPool()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), http_pool.PooledHTTPHandler(pool=pool))
+        try:
+            port = server.server_address[1]
+            req1 = urllib.request.Request(f"http://127.0.0.1:{port}/submit", data=b"a", method="POST")
+            with opener.open(req1, timeout=2.0) as resp:
+                self.assertEqual(json.loads(resp.read()), {"count": 1})
+            req2 = urllib.request.Request(f"http://127.0.0.1:{port}/submit", data=b"b", method="POST")
+            with self.assertRaises(TimeoutError):
+                opener.open(req2, timeout=0.12)
+            time.sleep(0.05)
+            self.assertEqual(_KeepAliveServerHandler.post_count, 2)
+            self.assertEqual(_KeepAliveServerHandler.connections, 1)
+            self.assertEqual(pool.idle_count(), 0)
         finally:
             pool.close_all()
             server.shutdown()
