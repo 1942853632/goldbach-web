@@ -94,48 +94,30 @@ class _FakeHandler:
         return json.loads(self.resp_body.decode("utf-8"))
 
 
-class TestCiV4HttpError(unittest.TestCase):
-    def test_open_preserves_top_level_paid_error_attributes(self):
-        from urllib.error import HTTPError
-
-        client = ci_v4.CiV4Client(base_url='http://127.0.0.1', token='test')
-        for status, body in [
-            (422, {'code': 'invalid_job', 'job_id': 'test', 'paid_dispatch_rejected': True}),
-            (409, {'code': 'verification_priority_conflict', 'job_id': 'test',
-                   'verification_extension_seconds': 1800, 'verification_priority': False}),
-            (422, ['invalid response']),
-        ]:
-            with self.subTest(status=status, body=body), patch('urllib.request.build_opener') as opener:
-                raw = json.dumps(body)
-                opener.return_value.open.side_effect = HTTPError(client.base_url, status, '', {}, io.BytesIO(raw.encode()))
-                with self.assertRaises(ci_v4.CiV4HttpError) as raised:
-                    client.submit_job({'job_id': 'test', 'verification_priority': True})
-                self.assertEqual(raised.exception.status, status)
-                self.assertEqual(raised.exception.body, body if isinstance(body, dict) else raw)
-
-
 class TestCiV4ExtensionCapability(unittest.TestCase):
     def test_capability_requires_exact_authenticated_response(self):
         client = ci_v4.CiV4Client(base_url='https://ci.example', token='test')
-        with patch.object(client, '_open', return_value=(200, {'paid_verification_protocol': 1, 'verification_extension_seconds': 1800})) as opened:
-            self.assertTrue(client.supports_verification_extension('alice'))
+        def policy(seconds, enabled=True):
+            return {'enabled': enabled, 'tiers': {'grh': {'max_extra_replay_timeout_s': seconds}}}
+
+        with patch.object(client, '_open', return_value=(200, policy(1900))) as opened:
+            self.assertTrue(client.supports_verification_extension())
             request = opened.call_args.args[0]
             self.assertEqual(request.get_method(), 'GET')
-            self.assertEqual(request.full_url, 'https://ci.example/ci/v4/capabilities?submitter=alice')
+            self.assertEqual(request.full_url, 'https://ci.example/ci/v4/policy/timeout-boost')
             self.assertEqual(request.get_header('Authorization'), 'Bearer test')
-        for status, value in [(200, True), (200, 1800.0), (200, '1800'), (200, 0), (404, 1800)]:
-            with self.subTest(status=status, value=value), patch.object(
-                client, '_open', return_value=(status, {'verification_extension_seconds': value})
-            ):
-                self.assertFalse(client.supports_verification_extension('alice'))
+        for status, data in [(200, policy(True)), (200, policy(1800.0)), (200, policy('1800')),
+                             (200, policy(1799)), (404, policy(1800)), (200, policy(1800, False)), (200, {})]:
+            with self.subTest(status=status, data=data), patch.object(client, '_open', return_value=(status, data)):
+                self.assertFalse(client.supports_verification_extension())
         with patch.object(client, '_open', side_effect=ci_v4.CiV4HttpError(404, {})):
-            self.assertFalse(client.supports_verification_extension('alice'))
+            self.assertFalse(client.supports_verification_extension())
 
 
 class TestCiV4PriorityCapability(unittest.TestCase):
     def test_capability_requires_exact_authenticated_boolean(self):
         client = ci_v4.CiV4Client(base_url='https://ci.example', token='test')
-        with patch.object(client, '_open', return_value=(200, {'paid_verification_protocol': 1, 'verification_priority': True})) as opened:
+        with patch.object(client, '_open', return_value=(200, {'verification_priority': True})) as opened:
             self.assertTrue(client.supports_verification_priority('alice'))
             request = opened.call_args.args[0]
             self.assertEqual(request.get_method(), 'GET')
