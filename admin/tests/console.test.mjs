@@ -337,7 +337,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await modal.waitFor({state:'hidden'})
   await page.getByText('已启用',{exact:true}).waitFor()
   await page.getByRole('button',{name:/禁言管理/}).click()
-  await page.getByText('spam-bot').waitFor()
+  await page.getByText('spam-bot',{exact:true}).waitFor()
   await button('解除禁言').click()
   await button('确认解禁').click()
   await modal.waitFor({state:'hidden'})
