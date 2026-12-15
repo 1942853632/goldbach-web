@@ -31,7 +31,7 @@ class AtlasTest(unittest.TestCase):
 
         def publish(key, body, origin):
             digest = hashlib.sha256(body).hexdigest()
-            self.assertEqual(key, "assets/atlas/v1/production/" + digest + ".gz")
+            self.assertEqual(key, "assets/site/prod/atlas/v1/" + digest + ".gz")
             self.assertEqual(origin, "https://www.goldbach.tech")
             self.objects[digest] = json.loads(gzip.decompress(body))
 

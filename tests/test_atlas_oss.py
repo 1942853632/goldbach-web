@@ -16,7 +16,7 @@ class AtlasOSSTests(unittest.TestCase):
         self.opener = self.enterContext(patch.object(oss_cdn, "build_opener"))
         self.open = self.opener.return_value.open
         self.body = gzip.compress(b'{"nodes":[]}', mtime=0)
-        self.key = "assets/atlas/v1/production/" + hashlib.sha256(self.body).hexdigest() + ".gz"
+        self.key = "assets/site/prod/atlas/v1/" + hashlib.sha256(self.body).hexdigest() + ".gz"
         self.origin = "https://www.goldbach.tech"
 
     def response(self, key, origin):
@@ -30,9 +30,9 @@ class AtlasOSSTests(unittest.TestCase):
         return response
 
     def test_immutable_upload_then_exact_origin_readback(self):
-        for environment, origin in (("production", self.origin), ("staging", "https://staging.goldbach.tech")):
-            key = self.key.replace("production", environment)
-            response = self.response(key, "*" if environment == "staging" else origin)
+        for folder, origin in (("prod", self.origin), ("staging", "https://staging.goldbach.tech")):
+            key = self.key.replace("/prod/", f"/{folder}/")
+            response = self.response(key, "*" if folder == "staging" else origin)
             oss_cdn.publish_atlas(key, self.body, origin)
             self.client.assert_called_with("atlas")
             put = self.client.return_value.put_object.call_args.args[0]
@@ -54,9 +54,11 @@ class AtlasOSSTests(unittest.TestCase):
             (self.key, "https://example.com", self.body),
             (self.key + "/more", self.origin, self.body),
             (self.key.replace("atlas", "site"), self.origin, self.body),
-            (self.key.replace("production", "test"), self.origin, self.body),
+            (self.key.replace("/prod/", "/production/"), self.origin, self.body),
+            (self.key.replace("/prod/", "/staging/"), self.origin, self.body),
+            (self.key.replace("site/prod/atlas/v1", "atlas/v1/production"), self.origin, self.body),
             (self.key, self.origin, self.body + b"change"),
-            ("assets/atlas/v1/production/" + hashlib.sha256(b"raw").hexdigest() + ".gz", self.origin, b"raw"),
+            ("assets/site/prod/atlas/v1/" + hashlib.sha256(b"raw").hexdigest() + ".gz", self.origin, b"raw"),
         ):
             with self.subTest(key=key, origin=origin), self.assertRaises(ValueError):
                 oss_cdn.publish_atlas(key, body, origin)

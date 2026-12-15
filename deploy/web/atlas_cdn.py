@@ -179,7 +179,7 @@ class Publisher:
             if self._current(bundle) is None:
                 return
             if digest not in self.verified:
-                key = f"assets/atlas/v1/{self.environment}/{digest}.gz"
+                key = oss_cdn.atlas_key(self.environment, digest)
                 oss_cdn.publish_atlas(key, body, self.origin)
                 self.verified[digest] = None
                 if len(self.verified) > 12:

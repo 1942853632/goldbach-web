@@ -13,6 +13,10 @@ services:
     pids_limit: 160
     mem_limit: 768m
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=64m"]
+    # Optional staging-only OSS settings, read by Compose on the host.
+    env_file:
+      - path: ${STAGING_ATLAS_OSS_ENV_FILE:-/dev/null}
+        format: raw
     environment:
       WEB_ENV: staging
       GOLDBACH_ANALYTICS_DSN: ${STAGING_ANALYTICS_DSN:-}

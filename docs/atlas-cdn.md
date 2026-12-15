@@ -21,7 +21,14 @@
 | `count` | 三个数组的共同长度，等于同一概览的 `counts.published` |
 | `proofs` | Base64 编码的证明状态位图。第 i 行对应字节 `i >> 3` 的位 `1 << (i & 7)`。置位总数等于 `counts.accepted` |
 
-对象地址为 `https://static.goldbach.tech/assets/atlas/v1/<environment>/<sha256>.gz`。结构行只包含 `id`、`route`、`program`、`role`、`parents` 和可选的 `originId`。每个文件上限为压缩后 8 MiB、解压后 64 MiB，最多 100,000 行。
+对象存放在网站已有的静态资源目录，按环境使用不同的授权范围。
+
+| 概览中的 `environment` | CDN 地址 |
+| --- | --- |
+| `staging` | `https://static.goldbach.tech/assets/site/staging/atlas/v1/<sha256>.gz` |
+| `production` | `https://static.goldbach.tech/assets/site/prod/atlas/v1/<sha256>.gz` |
+
+结构行只包含 `id`、`route`、`program`、`role`、`parents` 和可选的 `originId`。每个文件上限为压缩后 8 MiB、解压后 64 MiB，最多 100,000 行。
 
 ### 源站缓存
 
@@ -46,8 +53,10 @@
 
 仅使用源站时，可在现有 Web 环境设置对应开关和正确的 `PUBLIC_ORIGIN`，无需执行下面的 OSS 授权、CDN 设置步骤。用 `/api/overview?lang=zh` 检查 `atlas_origin`，使用其中的摘要核对同源文件和 304。上线后观察 `atlas` 路由组、源站带宽、P95 和 429/5xx。
 
-1. 更新环境对应的 Compose 模板。预发使用 [compose.yaml](../ops/compose/compose.yaml)，生产使用 [compose.prod.yaml](../ops/compose/compose.prod.yaml)。保持两套环境的文件前缀与授权隔离。
-2. 在 Web 容器现有的凭据目录中挂载专用 `oss-atlas.json`，采用现有 OSS 客户端配置格式。也可复用配置好的服务器 OSS 环境或实例角色。凭据只放在服务端。授权范围仅需北京桶 `goldbach-web` 对应的 `assets/atlas/v1/staging/*` 或 `assets/atlas/v1/production/*` 的 `oss:PutObject`。
+1. 同步宿主机上安装的 Compose 模板。预发使用 [compose.yaml](../ops/compose/compose.yaml)，生产使用 [compose.prod.yaml](../ops/compose/compose.prod.yaml)。控制器用宿主机模板创建下一版本的容器，合并代码本身不会替换该模板。
+2. 在 Web 容器现有的凭据目录中挂载专用 `oss-atlas.json`，或使用本环境已有的 OSS 配置或实例角色。北京桶 `goldbach-web` 的写入身份只需对应的 `assets/site/staging/atlas/v1/*` 或 `assets/site/prod/atlas/v1/*` 的 `oss:PutObject`。CDN 回源角色需要相应目录的读取权限。
+   - 预发也可将 `STAGING_ATLAS_OSS_ENV_FILE` 设为预发 OSS 配置文件的绝对路径。Compose 在创建 Web 容器时以 raw 模式注入该文件的全部变量。只使用 root 管理、权限为 0600、只含预发 OSS 设置的文件。留空时不注入。停用时清空这个路径并重建容器。
+   - 生产沿用生产 Web 的 OSS 环境。不要向预发分发生产凭据。
 3. CDN 需提供原始 gzip 字节，设置 `Content-Type: application/octet-stream`，不设置 `Content-Encoding`，缓存策略为 `public, max-age=31536000, immutable`。允许对应站点的跨域 GET。预发与生产的 `PUBLIC_ORIGIN` 分别为 `https://staging.goldbach.tech` 和 `https://www.goldbach.tech`。本地跨域调试也需匹配允许的来源。自定义 CSP 如限制 `connect-src`，需允许 `https://static.goldbach.tech`。
 4. 先在预发服务器环境设置 `GOLDBACH_ATLAS_CDN=1`，通过正常 CI 部署流程重建 Web 进程。用 `/health` 核对 `site_revision`，待首轮发布完成后检查概览中的 `atlas`。首次打开地图应只看到两次地图文件下载，且没有额外的目录和分页访问。核对一次正常的公开变更，检查 `count` 和相应哈希同步更新。
 5. 预发通过后再按同样流程开启生产。观察上传失败日志、地图目录与分页请求量、概览 P95、CPU 和带宽。回退时将两个开关均设回 `0` 并按原发布流程重建进程，兼容路径无需数据库迁移。

@@ -17,7 +17,7 @@ ASSET_CACHE = "public, max-age=31536000, immutable"
 LOGO_CACHE = "public, max-age=60, s-maxage=300"
 ATLAS_ORIGINS = {"production": "https://www.goldbach.tech", "staging": "https://staging.goldbach.tech"}
 ATLAS_MIME = "application/octet-stream"
-ATLAS_KEY_RE = re.compile(r"assets/atlas/v1/(production|staging)/([0-9a-f]{64})\.gz")
+ATLAS_FOLDERS = {"production": "prod", "staging": "staging"}
 
 
 def credentials(purpose):
@@ -104,14 +104,18 @@ class _NoAtlasRedirect(HTTPRedirectHandler):
         return None
 
 
+def atlas_key(environment, digest):
+    return f"assets/site/{ATLAS_FOLDERS[environment]}/atlas/v1/{digest}.gz"
+
+
 def publish_atlas(key, body, origin):
     """Publish one content-addressed gzip file and confirm the browser will get its exact bytes."""
     import alibabacloud_oss_v2 as oss
 
-    match = ATLAS_KEY_RE.fullmatch(key)
-    if (not match or ATLAS_ORIGINS[match[1]] != origin
+    environment = next((env for env, site in ATLAS_ORIGINS.items() if site == origin), None)
+    if (environment is None
             or not isinstance(body, bytes) or not body.startswith(b"\x1f\x8b\x08")
-            or hashlib.sha256(body).hexdigest() != match[2]):
+            or key != atlas_key(environment, hashlib.sha256(body).hexdigest())):
         raise ValueError("Invalid atlas object")
     try:
         oss_client("atlas").put_object(oss.PutObjectRequest(
