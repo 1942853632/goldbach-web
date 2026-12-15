@@ -288,8 +288,9 @@ class PostRoutesMixin:
                         if isinstance(raw_pts, int):
                             preview_handle = str(body.get("handle") or "").strip() if isinstance(body, dict) else ""
                             preview_uid = None
-                            if auth:
-                                verified = verify_contributor_pass(app.SECRET, auth, int(time.time()))
+                            auth_hdr = self.headers.get("X-Goldbach-Auth")
+                            if auth_hdr:
+                                verified = verify_contributor_pass(app.SECRET, auth_hdr, int(time.time()))
                                 if verified:
                                     preview_uid, preview_handle = verified[0], verified[1]
                             if preview_handle:
