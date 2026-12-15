@@ -34,6 +34,8 @@
 
 ## 联调
 
+哥德巴赫研究台还可从 `/api/overview` 的可选 `atlas` 或 `atlas_origin` 读取地图版本与实时证明状态。同源文件接口为 `/api/atlas?sha256=<摘要>`。见[全图发布、文件格式和回退](atlas-cdn.md)。
+
 用 `python -m unittest tests.test_frontend_api` 运行接口测试。独立前端的 `GOLDBACH_BACKEND` 指向本地 web 服务时，Vite 会转发这些同源请求。填写实际端口后可直接核对响应。
 
 ```sh
