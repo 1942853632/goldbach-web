@@ -98,6 +98,115 @@ class AtlasTest(unittest.TestCase):
         self.publisher.sync()
         self.assertEqual([g["id"] for g in self.objects[self.overview()["atlas"]["core"]]], ["A"])
 
+    def test_insertions_survive_publication_for_readers_already_downloading_the_base(self):
+        self.install([gap("A"), gap("B")])
+        self.publisher.sync()
+        base = self.overview()["atlas"]
+        self.publisher.next_upload = float("inf")
+        self.install([gap("before"), gap("A", proved=True), gap("middle", proved=True, route_parent="A",
+                      depends_on=["before", "A"]), gap("B"), gap("after")])
+        self.publisher.next_publish = 0
+        self.publisher.sync()
+        overview = self.overview()
+        self.assertNotIn("atlas", overview)
+        self.assertNotIn("atlas_origin", overview)
+        desc = overview["atlas_delta"]
+        expected = {k: base[k] for k in ("v", "environment", "core", "zh", "en")}
+        raw = self.publisher.file(desc["delta"], delta=True)
+        digest = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(desc, dict(expected, base_count=2, count=5, proofs="Bg==", delta=digest))
+        rows = json.loads(gzip.decompress(raw))
+        self.assertEqual([(r["index"], r["id"]) for r in rows], [(0, "before"), (2, "middle"), (4, "after")])
+        self.assertEqual(rows[1], dict(index=2, id="middle", route="math", program="unclassified",
+                                      role="lemma", parents=["before", "A"], originId="A",
+                                      zh="命题middle", en="Lemma middle"))
+        self.assertIsNone(self.publisher.file(digest))
+        self.assertIsNone(self.publisher.file(base["core"], delta=True))
+        self.install([dict(g, proved=False) for g in self.data["gaps"]])
+        self.assertEqual(self.overview()["atlas_delta"], dict(desc, proofs="AA=="))
+        self.assertIs(raw, self.publisher.file(digest, delta=True))
+
+        self.install([gap("first"), *self.data["gaps"]])
+        self.assertIsNone(self.publisher.file(digest, delta=True))
+        self.publisher.next_publish = 0
+        self.publisher.sync()
+        updated = self.overview()["atlas_delta"]
+        self.assertEqual(updated["core"], base["core"])
+        self.assertEqual(self.upload.call_count, 3)
+        self.assertIsNone(self.publisher.file(digest, delta=True))
+        body = self.publisher.file(updated["delta"], delta=True)
+        self.assertEqual([r["index"] for r in json.loads(gzip.decompress(body))], [0, 1, 3, 5])
+        self.publisher.next_upload = 0
+        self.publisher.sync()
+        self.assertEqual(self.overview()["atlas"]["count"], 6)
+        self.assertNotIn("atlas_delta", self.overview())
+        self.assertIs(self.publisher.file(updated["delta"], delta=True), body)
+        self.install([gap("A")])
+        self.assertIsNone(self.publisher.file(updated["delta"], delta=True))
+
+    def test_no_delta_for_unverified_removed_edited_reordered_or_oversize_rows(self):
+        a, b, c = gap("A"), gap("B"), gap("C")
+        base = [a, b]
+        self.publisher.next_upload = float("inf")
+        self.install(base)
+        self.publisher.sync()
+        self.install([a, b, c])
+        self.publisher.next_publish = 0
+        self.publisher.sync()
+        self.assertIn("atlas_origin", self.overview())
+        large = base64.b64encode(os.urandom(40000)).decode()
+        for name, rows in (
+            ("removed", [a, c, gap("D")]),
+            ("order", [b, a, c]),
+            ("zh", [gap("A", plain_statement={"zh": "new", "en": "Lemma A"}), b, c]),
+            ("en", [gap("A", plain_statement={"zh": "命题A", "en": "new"}), b, c]),
+            ("dependencies", [a, gap("B", depends_on=["A"]), c]),
+            ("count", base + [gap(str(i)) for i in range(49)]),
+            ("uncompressed", [a, b, gap("C", plain_statement="x" * 262145)]),
+            ("unicode", [a, b, gap("C", plain_statement="长" * 50000)]),
+            ("compressed", [a, b, gap("C", plain_statement=large)]),
+        ):
+            with self.subTest(name=name):
+                self.install(base)
+                self.publisher.next_publish = self.publisher.next_upload = 0
+                self.publisher.sync()
+                self.assertIn("atlas", self.overview())
+                self.install(rows)
+                self.publisher.next_upload = float("inf")
+                self.publisher.next_publish = 0
+                self.publisher.sync()
+                self.assertNotIn("atlas_delta", self.overview())
+                self.assertIn("atlas_origin", self.overview())
+
+    def test_delta_is_capped_across_successive_batches_and_revoked_on_removal(self):
+        base = [gap("A")]
+        self.install(base)
+        self.publisher.sync()
+        self.publisher.next_upload = float("inf")
+        self.install(base + [gap(str(i)) for i in range(48)])
+        self.publisher.next_publish = 0
+        self.publisher.sync()
+        digest = self.overview()["atlas_delta"]["delta"]
+        self.install([*self.data["gaps"], gap("extra")])
+        self.publisher.next_publish = 0
+        self.publisher.sync()
+        self.assertNotIn("atlas_delta", self.overview())
+        self.assertIsNone(self.publisher.file(digest, delta=True))
+        self.publisher.next_upload = 0
+        self.publisher.sync()
+        self.install([*self.data["gaps"], gap("new")])
+        self.publisher.next_upload = float("inf")
+        self.publisher.next_publish = 0
+        self.publisher.sync()
+        digest = self.overview()["atlas_delta"]["delta"]
+        self.install([*self.data["gaps"][1:], gap("B"), gap("C")])
+        self.assertIsNone(self.publisher.file(digest, delta=True))
+        self.assertNotIn("atlas_delta", self.overview())
+        self.publisher.next_publish = 0
+        self.publisher.sync()
+        self.assertNotIn("atlas_delta", self.overview())
+        self.assertIsNone(self.publisher.file(digest, delta=True))
+
     def test_partial_failure_never_advertises_and_retry_reuses_verified_objects(self):
         self.install([gap("A")])
         real = self.upload.side_effect

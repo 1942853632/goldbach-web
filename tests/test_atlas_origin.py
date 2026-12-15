@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 from threading import Barrier, Event
+import time
 import unittest
 from unittest.mock import patch
 
@@ -39,6 +40,8 @@ class EncodedBoardTest(unittest.TestCase):
         meta = {}
         versions = [{"available": 2}, {"available": 1},
                     {"available": 1, "atlas_origin": {"core": "v1"}},
+                    {"available": 1, "atlas_delta": {"core": "v1", "delta": "d1"}},
+                    {"available": 1, "atlas_delta": {"core": "v1", "delta": "d2"}},
                     {"available": 1, "atlas": {"core": "v1"}}]
         for data in versions:
             body, _ = handler_get._encoded_board(meta, "/api/overview", "zh", data, True)
@@ -90,6 +93,49 @@ class AtlasOriginHTTPTest(ThreeDatabaseHTTPFixture):
                               ("?sha256=" + self.desc["core"] + "&unused=1", 400)]:
             code, headers, _ = self._req("GET", "/api/atlas" + query)
             self.assertEqual((code, headers["Cache-Control"]), (status, "no-store"))
+
+    def test_delta_is_prebuilt_and_only_valid_for_the_current_snapshot(self):
+        prefix = "/api/atlas-delta"
+        self.assertEqual(metrics.classify_route_group(prefix), "atlas_delta")
+        # Simulate an already verified CDN and a later insertion with uploads paused.
+        self.publisher.ready = self.publisher.local
+        self.publisher.next_publish = 0
+        gaps = [*self.data["gaps"], dict(self.data["gaps"][0], id="new", proved=False)]
+        data = dict(self.data, gaps=gaps, counts=dict(self.data["counts"], published=len(gaps)))
+        cache = self.app.BOARD_CACHE
+        cache.snapshots[self.app.DESK] = (time.monotonic() + 60, data, self.app._board.snapshot_meta(data))
+        self.assertNotIn("atlas_delta", self.overview())
+        self.publisher.sync()
+        desc = self.overview()["atlas_delta"]
+        path = prefix + "?sha256=" + desc["delta"]
+        with patch.object(self.app, "board_snapshot", side_effect=AssertionError("unexpected board read")), \
+                patch.object(self.app._atlas_cdn, "_insertions", side_effect=AssertionError("rebuilt patch")), \
+                patch.object(self.app._atlas_cdn, "_objects", side_effect=AssertionError("rebuilt files")):
+            for suffix, status in (("", 400), ("?sha256=x", 400), ("?sha256=" + desc["delta"] + "&x=1", 400),
+                                   ("?sha256=" + desc["core"], 404),
+                                   ("?sha256=" + self.publisher.local.hashes["core"], 404)):
+                code, headers, _ = self._req("GET", prefix + suffix)
+                self.assertEqual((code, headers["Cache-Control"]), (status, "no-store"))
+            self.assertEqual(self._req("GET", "/api/atlas?sha256=" + desc["delta"])[0], 404)
+            code, headers, raw = self._req("GET", path, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(code, 200)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), desc["delta"])
+            self.assertEqual(json.loads(gzip.decompress(raw))[0]["id"], "new")
+            self.assertEqual(headers["Content-Type"], "application/octet-stream")
+            self.assertNotIn("Content-Encoding", headers)
+            self.assertIn("no-cache", headers["Cache-Control"])
+            code, head, empty = self._req("HEAD", path)
+            self.assertEqual((code, int(head["Content-Length"]), empty), (200, len(raw), b""))
+            conditional = {"If-None-Match": headers["ETag"]}
+            self.assertEqual(self._req("GET", path, headers=conditional)[0], 304)
+        self.publisher.ready = self.publisher.local
+        promoted = self.overview()
+        self.assertNotIn("atlas_delta", promoted)
+        self.assertIn("atlas", promoted)
+        self.assertEqual(self._req("GET", path)[2], raw)
+        cache.invalidate(self.app.DESK)
+        code, headers, _ = self._req("GET", path, headers=conditional)
+        self.assertEqual((code, headers["Cache-Control"]), (404, "no-store"))
 
     def test_overview_and_compact_cache_keep_all_variants_separate(self):
         token = self.data.get("tracks_revision") or self.data["catalogue_revision"]

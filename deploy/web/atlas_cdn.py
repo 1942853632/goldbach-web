@@ -14,6 +14,9 @@ from . import board, oss_cdn
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = 5
 MIN_PUBLISH_SECONDS = 15
+MAX_DELTA_ROWS = 48
+MAX_DELTA_RAW = 256 * 1024
+MAX_DELTA_GZIP = 32 * 1024
 
 
 def _text(value, language, fallback):
@@ -54,13 +57,16 @@ def _project(desk, data):
     return rows, base64.b64encode(bits).decode("ascii")
 
 
+def _node(row):
+    gid, route, program, role, parents, origin, _, _ = row
+    node = dict(id=gid, route=route, program=program, role=role, parents=parents)
+    if origin:
+        node["originId"] = origin
+    return node
+
+
 def _objects(rows):
-    core = []
-    for gid, route, program, role, parents, origin, _, _ in rows:
-        node = dict(id=gid, route=route, program=program, role=role, parents=parents)
-        if origin:
-            node["originId"] = origin
-        core.append(node)
+    core = [_node(row) for row in rows]
     for part, payload in (("core", core), ("zh", [r[6] for r in rows]), ("en", [r[7] for r in rows])):
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         if len(raw) > 64 * 1024 * 1024:
@@ -72,10 +78,59 @@ def _objects(rows):
 
 
 @dataclass(frozen=True, eq=False)
+class _Delta:
+    # Retain only CDN hashes and insertion positions, never another full bundle.
+    base: dict
+    positions: frozenset[int]
+    digest: str
+    body: bytes
+
+
+@dataclass(frozen=True, eq=False)
 class _Bundle:
     rows: list
     hashes: dict
     files: dict
+    delta: _Delta | None
+
+
+def _insertions(previous, ready, rows):
+    """Build one patch against the last verified CDN files, even across upload retries."""
+    if previous is None or (previous is not ready and previous.delta is None):
+        return None
+    pending = previous.delta if previous is not ready else None
+    base = pending.base if pending else previous.hashes
+    prior = pending.positions if pending else frozenset()
+    growth = len(rows) - len(previous.rows)
+    if growth <= 0 or growth + len(prior) > MAX_DELTA_ROWS:
+        return None
+
+    # Both projections have unique IDs. Every previous row, including both
+    # translations and all dependencies, must survive unchanged and in order.
+    inserts = []
+    remaining = MAX_DELTA_RAW
+    old = 0
+    for index, row in enumerate(rows):
+        if old < len(previous.rows) and row == previous.rows[old]:
+            old += 1
+            if old - 1 not in prior:
+                continue
+        elif index - old >= growth:
+            return None
+        # Bound temporary allocations even if a single statement is enormous.
+        remaining -= sum(len(value) for value in row if isinstance(value, str)) + sum(map(len, row[4]))
+        if remaining < 0:
+            return None
+        inserts.append(dict(_node(row), index=index, zh=row[6], en=row[7]))
+    if old != len(previous.rows):
+        return None
+    raw = json.dumps(inserts, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(raw) > MAX_DELTA_RAW:
+        return None
+    body = gzip.compress(raw, compresslevel=5, mtime=0)
+    if len(body) > MAX_DELTA_GZIP:
+        return None
+    return _Delta(base, frozenset(row["index"] for row in inserts), hashlib.sha256(body).hexdigest(), body)
 
 
 class Publisher:
@@ -124,14 +179,28 @@ class Publisher:
         proofs = self._current(bundle, data=data)
         if proofs is None:
             return None
-        # Older clients must not be directed to CDN objects awaiting verification.
-        name = "atlas" if self.ready is bundle else "atlas_origin"
+        ready = self.ready is bundle
+        if not ready and bundle.delta is not None:
+            delta = bundle.delta
+            return "atlas_delta", dict(delta.base, v=1, environment=self.environment,
+                                       base_count=len(bundle.rows) - len(delta.positions),
+                                       count=len(bundle.rows), proofs=proofs, delta=delta.digest)
+        name = "atlas" if ready else "atlas_origin"
         return name, dict(bundle.hashes, v=1, environment=self.environment, count=len(bundle.rows),
                           proofs=proofs, origin=True)
 
-    def file(self, digest):
+    def file(self, digest, *, delta=False):
         bundle = self.local
-        if bundle is None or digest not in bundle.files or self._current(bundle) is None:
+        if bundle is None:
+            return None
+        if delta:
+            patch = bundle.delta
+            # Readers may still be downloading the base when the new CDN
+            # snapshot goes live. Their patch is valid until its rows change.
+            if patch is None or digest != patch.digest or self._current(bundle) is None:
+                return None
+            return patch.body
+        if digest not in bundle.files or self._current(bundle) is None:
             return None
         return bundle.files[digest]
 
@@ -161,6 +230,7 @@ class Publisher:
         for name, digest, body in _objects(rows):
             hashes[name] = digest
             files[digest] = body
+        delta = _insertions(self.local, self.ready, rows)
         latest = cache.snapshots.get(desk)
         if (self.stop.is_set() or not latest or self.app.BOARD_CACHE is not cache or
                 self.app.DESK is not desk or time.monotonic() - latest[0] > board.SNAPSHOT_STALE_MAX):
@@ -171,7 +241,7 @@ class Publisher:
                 return
         # Publish all layers together. Keep no history of withdrawn versions.
         self.ready = None
-        self.local = _Bundle(rows, hashes, files)
+        self.local = _Bundle(rows, hashes, files, delta)
         self.published_generation = generation
 
     def _upload(self, bundle):

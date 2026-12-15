@@ -68,7 +68,7 @@ def _encoded_board(meta, path, lang, payload, compress):
     if path == "/api/overview":
         shape = (path, lang, "tracks" in payload, compress)
         # Time-limited claims and the atlas can change without replacing the board.
-        version = (payload["available"], payload.get("atlas"), payload.get("atlas_origin"))
+        version = (payload["available"], payload.get("atlas"), payload.get("atlas_origin"), payload.get("atlas_delta"))
         level = 3
     else:
         shape = (path, "manifest" in payload, compress)
@@ -532,7 +532,7 @@ class GetRoutesMixin:
             return self.reply(400, b'{"error":"invalid atlas query"}', cache="no-store")
         publisher = getattr(self.APP, "_ATLAS_PUBLISHER", None)
         digest = match[1]
-        body = publisher.file(digest) if publisher is not None else None
+        body = publisher.file(digest, delta=url.path == "/api/atlas-delta") if publisher is not None else None
         if body is None:
             return self.reply(404, b'{}', cache="no-store")
         # Validate current visibility even on an ETag hit. The file is gzip data,
@@ -653,7 +653,7 @@ class GetRoutesMixin:
             return app.CONTROL_PLANE.handle_request(self, "GET")
         if url.path.startswith("/api/frontend/"):
             return frontend.respond(self, url)
-        if url.path == "/api/atlas":
+        if url.path in ("/api/atlas", "/api/atlas-delta"):
             return self._get_atlas(url)
         if url.path == "/internal/workbench/online":
             return self._get_workbench_online()
