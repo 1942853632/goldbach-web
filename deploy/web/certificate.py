@@ -1,5 +1,6 @@
 from base64 import b64encode
 from datetime import datetime, timezone
+from functools import lru_cache
 from html import escape
 import hmac
 from io import BytesIO
@@ -62,7 +63,6 @@ h2 [lang=en]{display:block;font-size:.8em;font-weight:400;margin-top:.25em}.task
 }
 '''
 
-_LOGO = b64encode(Path(__file__).resolve().parents[1].joinpath('goldbach-icon.png').read_bytes()).decode('ascii')
 _PDF_SLOT = BoundedSemaphore(1)
 _PDF_TIMEOUT = 10
 _PDF_RENDERER = '''
@@ -80,6 +80,11 @@ for size in (14, 12):
     document = html.render(stylesheets=[compact])
 sys.stdout.buffer.write(document.write_pdf())
 '''
+
+
+@lru_cache(maxsize=1)
+def _logo():
+    return b64encode(Path(__file__).resolve().parents[1].joinpath('goldbach-icon.png').read_bytes()).decode('ascii')
 
 
 def render_certificate_pdf(html):
@@ -166,7 +171,7 @@ def render_certificate(*, handle, task_id, run, attempt, finished_at, gap, lang,
 <main class="sheet"><header class="mast"><div><strong lang="zh-CN">哥德巴赫开放猜想平台</strong>
 <span class="kicker" lang="en">Goldbach Open Conjecture Platform</span></div>
 <div class="edition"><strong lang="zh-CN">正式核验通过</strong><span class="kicker" lang="en">Lean verified proof</span></div></header>
-<img class="seal" src="data:image/png;base64,{_LOGO}" alt="Our Goldbach Proofs" width="108" height="108"><h1>{bilingual('形式化证明贡献证书', 'Formal Proof Certificate')}</h1>
+<img class="seal" src="data:image/png;base64,{_logo()}" alt="Our Goldbach Proofs" width="108" height="108"><h1>{bilingual('形式化证明贡献证书', 'Formal Proof Certificate')}</h1>
 <div class="caption">{bilingual('谨授予', 'Presented to', separator=' · ')}</div><p class="recipient{' long-name' if len(handle) > 24 else ''}">{escape(handle)}</p>{attribution}
 <p class="citation">{bilingual('以表彰其完成下列命题的形式化证明，并通过平台正式核验。', 'In recognition of a formally verified proof of the following result.')}</p>
 <section class="task"><div class="caption">{bilingual('核验证明', 'Verified Result', separator=' · ')}</div>

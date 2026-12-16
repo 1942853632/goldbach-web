@@ -110,8 +110,9 @@ class ThreeDatabaseHTTPFixture(SnapshotFixture):
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
-    def connection(self, filename):
-        return closing(sqlite3.connect((self.work / filename).as_uri() + "?mode=ro", uri=True))
+    def connection(self, filename, *, write=False):
+        mode = 'rw' if write else 'ro'
+        return closing(sqlite3.connect((self.work / filename).as_uri() + f"?mode={mode}", uri=True))
 
 
 class ThreeDatabaseHTTPTests(ThreeDatabaseHTTPFixture):
@@ -262,19 +263,21 @@ class ThreeDatabaseHTTPTests(ThreeDatabaseHTTPFixture):
             self.assertEqual(status, expected)
             self.assertEqual(headers["Cache-Control"], "private, no-store")
 
-        with closing(sqlite3.connect(self.work / "goldbach.sqlite3")) as db, db:
-            original, = db.execute("SELECT body FROM verdicts WHERE run_id=? AND attempt=?", (run, attempt)).fetchone()
-            for patch_fields in ({"manifest": None}, {"kind": "refute"}, {"head_sha": "f" * 40}):
-                with self.subTest(verdict_fields=patch_fields):
-                    db.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?",
-                               (json.dumps({**json.loads(original), **patch_fields}).encode(), run, attempt))
-                    db.commit()
-                    with desk.transaction() as conn:
-                        self.assertIsNone(desk.certificate_record(conn, run, attempt))
-                    status, _, raw = self._req("GET", "/api/records?view=summary")
-                    self.assertEqual(status, 200)
-                    self.assertIs(json.loads(raw)["results"][0]["certificate"], False)
-            db.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?", (original, run, attempt))
+        with desk.transaction() as conn:
+            original, = conn.execute("SELECT body FROM verdicts WHERE run_id=? AND attempt=?", (run, attempt)).fetchone()
+        for patch_fields in ({"manifest": None}, {"kind": "refute"}, {"head_sha": "f" * 40}):
+            with self.subTest(verdict_fields=patch_fields):
+                with desk.transaction(write=True) as conn:
+                    conn.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?",
+                                 (json.dumps({**json.loads(original), **patch_fields}).encode(), run, attempt))
+                with desk.transaction() as conn:
+                    self.assertIsNone(desk.certificate_record(conn, run, attempt))
+                status, _, raw = self._req("GET", "/api/records?view=summary")
+                self.assertEqual(status, 200)
+                self.assertIs(json.loads(raw)["results"][0]["certificate"], False)
+        with desk.transaction(write=True) as conn:
+            conn.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?", (original, run, attempt))
+        with self.connection("goldbach.sqlite3", write=True) as db, db:
             db.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (record["task_id"],))
         with desk.transaction() as conn:
             self.assertIsNone(desk.certificate_record(conn, run, attempt))
@@ -358,7 +361,7 @@ class CertificateWorkerHTTPTests(ThreeDatabaseHTTPFixture):
             record = desk.certificate_record(conn, run, attempt)
         key = record['copy_key']
         self.assertEqual(app.resolve_certificate_copy(key)[0], record['gap']['statement'])
-        with closing(sqlite3.connect(self.work / 'goldbach.sqlite3')) as db, db:
+        with self.connection('goldbach.sqlite3', write=True) as db, db:
             db.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (record['task_id'],))
         self.assertIsNone(app.resolve_certificate_copy(key))
         self.assertEqual(self._req('GET', f'/certificate?run={run}&attempt={attempt}')[0], 404)
