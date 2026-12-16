@@ -232,13 +232,10 @@ def serve_certificate(handler, desk, slug, url, record):
         if status == 'unconfigured':
             message = ('证书文案生成服务尚未配置，暂不能下载。' if lang == 'zh'
                        else 'Certificate text generation is not configured; download is unavailable.')
-        elif status == 'failed':
-            message = ('双语证书文案生成失败，暂不能下载。' if lang == 'zh'
-                       else 'Certificate text generation failed; download is unavailable.')
         else:
             message = ('正在生成双语证书文案，请稍后刷新。' if lang == 'zh'
                        else 'Generating bilingual certificate text. Refresh this page shortly.')
-        return handler.reply(503 if status in ('unconfigured', 'failed') else 202, message.encode(),
+        return handler.reply(503 if status == 'unconfigured' else 202, message.encode(),
                              'text/plain', cache='private, no-store')
 
     task_path = f'{prefix}/?' + urlencode({'lemma': record['task_id'], 'lang': lang})

@@ -77,27 +77,34 @@ class CertificateJobsTests(unittest.TestCase):
         self.assertEqual(first.lookup('another-key'), ('pending', None))
         self.assertEqual(first.lookup('task-key'), ('ready', {'statement_en': 'Public statement'}))
 
-    def test_retry_delay_and_attempt_limit_survive_reopening(self):
-        attempts = []
-
+    def test_retries_with_bounded_backoff_until_provider_recovers(self):
         def fail(statement, context):
-            attempts.append(self.now)
             raise RuntimeError('provider request failed')
 
         jobs = certificate_jobs.CertificateJobs(self.path, fail)
         jobs.enqueue('task-key', 'Public statement', 'Public context')
-        for expected_attempts in (1, 2, 3):
+        for delay in (30, 60, 120, 240, 480, 900, 900):
             jobs = certificate_jobs.CertificateJobs(self.path, fail)
             self.assertTrue(jobs.run_once())
-            self.assertEqual(len(attempts), expected_attempts)
-            self.assertEqual(jobs.lookup('task-key'), (
-                'pending' if expected_attempts < 3 else 'failed', None,
-            ))
+            self.assertEqual(jobs.lookup('task-key'), ('pending', None))
+            self.now += delay - 1
+            jobs.enqueue('task-key', 'Public statement', 'Public context')
             self.assertFalse(jobs.run_once())
-            self.now += 1000
-        jobs.enqueue('task-key', 'Public statement', 'Public context')
+            self.now += 1
+        jobs = certificate_jobs.CertificateJobs(self.path, lambda s, c: [s, c])
+        self.assertTrue(jobs.run_once())
+        self.assertEqual(jobs.lookup('task-key'), ('ready', ['Public statement', 'Public context']))
         self.assertFalse(jobs.run_once())
-        self.assertEqual(jobs.lookup('task-key'), ('failed', None))
+
+    def test_legacy_failed_job_is_retried_without_new_enqueue(self):
+        jobs = certificate_jobs.CertificateJobs(self.path, lambda s, c: [s, c])
+        jobs.enqueue('task-key')
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE certificate_jobs SET status = 'failed', attempts = 3")
+        jobs = certificate_jobs.CertificateJobs(self.path, lambda s, c: [s, c])
+        self.assertEqual(jobs.lookup('task-key'), ('pending', None))
+        self.assertTrue(jobs.run_once(resolve=lambda key: ('Public statement', 'Public context')))
+        self.assertEqual(jobs.lookup('task-key'), ('ready', ['Public statement', 'Public context']))
 
     def test_expired_claim_is_reclaimed_and_stale_write_cannot_touch_new_claim(self):
         old_started, old_release = Event(), Event()
@@ -209,18 +216,20 @@ class CertificateJobsTests(unittest.TestCase):
                 self.assertEqual(len(calls), 3)
                 subprocess.run([sys.executable, '-B', '-c', (
                     'import sys; from threading import Event; '
-                    'from deploy.web.certificate_jobs import CertificateJobs; '
-                    'jobs = CertificateJobs(sys.argv[1], lambda s, c: [s, c]); '
+                    'from deploy.web import certificate_jobs; '
+                    'certificate_jobs._now = lambda: int(sys.argv[2]); '
+                    'jobs = certificate_jobs.CertificateJobs(sys.argv[1], lambda s, c: [s, c]); '
                     'assert not jobs.run_once(resolve=lambda k: ("New worker", "Public context"), stop=Event())'
-                ), str(self.path)], check=True, timeout=5)
+                ), str(self.path), str(self.now)], check=True, timeout=5)
             finally:
                 stop.set()
                 finish.set()
                 for thread in blocked_thread:
                     thread.join(timeout=5)
         self.now += certificate_jobs._LEASE_SECONDS
-        self.assertFalse(jobs.run_once(resolve=resolve, stop=Event()))
-        self.assertEqual(jobs.lookup('task-key'), ('failed', None))
+        successor = certificate_jobs.CertificateJobs(self.path, lambda s, c: [s, c])
+        self.assertTrue(successor.run_once(resolve=resolve, stop=Event()))
+        self.assertEqual(jobs.lookup('task-key'), ('ready', ['Current statement', 'Public context']))
 
     def test_same_process_successor_reclaims_after_lease_and_provider_threads_are_bounded(self):
         started = [Event(), Event()]
@@ -329,7 +338,7 @@ class CertificateJobsTests(unittest.TestCase):
             self.assertTrue(tick.result(timeout=5))
         self.assertEqual(old.lookup('task-key'), ('ready', ['Current statement', 'Public context']))
 
-    def test_expired_attempts_are_bounded_even_if_generation_returns_late(self):
+    def test_repeated_lease_expirations_do_not_publish_stale_drafts_or_stop_retries(self):
         attempts = []
 
         def generate_late(statement, context):
@@ -339,9 +348,10 @@ class CertificateJobsTests(unittest.TestCase):
 
         jobs = certificate_jobs.CertificateJobs(self.path, generate_late)
         jobs.enqueue('task-key', 'Public statement', 'Public context')
-        for _ in range(3):
+        for _ in range(4):
             self.assertTrue(jobs.run_once())
-            self.assertIsNone(jobs.lookup('task-key')[1])
-        self.assertFalse(jobs.run_once())
-        self.assertEqual(len(attempts), 3)
-        self.assertEqual(jobs.lookup('task-key'), ('failed', None))
+            self.assertEqual(jobs.lookup('task-key'), ('running', None))
+        self.assertEqual(len(attempts), 4)
+        recovered = certificate_jobs.CertificateJobs(self.path, lambda s, c: [s, c])
+        self.assertTrue(recovered.run_once())
+        self.assertEqual(recovered.lookup('task-key'), ('ready', ['Public statement', 'Public context']))

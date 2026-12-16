@@ -7,8 +7,8 @@ from time import time as _now
 from uuid import uuid4
 
 
-_MAX_ATTEMPTS = 3
 _RETRY_DELAY = 30
+_MAX_RETRY_DELAY = 900
 _LEASE_SECONDS = 120
 _STOP_POLL_SECONDS = 0.05
 _ACTIVE_WORKER = Lock()
@@ -45,6 +45,7 @@ class CertificateJobs:
                     claim_token TEXT
                 )
             ''')
+            db.execute("UPDATE certificate_jobs SET status = 'pending' WHERE status = 'failed'")
 
     def _connect(self):
         return sqlite3.connect(self._path, timeout=5)
@@ -75,10 +76,6 @@ class CertificateJobs:
             if stop is not None and stop.is_set():
                 return None
             now = _now()
-            db.execute('''
-                UPDATE certificate_jobs SET status = 'failed', claim_token = NULL, lease_until = NULL
-                WHERE status = 'running' AND lease_until <= ? AND attempts >= ?
-            ''', (now, _MAX_ATTEMPTS))
             row = db.execute('''
                 SELECT key, statement, context, attempts FROM certificate_jobs
                 WHERE ((status = 'pending' AND available_at <= ?)
@@ -96,7 +93,7 @@ class CertificateJobs:
                 return (*row, deadline)
         return None
 
-    def _finish(self, key, token, status, draft, stop, *, provider_started=False):
+    def _finish(self, key, token, status, draft, stop, *, provider_started=False, retry_delay=0):
         with closing(self._connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             now = _now()
@@ -119,7 +116,7 @@ class CertificateJobs:
                     UPDATE certificate_jobs SET status = ?, draft = ?, available_at = ?,
                         claim_token = NULL, lease_until = NULL
                     WHERE key = ? AND status = 'running' AND claim_token = ? AND lease_until > ?
-                ''', (status, draft, now + _RETRY_DELAY, key, token, now))
+                ''', (status, draft, now + (retry_delay if status == 'pending' else 0), key, token, now))
 
     def run_once(self, *, resolve=None, stop=None) -> bool:
         """Return whether a job was claimed; resolve its public inputs before and after generation."""
@@ -145,11 +142,11 @@ class CertificateJobs:
             if stop is not None and stop.is_set():
                 self._finish(key, token, 'release', None, stop)
                 return True
-            retry = 'failed' if prior_attempts + 1 >= _MAX_ATTEMPTS else 'pending'
+            retry_delay = min(_MAX_RETRY_DELAY, _RETRY_DELAY * 2 ** min(prior_attempts, 5))
             try:
                 public = (statement, context) if resolve is None else resolve(key)
             except Exception:
-                self._finish(key, token, retry, None, stop)
+                self._finish(key, token, 'pending', None, stop, retry_delay=retry_delay)
                 return True
             if public is None:
                 self._finish(key, token, 'delete', None, stop)
@@ -184,7 +181,7 @@ class CertificateJobs:
             if stop is not None and not provider_started:
                 _PROVIDER_SLOTS.release()
 
-        status, draft = retry, None
+        status, draft = 'pending', None
         try:
             if result:
                 draft = json.dumps(result[0], ensure_ascii=False, allow_nan=False)
@@ -195,11 +192,12 @@ class CertificateJobs:
             try:
                 current = resolve(key)
             except Exception:
-                status, draft = retry, None
+                status, draft = 'pending', None
             else:
                 if current is None:
                     status, draft = 'delete', None
                 elif current != public:
                     status, draft = 'release', None
-        self._finish(key, token, status, draft, stop, provider_started=provider_started)
+        self._finish(key, token, status, draft, stop,
+                     provider_started=provider_started, retry_delay=retry_delay)
         return True
